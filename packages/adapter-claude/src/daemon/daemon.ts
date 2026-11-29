@@ -13,7 +13,14 @@
 //
 // The coordinator connection itself arrives in #28; until then the link is a port, and tests
 // drive it with a fake.
-import { checkSequence, formatId, InboxFrameSchema, isId, type DeliveryObservation } from '@consort/protocol';
+import {
+  canonicalPayloadHash,
+  checkSequence,
+  formatId,
+  InboxFrameSchema,
+  isId,
+  type DeliveryObservation,
+} from '@consort/protocol';
 
 import type { LocalStore, NewOutboxEntry } from '../store/store.js';
 
@@ -63,13 +70,21 @@ export interface DaemonStatus {
     readonly inbox: number;
     readonly outbox_commands: number;
     readonly outbox_reports: number;
+    /** Stored items whose `adapter_received` report is waiting for outbox room. */
+    readonly receipts_waiting: number;
   };
   readonly last_error: string | null;
 }
 
 export type QueueResult =
   | { readonly ok: true; readonly request_id: string; readonly queued: boolean }
-  | { readonly ok: false; readonly reason: 'outbox_full' | 'invalid_request' | 'recovery_needed' };
+  | {
+      readonly ok: false;
+      readonly reason: 'outbox_full' | 'invalid_request' | 'request_id_conflict' | 'recovery_needed';
+    };
+
+/** Receipt reports moved from waiting into the outbox per call, so one pass stays short. */
+const RECEIPT_SWEEP = 50;
 
 export class Daemon {
   readonly #store: LocalStore;
@@ -97,7 +112,8 @@ export class Daemon {
     if (frame.item.run_id !== subscription.run_id || frame.item.project_id !== subscription.project_id) {
       return { action: 'refused', reason: 'wrong_subscription' };
     }
-    let result;
+    let outcome: ReceiveOutcome;
+    let ackCursor: string | null;
     try {
       const stored = this.#store.cursor(subscription.project_id, subscription.run_id);
       const decision = checkSequence(
@@ -109,28 +125,59 @@ export class Daemon {
         { recovery_epoch: frame.recovery_epoch, prev_seq: frame.prev_seq, seq: frame.seq },
       );
       if (decision.action === 'fetch_gap' || decision.action === 'resync') return decision;
-      const now = this.#now().toISOString();
-      result = this.#store.persistFrame(
-        {
-          project_id: subscription.project_id,
-          run_id: subscription.run_id,
-          recovery_epoch: frame.recovery_epoch,
-          seq: frame.seq,
-          cursor: frame.cursor,
-          item: { item_id: frame.item.item_id, type: frame.item.type },
-        },
-        frame.item,
-        now,
-        decision.action === 'apply' ? this.#receivedReport(frame.item.item_id, subscription, now) : undefined,
-      );
+      if (decision.action === 'duplicate') {
+        // A position already stored. If it carries an item that was never stored, the stream
+        // disagrees with what this daemon holds, and only a snapshot can settle it.
+        if (!this.#store.hasItem(frame.item.item_id)) return { action: 'resync' };
+        outcome = { action: 'stored', duplicate: true };
+        // Acknowledge where the subscription actually is, never an older position.
+        ackCursor = stored?.cursor ?? null;
+      } else {
+        const now = this.#now().toISOString();
+        const result = this.#store.persistFrame(
+          {
+            project_id: subscription.project_id,
+            run_id: subscription.run_id,
+            recovery_epoch: frame.recovery_epoch,
+            seq: frame.seq,
+            cursor: frame.cursor,
+            item: { item_id: frame.item.item_id, type: frame.item.type },
+          },
+          frame.item,
+          now,
+          () => this.#receivedReport(frame.item.item_id, subscription, now),
+        );
+        if (!result.ok) return { action: 'refused', reason: result.reason };
+        outcome = { action: 'stored', duplicate: !result.stored };
+        ackCursor = frame.cursor;
+        this.#sweepReceipts();
+      }
     } catch (error) {
       this.#fail(error);
       return { action: 'recovery_needed' };
     }
-    if (!result.ok) return { action: 'refused', reason: result.reason };
     // Only now is the position on disk, so only now may the coordinator stop resending it.
-    this.#link.acknowledge(subscription, frame.cursor);
-    return { action: 'stored', duplicate: !result.stored };
+    if (ackCursor !== null) {
+      try {
+        this.#link.acknowledge(subscription, ackCursor);
+      } catch {
+        // The item is stored; the link (#28) resends the acknowledgement when it reconnects.
+      }
+    }
+    return outcome;
+  }
+
+  /**
+   * Moves waiting receipt reports into the outbox while there is room. Called after each stored
+   * item, and by the coordinator link (#28) whenever the outbox drains. Never throws.
+   */
+  sweepReceipts(): void {
+    if (this.#health === 'recovery_needed') return;
+    try {
+      this.#sweepReceipts();
+    } catch (error) {
+      this.#fail(error);
+    }
   }
 
   /**
@@ -178,15 +225,33 @@ export class Daemon {
         health: this.#health,
         connections: [],
         cursors: [],
-        queues: { inbox: 0, outbox_commands: 0, outbox_reports: 0 },
+        queues: { inbox: 0, outbox_commands: 0, outbox_reports: 0, receipts_waiting: 0 },
         last_error: this.#lastError,
       };
+    }
+  }
+
+  #sweepReceipts(): void {
+    const now = this.#now().toISOString();
+    for (const waiting of this.#store.waitingReceipts(RECEIPT_SWEEP)) {
+      const entry = this.#receivedReport(
+        waiting.item_id,
+        { project_id: waiting.project_id, run_id: waiting.run_id },
+        waiting.received_at,
+      );
+      if (!this.#store.queueReceipt(waiting.item_id, entry, now)) return;
     }
   }
 
   #queue(entry: NewOutboxEntry): QueueResult {
     if (this.#health === 'recovery_needed') return { ok: false, reason: 'recovery_needed' };
     if (!isId('request', entry.request_id) || !isId('project', entry.project_id)) {
+      return { ok: false, reason: 'invalid_request' };
+    }
+    // A payload that is not plain JSON is the caller's mistake, not a store failure.
+    try {
+      canonicalPayloadHash(entry.payload);
+    } catch {
       return { ok: false, reason: 'invalid_request' };
     }
     try {

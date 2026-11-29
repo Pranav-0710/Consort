@@ -1,5 +1,6 @@
 // The daemon's durable inbox and outbox (issue #14; rules H04, H05, H10; stress C04, C05, H02).
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { chmodSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { formatId } from '@consort/protocol';
@@ -7,7 +8,7 @@ import { afterAll, describe, expect, it } from 'vitest';
 
 import { Daemon } from '../src/daemon/daemon.js';
 import { checkPrivate } from '../src/store/paths.js';
-import { LocalStore } from '../src/store/store.js';
+import { LocalStore, StoreLockedError } from '../src/store/store.js';
 
 import {
   cleanupTempDirs,
@@ -39,6 +40,33 @@ describe('the local store', () => {
     expect(checkPrivate(join(ordinary, 'file'))).toMatchObject({ private: false });
   });
 
+  it('a reused folder that already grants others access is made private before use', () => {
+    const dir = join(tempDir(), 'reused folder');
+    mkdirSync(dir);
+    // An explicit grant to every local user, as a shared or hand-made folder might carry.
+    if (process.platform === 'win32') {
+      execFileSync(join(process.env['SystemRoot'] ?? 'C:\\Windows', 'System32', 'icacls.exe'), [
+        dir,
+        '/grant',
+        '*S-1-5-32-545:(OI)(CI)R',
+      ]);
+    } else {
+      chmodSync(dir, 0o755);
+    }
+    expect(checkPrivate(dir)).toMatchObject({ private: false });
+    LocalStore.open(dir).close();
+    expect(checkPrivate(dir)).toEqual({ private: true });
+    expect(checkPrivate(join(dir, 'store.db'))).toEqual({ private: true });
+  });
+
+  it('only one store can hold a folder at a time', () => {
+    const dir = tempDir();
+    const first = LocalStore.open(dir);
+    expect(() => LocalStore.open(dir)).toThrow(StoreLockedError);
+    first.close();
+    LocalStore.open(dir).close();
+  });
+
   it('holds credentials by file reference only', () => {
     const store = LocalStore.open(tempDir());
     store.setCredentialRef(PROJECT, 'C:/keys/project.cred');
@@ -61,7 +89,9 @@ describe('receiving inbox items', () => {
   it('an inbox item is persisted before the cursor is acknowledged', () => {
     const store = LocalStore.open(tempDir());
     const link = fakeLink(() => {
-      // At the moment of acknowledgement the item and the cursor are already on disk.
+      // At the moment of acknowledgement the transaction has committed: nothing is pending, and
+      // the item and the cursor are there.
+      expect(store.inTransaction).toBe(false);
       expect(store.inboxItems(PROJECT, RUN).map((i) => i.seq)).toEqual([1]);
       expect(store.cursor(PROJECT, RUN)).toMatchObject({ last_seq: 1, cursor: cursorAt(1) });
     });
@@ -111,6 +141,30 @@ describe('receiving inbox items', () => {
     expect(link.acks).toEqual([cursorAt(1), cursorAt(1), cursorAt(2)]);
     // Only the first receipt is reported to the coordinator.
     expect(store.outbox().filter((e) => e.kind === 'report')).toHaveLength(1);
+    store.close();
+  });
+
+  it('a resent earlier frame is acknowledged at the current position, never an older one', () => {
+    const store = LocalStore.open(tempDir());
+    const link = fakeLink();
+    const daemon = new Daemon(store, { link });
+    daemon.receive(SUBSCRIPTION, inboxFrame(1));
+    daemon.receive(SUBSCRIPTION, inboxFrame(2));
+    expect(daemon.receive(SUBSCRIPTION, inboxFrame(1))).toEqual({ action: 'stored', duplicate: true });
+    expect(link.acks).toEqual([cursorAt(1), cursorAt(2), cursorAt(2)]);
+    store.close();
+  });
+
+  it('a stored position that arrives with an item never stored asks for a resync and stores nothing', () => {
+    const store = LocalStore.open(tempDir());
+    const link = fakeLink();
+    const daemon = new Daemon(store, { link });
+    daemon.receive(SUBSCRIPTION, inboxFrame(1));
+    daemon.receive(SUBSCRIPTION, inboxFrame(2));
+    const conflicting = inboxFrame(2, { itemId: formatId('inbox_item', 'differentItem01') });
+    expect(daemon.receive(SUBSCRIPTION, conflicting)).toEqual({ action: 'resync' });
+    expect(store.inboxItems(PROJECT, RUN).map((i) => i.seq)).toEqual([1, 2]);
+    expect(link.acks).toEqual([cursorAt(1), cursorAt(2)]);
     store.close();
   });
 
@@ -255,15 +309,73 @@ describe('the outbox', () => {
     store.close();
   });
 
-  it('a receipt report that does not fit is left out, and the item is still stored and acknowledged', () => {
-    const store = LocalStore.open(tempDir(), { maxOutbox: 1, reservedForCommands: 1 });
+  it('a receipt report that does not fit waits on its item, visibly, and is queued once there is room', () => {
+    const dir = tempDir();
+    // Room for one report only.
+    const store = LocalStore.open(dir, { maxOutbox: 3, reservedForCommands: 2 });
     const link = fakeLink();
-    expect(new Daemon(store, { link }).receive(SUBSCRIPTION, inboxFrame(1))).toEqual({
-      action: 'stored',
-      duplicate: false,
+    const daemon = new Daemon(store, { link });
+    daemon.receive(SUBSCRIPTION, inboxFrame(1));
+    expect(daemon.receive(SUBSCRIPTION, inboxFrame(2))).toEqual({ action: 'stored', duplicate: false });
+    // The item is stored and acknowledged; its report waits instead of being dropped.
+    expect(link.acks).toEqual([cursorAt(1), cursorAt(2)]);
+    expect(store.outbox()).toHaveLength(1);
+    expect(daemon.status().queues).toMatchObject({ outbox_reports: 1, receipts_waiting: 1 });
+    store.close();
+
+    // The wait survives a restart, and the report is queued as soon as room exists.
+    const roomier = LocalStore.open(dir, { maxOutbox: 10, reservedForCommands: 2 });
+    const restarted = new Daemon(roomier);
+    restarted.sweepReceipts();
+    const reports = roomier.outbox().filter((e) => e.kind === 'report');
+    expect(
+      reports.map((e) => (e.payload as { observation: { item_id: string } }).observation.item_id),
+    ).toEqual([inboxFrame(1).item.item_id, inboxFrame(2).item.item_id]);
+    expect(restarted.status().queues.receipts_waiting).toBe(0);
+    roomier.close();
+  });
+
+  it('the same request ID with a different payload is refused, not silently kept', () => {
+    const store = LocalStore.open(tempDir());
+    const daemon = new Daemon(store);
+    expect(daemon.queueCommand(PROJECT, request(1), { a: 1, b: 2 }).ok).toBe(true);
+    // Key order does not make a payload different.
+    expect(daemon.queueCommand(PROJECT, request(1), { b: 2, a: 1 })).toMatchObject({
+      ok: true,
+      queued: false,
     });
-    expect(store.outbox()).toEqual([]);
-    expect(link.acks).toEqual([cursorAt(1)]);
+    expect(daemon.queueCommand(PROJECT, request(1), { a: 2 })).toEqual({
+      ok: false,
+      reason: 'request_id_conflict',
+    });
+    expect(store.outbox().map((e) => e.payload)).toEqual([{ a: 1, b: 2 }]);
+    store.close();
+  });
+
+  it('a payload that is not plain JSON is the caller’s mistake, not a store failure', () => {
+    const store = LocalStore.open(tempDir());
+    const daemon = new Daemon(store);
+    const circular: Record<string, unknown> = {};
+    circular['self'] = circular;
+    expect(daemon.queueCommand(PROJECT, request(1), circular)).toEqual({
+      ok: false,
+      reason: 'invalid_request',
+    });
+    expect(daemon.queueCommand(PROJECT, request(2), { n: 10n })).toEqual({
+      ok: false,
+      reason: 'invalid_request',
+    });
+    expect(daemon.health).toBe('ok');
+    store.close();
+  });
+
+  it('a connection error is stored only as a short code', () => {
+    const store = LocalStore.open(tempDir());
+    const now = new Date().toISOString();
+    store.setConnection(PROJECT, 'disconnected', now, { error: 'https://example.test/?token=abc' });
+    expect(store.connections()[0]).toMatchObject({ last_error: 'error' });
+    store.setConnection(PROJECT, 'disconnected', now, { error: 'network_unreachable' });
+    expect(store.connections()[0]).toMatchObject({ last_error: 'network_unreachable' });
     store.close();
   });
 

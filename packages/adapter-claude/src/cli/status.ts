@@ -24,6 +24,7 @@ export function formatStatus(status: DaemonStatus): string {
   }
   const q = status.queues;
   lines.push(`queues: inbox ${q.inbox}, outbox ${q.outbox_commands} commands, ${q.outbox_reports} reports`);
+  if (q.receipts_waiting > 0) lines.push(`receipts waiting for outbox room: ${q.receipts_waiting}`);
   lines.push(`last error: ${status.last_error ?? 'none'}`);
   return lines.join('\n');
 }

@@ -25,8 +25,9 @@ Local adapter for Claude Code: a daemon with a durable inbox and outbox, the std
 ## How the daemon keeps what it is sent
 
 - An inbox item and its cursor are written in one transaction, and the cursor is acknowledged to the coordinator only after that commits. A crash before the commit leaves the cursor where it was, so the coordinator sends the item again.
-- An item ID that is already stored is not stored again.
-- Every outbox entry keeps its request ID for life, so a restart resends the same request and the coordinator answers with its retained outcome.
+- An item ID that is already stored is not stored again. A position already stored is acknowledged at the subscription's current cursor, never an older one. If a stored position arrives carrying an item that was never stored, the daemon asks for a resync instead of storing it.
+- Each stored item gets one `adapter_received` report. If the outbox has no room for reports, the report waits on the item, `consort status` counts it, and it is queued once there is room.
+- Every outbox entry keeps its request ID and payload for life, so a restart resends the same request and the coordinator answers with its retained outcome. The same request ID with a different payload is refused.
 - Queues are bounded. Optional reports may not use the room reserved for commands. A full outbox refuses the new entry and drops nothing already queued.
 - If the store cannot be written, the daemon stops acknowledging and reporting receipt, and `consort status` shows `recovery_needed` until it is restarted.
 
@@ -34,13 +35,16 @@ The coordinator connection arrives in #28. Until then the daemon has no link, so
 
 ## Local security
 
+- **One daemon per folder.** The store is opened in SQLite's exclusive locking mode and locked at once, so a second daemon for the same folder stops before it changes anything. The operating system releases the lock if the daemon dies.
 - **Data folder.** It is per user: `%LOCALAPPDATA%\Consort` on Windows, `~/Library/Application Support/Consort` on macOS, and `$XDG_DATA_HOME/consort` (or `~/.local/share/consort`) on Linux. `CONSORT_DATA_DIR` overrides it.
-  - On macOS and Linux the folder is mode 0700 and its files 0600.
-  - On Windows its inherited access list is replaced with one entry for the current user.
+  - On macOS and Linux the folder is mode 0700. The store, token and endpoint files are 0600.
+  - On Windows the folder's access list is cut down to one allow entry for the current user's SID. Inherited entries and any explicit entry for another account are removed, and files in the folder inherit only from it. Checks compare SIDs, not localized account names.
+  - The daemon checks the folder and its token file before it starts, and refuses to run if anyone else can read them.
 - **Credentials.** The store holds only the path to each project's credential file, never the credential.
-- **IPC endpoint.** A unix socket in the data folder, or a named pipe on Windows.
-- **IPC token.** Node cannot restrict who opens a Windows named pipe, so every IPC call must carry a token from `ipc-token` in the data folder, which only the current user can read. A call without the right token is refused before anything runs. The daemon writes a new token each time it starts.
-- **Deadlines.** IPC calls end by the caller's deadline with a result or a timeout error, so hooks never wait on the network.
+- **IPC endpoint.** A unix socket in the data folder (or under a random name in the temp folder when the data folder's path is too long for a socket), or a named pipe on Windows. Its name is random for each start and recorded in `daemon.endpoint` in the data folder, so another account can't predict it and claim it first.
+- **Proof, not passwords.** Node can't restrict who opens a Windows named pipe, so every call proves it holds the token from `ipc-token` in the data folder. It sends an HMAC of a fresh nonce under the token, never the token itself. A call without a valid proof, or reusing a nonce, is refused before anything runs. Every reply carries the daemon's own proof for the same nonce, and callers accept no other answer. The daemon writes a new token each time it starts, and publishes the token and endpoint only once it is listening.
+- **Limits.** A connection must send an authorized request within one second or it is closed. Connections and request lines are capped.
+- **Deadlines.** IPC calls end by the caller's deadline with a result or an error and never throw, so hooks never wait on the network.
 
 ## SQLite binding
 

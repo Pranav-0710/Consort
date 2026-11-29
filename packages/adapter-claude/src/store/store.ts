@@ -4,16 +4,24 @@
 // Durability comes first: WAL with synchronous=FULL, so a committed write survives a crash or
 // power loss, and every multi-row change runs in one transaction.
 //
+// The store is also the daemon's single-instance lock. It is opened in exclusive locking mode
+// and locked at once, so a second daemon for the same folder fails to open it before it touches
+// anything else, and the operating system releases the lock if the process dies.
+//
 // What it holds:
 //   - credentials: a path to each project's credential file, never the credential itself
 //   - connection: the coordinator link's state per project
 //   - cursors: per subscription, the last position stored and the cursor to acknowledge
-//   - inbox: items received from the coordinator, stored once per item ID
-//   - outbox: commands and reports waiting to be sent, each with a fixed request ID
+//   - inbox: items received from the coordinator, stored once per item ID, each marked once its
+//     `adapter_received` report is queued, so a report that does not fit yet is never lost
+//   - outbox: commands and reports waiting to be sent, each with a fixed request ID and a hash of
+//     its payload
 //   - runs: the Claude Code runs this daemon serves
 //   - hook_metrics: how long hook calls took, for the overhead budget
-import { DatabaseSync } from 'node:sqlite';
+import { canonicalPayloadHash } from '@consort/protocol';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 
 import { securePrivateDir, securePrivateFile } from './paths.js';
 
@@ -48,15 +56,18 @@ const MIGRATIONS: readonly (readonly string[])[] = [
       type TEXT NOT NULL,
       item TEXT NOT NULL,
       state TEXT NOT NULL DEFAULT 'received' CHECK (state IN ('received', 'supplied')),
+      receipt_queued INTEGER NOT NULL DEFAULT 0,
       received_at TEXT NOT NULL
     )`,
     'CREATE INDEX inbox_by_run ON inbox (project_id, run_id, seq)',
+    'CREATE INDEX inbox_receipts_waiting ON inbox (receipt_queued, received_at)',
     `CREATE TABLE outbox (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       request_id TEXT NOT NULL UNIQUE,
       project_id TEXT NOT NULL,
       kind TEXT NOT NULL CHECK (kind IN ('command', 'report')),
       payload TEXT NOT NULL,
+      payload_hash TEXT NOT NULL,
       attempts INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL
     )`,
@@ -96,6 +107,24 @@ export const DEFAULT_STORE_LIMITS: StoreLimits = {
   maxHookMetrics: 1_000,
 };
 
+/** Another daemon already holds this folder's store. */
+export class StoreLockedError extends Error {
+  readonly code = 'already_running';
+  constructor() {
+    super('the store is held by another daemon');
+    this.name = 'StoreLockedError';
+  }
+}
+
+/** The store was written by a newer build of the adapter. */
+export class StoreTooNewError extends Error {
+  readonly code = 'store_too_new';
+  constructor(readonly version: number) {
+    super(`store is at schema ${version}, this build knows ${MIGRATIONS.length}`);
+    this.name = 'StoreTooNewError';
+  }
+}
+
 export interface CursorState {
   readonly recovery_epoch: string;
   readonly last_seq: number;
@@ -124,8 +153,16 @@ export interface OutboxEntry {
   readonly created_at: string;
 }
 
+export interface NewOutboxEntry {
+  readonly request_id: string;
+  readonly project_id: string;
+  readonly kind: 'command' | 'report';
+  readonly payload: unknown;
+}
+
 export type EnqueueResult =
-  { readonly ok: true; readonly queued: boolean } | { readonly ok: false; readonly reason: 'outbox_full' };
+  | { readonly ok: true; readonly queued: boolean }
+  | { readonly ok: false; readonly reason: 'outbox_full' | 'request_id_conflict' };
 
 export interface ConnectionState {
   readonly project_id: string;
@@ -135,26 +172,54 @@ export interface ConnectionState {
   readonly updated_at: string;
 }
 
+/** An item whose `adapter_received` report is not queued yet. */
+export interface WaitingReceipt {
+  readonly item_id: string;
+  readonly project_id: string;
+  readonly run_id: string;
+  readonly received_at: string;
+}
+
+/** A connection error is stored as a short code, so no URL or token can reach `consort status`. */
+const ERROR_CODE = /^[a-z][a-z0-9_]{0,39}$/;
+
 export class LocalStore {
   readonly #db: DatabaseSync;
   readonly #limits: StoreLimits;
+  #open = true;
+  #inTransaction = false;
 
   private constructor(db: DatabaseSync, limits: StoreLimits) {
     this.#db = db;
     this.#limits = limits;
   }
 
-  /** Opens (or creates) the store in `dir`, which is made private to the current user first. */
+  /**
+   * Opens (or creates) the store in `dir`, which is made private to the current user first, and
+   * takes the single-instance lock. Throws StoreLockedError if another daemon holds it.
+   */
   static open(dir: string, limits: Partial<StoreLimits> = {}): LocalStore {
     securePrivateDir(dir);
     const file = join(dir, 'store.db');
     const db = new DatabaseSync(file);
     try {
-      db.exec('PRAGMA journal_mode = WAL');
+      // Exclusive locking mode, set before WAL, keeps the lock for the life of this connection.
+      db.exec('PRAGMA busy_timeout = 0');
+      db.exec('PRAGMA locking_mode = EXCLUSIVE');
+      try {
+        db.exec('PRAGMA journal_mode = WAL');
+        db.exec('BEGIN EXCLUSIVE');
+        db.exec('COMMIT');
+      } catch (error) {
+        if (isBusy(error)) throw new StoreLockedError();
+        throw error;
+      }
       db.exec('PRAGMA synchronous = FULL');
       db.exec('PRAGMA busy_timeout = 2000');
       migrate(db);
-      securePrivateFile(file);
+      for (const name of ['store.db', 'store.db-wal', 'store.db-shm']) {
+        if (existsSync(join(dir, name))) securePrivateFile(join(dir, name));
+      }
     } catch (error) {
       db.close();
       throw error;
@@ -162,8 +227,16 @@ export class LocalStore {
     return new LocalStore(db, { ...DEFAULT_STORE_LIMITS, ...limits });
   }
 
+  /** Closes the store and releases the lock. Safe to call twice. */
   close(): void {
-    if (this.#db.isOpen) this.#db.close();
+    if (!this.#open) return;
+    this.#open = false;
+    this.#db.close();
+  }
+
+  /** True while a transaction is open: tests use it to prove a write committed before an ack. */
+  get inTransaction(): boolean {
+    return this.#inTransaction;
   }
 
   cursor(projectId: string, runId: string): CursorState | undefined {
@@ -176,16 +249,21 @@ export class LocalStore {
     return row === undefined ? undefined : { ...row, from_snapshot: row.from_snapshot === 1 };
   }
 
+  hasItem(itemId: string): boolean {
+    return this.#db.prepare('SELECT 1 FROM inbox WHERE item_id = ?').get(itemId) !== undefined;
+  }
+
   /**
    * Stores an inbox item and advances the subscription's cursor to it, in one transaction, so
    * the cursor never names a position whose item is not on disk (stress C05). An item already
-   * stored under the same ID is not stored again (stress C04). Optionally queues a report in the
-   * same transaction.
+   * stored under the same ID is not stored again (stress C04). A new item's `adapter_received`
+   * report is queued in the same transaction when it fits, and otherwise waits on the item for
+   * `queueWaitingReceipts`.
    */
-  persistFrame(frame: StoredFrame, item: unknown, now: string, report?: NewOutboxEntry): PersistResult {
+  persistFrame(frame: StoredFrame, item: unknown, now: string, receipt: () => NewOutboxEntry): PersistResult {
     return this.#transaction(() => {
-      const known = this.#db.prepare('SELECT 1 FROM inbox WHERE item_id = ?').get(frame.item.item_id);
-      if (known === undefined) {
+      const known = this.hasItem(frame.item.item_id);
+      if (!known) {
         const held = this.#count("SELECT count(*) AS n FROM inbox WHERE state = 'received'");
         if (held >= this.#limits.maxInbox) return { ok: false, reason: 'inbox_full' } as const;
         this.#db
@@ -201,6 +279,7 @@ export class LocalStore {
             JSON.stringify(item),
             now,
           );
+        if (this.#insertOutbox(receipt(), now)) this.#markReceiptQueued(frame.item.item_id);
       }
       this.#db
         .prepare(
@@ -212,9 +291,25 @@ export class LocalStore {
              WHERE excluded.last_seq > cursors.last_seq OR excluded.recovery_epoch <> cursors.recovery_epoch`,
         )
         .run(frame.project_id, frame.run_id, frame.recovery_epoch, frame.seq, frame.cursor, now);
-      // A report that does not fit is left out; the item is stored either way.
-      if (known === undefined && report !== undefined) this.#insertOutbox(report, now);
-      return { ok: true, stored: known === undefined } as const;
+      return { ok: true, stored: !known } as const;
+    });
+  }
+
+  /** Items whose receipt report is still waiting for outbox room, oldest first. */
+  waitingReceipts(limit: number): WaitingReceipt[] {
+    return this.#db
+      .prepare(
+        'SELECT item_id, project_id, run_id, received_at FROM inbox WHERE receipt_queued = 0 ORDER BY received_at, item_id LIMIT ?',
+      )
+      .all(limit) as unknown as WaitingReceipt[];
+  }
+
+  /** Queues a waiting receipt report. False when the outbox has no report room left. */
+  queueReceipt(itemId: string, entry: NewOutboxEntry, now: string): boolean {
+    return this.#transaction(() => {
+      if (!this.#insertOutbox(entry, now)) return false;
+      this.#markReceiptQueued(itemId);
+      return true;
     });
   }
 
@@ -228,12 +323,18 @@ export class LocalStore {
    * Queues an outbox entry under its own request ID, which never changes afterwards (rule H04).
    * Reports may use the outbox only up to `maxOutbox - reservedForCommands`; commands may use all
    * of it. A full outbox refuses the new entry and drops nothing already queued. The same request
-   * ID queued twice is kept once.
+   * ID with the same payload is kept once; with a different payload it is refused.
    */
   enqueue(entry: NewOutboxEntry, now: string): EnqueueResult {
     return this.#transaction(() => {
-      const existing = this.#db.prepare('SELECT 1 FROM outbox WHERE request_id = ?').get(entry.request_id);
-      if (existing !== undefined) return { ok: true, queued: false } as const;
+      const existing = this.#db
+        .prepare('SELECT payload_hash FROM outbox WHERE request_id = ?')
+        .get(entry.request_id) as { payload_hash: string } | undefined;
+      if (existing !== undefined) {
+        return existing.payload_hash === canonicalPayloadHash(entry.payload)
+          ? ({ ok: true, queued: false } as const)
+          : ({ ok: false, reason: 'request_id_conflict' } as const);
+      }
       return this.#insertOutbox(entry, now)
         ? ({ ok: true, queued: true } as const)
         : ({ ok: false, reason: 'outbox_full' } as const);
@@ -255,12 +356,15 @@ export class LocalStore {
     ).map((row) => ({ ...row, payload: JSON.parse(row.payload) as unknown }));
   }
 
+  /** Records the link's state. `error` must be a short code; anything else is stored as `error`. */
   setConnection(
     projectId: string,
     state: string,
     now: string,
     details: { generation?: number; error?: string } = {},
   ): void {
+    const error =
+      details.error === undefined ? null : ERROR_CODE.test(details.error) ? details.error : 'error';
     this.#db
       .prepare(
         `INSERT INTO connection (project_id, state, connection_generation, last_error, updated_at)
@@ -269,7 +373,7 @@ export class LocalStore {
            SET state = excluded.state, connection_generation = excluded.connection_generation,
                last_error = excluded.last_error, updated_at = excluded.updated_at`,
       )
-      .run(projectId, state, details.generation ?? null, details.error ?? null, now);
+      .run(projectId, state, details.generation ?? null, error, now);
   }
 
   connections(): ConnectionState[] {
@@ -330,11 +434,17 @@ export class LocalStore {
   }
 
   /** Queue depths for status. Counts only: no item or command contents. */
-  depths(): { readonly inbox: number; readonly outbox_commands: number; readonly outbox_reports: number } {
+  depths(): {
+    readonly inbox: number;
+    readonly outbox_commands: number;
+    readonly outbox_reports: number;
+    readonly receipts_waiting: number;
+  } {
     return {
       inbox: this.#count("SELECT count(*) AS n FROM inbox WHERE state = 'received'"),
       outbox_commands: this.#count("SELECT count(*) AS n FROM outbox WHERE kind = 'command'"),
       outbox_reports: this.#count("SELECT count(*) AS n FROM outbox WHERE kind = 'report'"),
+      receipts_waiting: this.#count('SELECT count(*) AS n FROM inbox WHERE receipt_queued = 0'),
     };
   }
 
@@ -355,7 +465,10 @@ export class LocalStore {
     ).map((row) => ({ ...row, from_snapshot: row.from_snapshot === 1 }));
   }
 
-  /** Test seam: makes every later write fail, as a full or read-only disk would (stress H02). */
+  /**
+   * Test seam: makes every later write fail, as a full or read-only disk would (stress H02).
+   * Production code never calls it.
+   */
   simulateWriteFailure(): void {
     this.#db.exec('PRAGMA query_only = ON');
   }
@@ -370,42 +483,60 @@ export class LocalStore {
     if (total >= room) return false;
     this.#db
       .prepare(
-        'INSERT INTO outbox (request_id, project_id, kind, payload, created_at) VALUES (?, ?, ?, ?, ?)',
+        'INSERT INTO outbox (request_id, project_id, kind, payload, payload_hash, created_at) VALUES (?, ?, ?, ?, ?, ?)',
       )
-      .run(entry.request_id, entry.project_id, entry.kind, JSON.stringify(entry.payload), now);
+      .run(
+        entry.request_id,
+        entry.project_id,
+        entry.kind,
+        JSON.stringify(entry.payload),
+        canonicalPayloadHash(entry.payload),
+        now,
+      );
     return true;
+  }
+
+  #markReceiptQueued(itemId: string): void {
+    this.#db.prepare('UPDATE inbox SET receipt_queued = 1 WHERE item_id = ?').run(itemId);
   }
 
   #count(query: string): number {
     return (this.#db.prepare(query).get() as { n: number }).n;
   }
 
+  /**
+   * Runs `fn` in one transaction. Tracks the transaction itself rather than relying on
+   * `isTransaction`, which needs Node 22.16; the repo supports 22.13.
+   */
   #transaction<T>(fn: () => T): T {
     this.#db.exec('BEGIN IMMEDIATE');
+    this.#inTransaction = true;
     try {
       const result = fn();
       this.#db.exec('COMMIT');
       return result;
     } catch (error) {
-      if (this.#db.isTransaction) this.#db.exec('ROLLBACK');
+      try {
+        this.#db.exec('ROLLBACK');
+      } catch {
+        // SQLite already rolled back (for example after a full disk); nothing is left open.
+      }
       throw error;
+    } finally {
+      this.#inTransaction = false;
     }
   }
 }
 
-export interface NewOutboxEntry {
-  readonly request_id: string;
-  readonly project_id: string;
-  readonly kind: 'command' | 'report';
-  readonly payload: unknown;
+function isBusy(error: unknown): boolean {
+  const e = error as { errcode?: unknown; message?: unknown } | null;
+  return e?.errcode === 5 || e?.errcode === 6 || /locked|busy/i.test(String(e?.message ?? ''));
 }
 
 /** Applies pending migrations, tracked in `user_version`. Refuses a store from a newer build. */
 function migrate(db: DatabaseSync): void {
   const version = (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
-  if (version > MIGRATIONS.length) {
-    throw new Error(`store is at schema ${version}, this build knows ${MIGRATIONS.length}`);
-  }
+  if (version > MIGRATIONS.length) throw new StoreTooNewError(version);
   for (let next = version; next < MIGRATIONS.length; next++) {
     db.exec('BEGIN IMMEDIATE');
     try {
@@ -413,7 +544,11 @@ function migrate(db: DatabaseSync): void {
       db.exec(`PRAGMA user_version = ${next + 1}`);
       db.exec('COMMIT');
     } catch (error) {
-      db.exec('ROLLBACK');
+      try {
+        db.exec('ROLLBACK');
+      } catch {
+        // Already rolled back.
+      }
       throw error;
     }
   }
