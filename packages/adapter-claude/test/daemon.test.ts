@@ -7,7 +7,7 @@ import { formatId } from '@consort/protocol';
 import { afterAll, describe, expect, it } from 'vitest';
 
 import { Daemon } from '../src/daemon/daemon.js';
-import { checkPrivate } from '../src/store/paths.js';
+import { checkPrivate, parseAllowTrustees } from '../src/store/paths.js';
 import { LocalStore, StoreLockedError } from '../src/store/store.js';
 
 import {
@@ -76,6 +76,18 @@ describe('the local store', () => {
       expect(checkPrivate(dir)).toEqual({ private: true });
     },
   );
+
+  it('reads a Windows access list as allowing everyone when it is missing or NULL', () => {
+    expect(parseAllowTrustees('O:BAG:SYD:PAI(A;OICI;FA;;;S-1-5-21-1-2-3-1001)')).toEqual([
+      'S-1-5-21-1-2-3-1001',
+    ]);
+    // Deny entries don't grant; callback allow entries do; the audit list is not read.
+    expect(
+      parseAllowTrustees('D:P(D;;FA;;;BU)(XA;;FR;;;AU;(WIN://SYSAPPID Contains "x"))S:(AU;SA;FA;;;WD)'),
+    ).toEqual(['AU']);
+    expect(parseAllowTrustees('O:BAG:SY')).toEqual(['WD']);
+    expect(parseAllowTrustees('D:NO_ACCESS_CONTROL')).toEqual(['WD']);
+  });
 
   it('only one store can hold a folder at a time', () => {
     const dir = tempDir();

@@ -150,16 +150,34 @@ function sddlAllowTrustees(path: string): string[] {
       readFileSync(out, 'utf16le')
         .replace(/^\uFEFF/, '')
         .split(/\r?\n/)[1] ?? '';
-    const dacl = sddl.slice(sddl.indexOf('D:'));
-    const trustees: string[] = [];
-    // Each entry: (type;flags;rights;object;inherited object;trustee). Deny entries don't grant.
-    for (const match of dacl.matchAll(/\(([A-Z]+);[^;]*;[^;]*;[^;]*;[^;]*;([^)]+)\)/g)) {
-      if (match[1] === 'A' || match[1] === 'OA') trustees.push(match[2]!);
-    }
-    return trustees;
+    return parseAllowTrustees(sddl);
   } finally {
     if (existsSync(out)) rmSync(out, { force: true });
   }
+}
+
+/** Entry types that grant access: plain, object, callback and callback-object allow entries. */
+const ALLOW_TYPES = new Set(['A', 'OA', 'XA', 'ZA']);
+
+/**
+ * The trustees an SDDL string's access list allows. No access list at all, or a NULL one
+ * (`NO_ACCESS_CONTROL`), lets everyone in, so it reads as an allow entry for Everyone (WD).
+ * Exported for tests.
+ */
+export function parseAllowTrustees(sddl: string): string[] {
+  const start = sddl.indexOf('D:');
+  if (start < 0) return ['WD'];
+  // The access list runs until the audit list (S:), if there is one.
+  const end = sddl.indexOf('S:', start);
+  const dacl = sddl.slice(start, end < 0 ? undefined : end);
+  if (dacl.includes('NO_ACCESS_CONTROL')) return ['WD'];
+  const trustees: string[] = [];
+  // Each entry: (type;flags;rights;object;inherited object;trustee[;condition]). Deny entries
+  // don't grant.
+  for (const match of dacl.matchAll(/\(([A-Z]+);[^;]*;[^;]*;[^;]*;[^;]*;([^;)]+)/g)) {
+    if (ALLOW_TYPES.has(match[1]!)) trustees.push(match[2]!);
+  }
+  return trustees;
 }
 
 /** The well-known SIDs SDDL writes as two-letter aliases. */

@@ -46,6 +46,12 @@ The coordinator connection arrives in #28. Until then the daemon has no link, so
 - **Limits.** A connection must send an authorized request within one second or it is closed. Connections and request lines are capped.
 - **Deadlines.** IPC calls end by the caller's deadline with a result or an error and never throw, so hooks never wait on the network.
 
+### Known limits
+
+- **Request parameters are not secret on Windows.** Pipe names can be listed while the daemon runs, and `daemon.endpoint` outlives a crash. Another account that claims a dead daemon's pipe gets no answer accepted, but it does see the request's parameters. Today's methods (`ping`, `status`) send none. Before MCP tools and hooks (#29, #39) send arguments, the client must check the daemon's proof before it sends parameters, and the proofs must cover parameters and results.
+- **Local denial of service.** Another account that has listed the pipe name can hold connection slots until each one's authorization deadline. It can make hooks see `daemon_unavailable`, but it can't read or change anything.
+- **No direct reads of the store.** The store is held in exclusive locking mode, so no other process can read it, not even read-only. Hooks and MCP tools read local state through IPC.
+
 ## SQLite binding
 
 The store uses Node's built-in `node:sqlite`:
