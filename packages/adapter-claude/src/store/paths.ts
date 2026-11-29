@@ -46,9 +46,8 @@ export function securePrivateDir(dir: string): void {
   // Drop inherited entries and replace the user's own with full control.
   icacls([dir, '/inheritance:r', '/grant:r', `*${self}:(OI)(CI)F`]);
   // Then remove every explicit grant to anyone else.
-  for (const trustee of allowTrustees(dir)) {
-    if (trustee === self) continue;
-    const sid = SDDL_ALIASES[trustee] ?? (trustee.startsWith('S-') ? trustee : undefined);
+  for (const { trustee, sid } of allowTrustees(dir)) {
+    if (sid === self) continue;
     if (sid === undefined) throw new NotPrivateError(`unrecognised access entry ${trustee}`);
     icacls([dir, '/remove:g', `*${sid}`]);
   }
@@ -79,14 +78,70 @@ export function checkPrivate(path: string): PrivacyCheck {
       : { private: false, reason: `mode ${mode.toString(8)} grants group or other access` };
   }
   const self = currentUserSid();
-  const others = allowTrustees(path).filter((trustee) => trustee !== self);
+  // An entry whose SID cannot be worked out counts as someone else's.
+  const others = allowTrustees(path)
+    .filter(({ sid }) => sid !== self)
+    .map(({ trustee }) => trustee);
   return others.length === 0
     ? { private: true }
     : { private: false, reason: `also readable by ${others.join(', ')}` };
 }
 
+interface AllowEntry {
+  /** As SDDL writes it: a SID, or an alias such as BA, SY or LA. */
+  readonly trustee: string;
+  /** The SID it stands for, or undefined when it cannot be worked out. */
+  readonly sid: string | undefined;
+}
+
+/** The allow entries on `path`, each with the SID it grants. */
+function allowTrustees(path: string): AllowEntry[] {
+  return sddlAllowTrustees(path).map((trustee) => ({ trustee, sid: sidOf(trustee) }));
+}
+
+/**
+ * The SID an SDDL trustee stands for. Most aliases are fixed SIDs. A few are relative to this
+ * machine or its domain, such as LA (the built-in Administrator, which is the account GitHub's
+ * Windows runners use) and LG, so those are asked of Windows itself, once each.
+ */
+function sidOf(trustee: string): string | undefined {
+  if (trustee.startsWith('S-')) return trustee;
+  const fixed = SDDL_ALIASES[trustee];
+  if (fixed !== undefined) return fixed;
+  if (!/^[A-Z]{2}$/.test(trustee)) return undefined;
+  if (!resolvedAliases.has(trustee)) resolvedAliases.set(trustee, resolveAlias(trustee));
+  return resolvedAliases.get(trustee);
+}
+
+const resolvedAliases = new Map<string, string | undefined>();
+
+function resolveAlias(alias: string): string | undefined {
+  try {
+    // The alias is two capital letters (checked above), so it is safe inside the command.
+    const out = execFileSync(
+      join(
+        process.env['SystemRoot'] ?? 'C:\\Windows',
+        'System32',
+        'WindowsPowerShell',
+        'v1.0',
+        'powershell.exe',
+      ),
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        `[Security.Principal.SecurityIdentifier]::new('${alias}').Value`,
+      ],
+      { encoding: 'latin1', windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] },
+    ).trim();
+    return /^S-1-[\d-]+$/.test(out) ? out : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Trustees of the allow entries on `path`, as SIDs or SDDL aliases (such as BA or SY). */
-function allowTrustees(path: string): string[] {
+function sddlAllowTrustees(path: string): string[] {
   const out = join(tmpdir(), `consort-acl-${randomBytes(8).toString('hex')}.txt`);
   try {
     icacls([path, '/save', out, '/q']);

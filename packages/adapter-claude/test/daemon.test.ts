@@ -59,6 +59,24 @@ describe('the local store', () => {
     expect(checkPrivate(join(dir, 'store.db'))).toEqual({ private: true });
   });
 
+  it.runIf(process.platform === 'win32')(
+    'a grant to a machine-relative account (SDDL alias LG) is recognised and removed',
+    () => {
+      // SDDL writes this machine's built-in accounts as aliases (LA, LG) rather than SIDs. GitHub's
+      // Windows runners run as the built-in Administrator, so the user's own entry reads as LA.
+      const dir = join(tempDir(), 'guest folder');
+      mkdirSync(dir);
+      execFileSync(join(process.env['SystemRoot'] ?? 'C:\\Windows', 'System32', 'icacls.exe'), [
+        dir,
+        '/grant',
+        '*LG:(OI)(CI)R',
+      ]);
+      expect(checkPrivate(dir)).toMatchObject({ private: false, reason: expect.stringContaining('LG') });
+      LocalStore.open(dir).close();
+      expect(checkPrivate(dir)).toEqual({ private: true });
+    },
+  );
+
   it('only one store can hold a folder at a time', () => {
     const dir = tempDir();
     const first = LocalStore.open(dir);
