@@ -143,10 +143,13 @@ export const MIGRATIONS: readonly Migration[] = [
       'CREATE UNIQUE INDEX outbox_by_run_seq ON outbox (run_id, seq)',
       'CREATE INDEX outbox_by_run_state_due ON outbox (run_id, state, next_attempt_at)',
       // The last inbox position issued to each run, so a position is never reused, even after
-      // settled rows are pruned by the retention policy (#73).
+      // settled rows are pruned by the retention policy (#73). `resync_since` is set when the
+      // run's outbox filled: no items are queued for it until it has taken a snapshot (#13).
       `CREATE TABLE outbox_positions (
         run_id TEXT PRIMARY KEY,
-        last_seq INTEGER NOT NULL CHECK (last_seq >= 1)
+        last_seq INTEGER NOT NULL CHECK (last_seq >= 0),
+        resync_since TEXT,
+        dropped INTEGER NOT NULL DEFAULT 0 CHECK (dropped >= 0)
       )`,
     ],
   },

@@ -1,14 +1,16 @@
 // Delivers the run outbox: after each commit, on each alarm, and when a run connects (#12).
 //
-// A delivery pass, per connected run:
+// A delivery pass, per connected run with something due:
 //   1. In one transaction: resolve the run's current standing (rule H06), cancel what it may no
 //      longer receive, stall what ran out of attempts, and record the rest as sent with their
 //      next retry time.
-//   2. Outside it: hand each claimed item to the transport, in inbox order.
+//   2. Outside it: hand each claimed item to the transport, in inbox order. If the connection
+//      closes part-way, the items that never left get their claim back.
 // Then the alarm is set to the earliest retry among connected runs, or cleared. Offline runs are
 // left out of both steps, so their rows wait without consuming attempts or waking the object
-// (stress C08). Because every retry time is in storage, a restarted object re-arms its alarm
-// from the outbox alone (stress C03, rule H10).
+// (stress C08). A run whose pass failed is retried after the longest retry delay, never in a
+// tight loop and never forgotten. Because every retry time is in storage, a restarted object
+// re-arms its alarm from the outbox alone (stress C03, rule H10).
 import type { EventRecord } from '@consort/protocol';
 
 import type { StoragePort } from '../db/sql.js';
@@ -16,17 +18,20 @@ import { loadMeta } from '../mutations/apply.js';
 import type { AuthorityPort } from '../mutations/registry.js';
 
 import type { OutboxConfig } from './config.js';
-import type { AlarmPort, OutboxDelivery, RunTransport } from './ports.js';
+import type { AlarmPort, RunTransport } from './ports.js';
 import {
   acknowledge,
   cancelRun,
   claimDue,
+  clearResync,
   dueRuns,
   earliestDue,
   makeDueNow,
   outboxStatus,
+  unclaim,
   type AckResult,
   type CancelReason,
+  type ClaimResult,
   type OutboxStatus,
 } from './store.js';
 
@@ -38,21 +43,33 @@ export interface OutboxOptions {
   readonly config: OutboxConfig;
   readonly now: () => Date;
   readonly random: () => number;
-  /** Receives events written by delivery itself (`delivery.stalled`), after their commit. */
+  /** Receives events written by delivery itself (`delivery.*`), after their commit. */
   readonly published: (events: readonly EventRecord[]) => void;
   readonly report: (error: unknown) => void;
 }
 
+/** How a run's pass ended: served, left alone (offline or nothing to do), or failed. */
+type PassOutcome = 'served' | 'idle' | 'failed';
+
 export class Outbox {
   readonly #o: OutboxOptions;
+  /** The alarm this object last set: a time, null for cleared, undefined when not known. */
+  #alarmAt: number | null | undefined;
 
   constructor(options: OutboxOptions) {
     this.#o = options;
   }
 
+  /** The alarm fired, so it is no longer set; deliver what is due. Never throws. */
+  onAlarm(): void {
+    this.#alarmAt = undefined;
+    this.deliver();
+  }
+
   /** Sends everything due to every connected run, then re-arms the alarm. Never throws. */
   deliver(): void {
-    const skipped = new Set<string>();
+    const idle = new Set<string>();
+    const failed = new Set<string>();
     let due: readonly string[] = [];
     try {
       due = dueRuns(this.#o.storage.sql, this.#connected(), this.#o.now().toISOString());
@@ -60,9 +77,11 @@ export class Outbox {
       this.#o.report(error);
     }
     for (const runId of due) {
-      if (!this.#deliverRun(runId)) skipped.add(runId);
+      const outcome = this.#deliverRun(runId);
+      if (outcome === 'idle') idle.add(runId);
+      if (outcome === 'failed') failed.add(runId);
     }
-    this.rearm(skipped);
+    this.rearm(idle, failed);
   }
 
   /** A run's adapter connected: everything it has not acknowledged is due now. */
@@ -87,36 +106,52 @@ export class Outbox {
     return result;
   }
 
+  resyncCompleted(runId: string): boolean | undefined {
+    return this.#write(() => clearResync(this.#o.storage.sql, runId));
+  }
+
   status(runId: string): OutboxStatus {
     return outboxStatus(this.#o.storage.sql, runId, this.#o.now());
   }
 
   /**
    * Sets the alarm to the earliest retry among connected runs, never sooner than the minimum
-   * delay, or clears it when nothing is due for anyone connected. `except` leaves out runs a
-   * pass just skipped, so a run that cannot be served now does not keep waking the object.
+   * delay, or clears it when nothing is due for anyone connected. `idle` runs are left out: they
+   * went offline or had nothing to send. `failed` runs are retried after the longest retry
+   * delay, so a persistent fault neither spins nor leaves their rows without a retry.
    */
-  rearm(except: ReadonlySet<string> = new Set()): void {
+  rearm(idle: ReadonlySet<string> = new Set(), failed: ReadonlySet<string> = new Set()): void {
     try {
-      const runs = this.#connected().filter((runId) => !except.has(runId));
+      const now = this.#o.now().getTime();
+      const runs = this.#connected().filter((runId) => !idle.has(runId) && !failed.has(runId));
       const at = earliestDue(this.#o.storage.sql, runs);
-      if (at === undefined) {
-        this.#o.alarm.clear();
+      const candidates = [
+        ...(at === undefined ? [] : [Date.parse(at)]),
+        ...(failed.size === 0 ? [] : [now + this.#o.config.maxDelayMs]),
+      ];
+      if (candidates.length === 0) {
+        this.#setAlarm(null);
         return;
       }
-      const soonest = this.#o.now().getTime() + this.#o.config.minAlarmDelayMs;
-      this.#o.alarm.set(Math.max(Date.parse(at), soonest));
+      this.#setAlarm(Math.max(Math.min(...candidates), now + this.#o.config.minAlarmDelayMs));
     } catch (error) {
       this.#o.report(error);
     }
   }
 
-  /** One run's pass. False when the run could not be served now and should not set the alarm. */
-  #deliverRun(runId: string): boolean {
+  /** Writes the alarm only when it changes: every commit re-arms, and most change nothing. */
+  #setAlarm(at: number | null): void {
+    if (this.#alarmAt === at) return;
+    if (at === null) this.#o.alarm.clear();
+    else this.#o.alarm.set(at);
+    this.#alarmAt = at;
+  }
+
+  #deliverRun(runId: string): PassOutcome {
     const principal = this.#o.transport.connection(runId);
-    if (principal === undefined) return false;
+    if (principal === undefined) return 'idle';
     const { storage } = this.#o;
-    let claimed;
+    let claimed: ClaimResult | undefined;
     try {
       claimed = storage.transactionSync(() => {
         const sql = storage.sql;
@@ -127,7 +162,7 @@ export class Outbox {
         if (!standing.ok) {
           // Revoked, removed or otherwise refused: nothing more is released to this run (H06).
           cancelRun(sql, runId, 'revoked', now.toISOString());
-          return { deliveries: [], events: [], cancelled: 0 };
+          return { deliveries: [], claims: [], events: [] };
         }
         if (standing.authority.run_id !== runId) {
           throw new Error('outbox: the connection is not bound to the run it was listed under');
@@ -144,9 +179,9 @@ export class Outbox {
     } catch (error) {
       // Nothing was claimed; the rows keep their retry times.
       this.#o.report(error);
-      return false;
+      return 'failed';
     }
-    if (claimed === undefined) return false;
+    if (claimed === undefined) return 'idle';
     if (claimed.events.length > 0) {
       try {
         this.#o.published(claimed.events);
@@ -154,20 +189,21 @@ export class Outbox {
         this.#o.report(error);
       }
     }
-    this.#send(claimed.deliveries);
-    return true;
+    return this.#send(claimed) ? 'served' : 'idle';
   }
 
-  #send(deliveries: readonly OutboxDelivery[]): void {
-    for (const delivery of deliveries) {
+  /** False when the connection closed part-way; the items that never left get their claim back. */
+  #send(claimed: ClaimResult): boolean {
+    for (const [index, delivery] of claimed.deliveries.entries()) {
       try {
         this.#o.transport.send(delivery);
       } catch {
-        // The connection went away. Every claimed row is recorded as sent with a retry time,
-        // so the rest go out on the next connection or alarm, carrying the same positions.
-        return;
+        const unsent = claimed.claims.slice(index);
+        this.#write(() => unclaim(this.#o.storage.sql, unsent));
+        return false;
       }
     }
+    return true;
   }
 
   #connected(): readonly string[] {

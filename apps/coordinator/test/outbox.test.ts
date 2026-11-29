@@ -1,5 +1,5 @@
 // Run outbox delivery (issue #12; rules H05, H06, H10; stress C03, C04, C08, H05).
-import { formatId, untrusted } from '@consort/protocol';
+import { checkSequence, formatId, untrusted, type SequenceState } from '@consort/protocol';
 import { describe, expect, it } from 'vitest';
 
 import { first } from '../src/db/sql.js';
@@ -9,13 +9,29 @@ import { DEFAULT_OUTBOX_CONFIG, retryDelay, type OutboxConfig } from '../src/out
 import type { AlarmPort, OutboxDelivery, RunTransport } from '../src/outbox/ports.js';
 import { enqueueInboxItem } from '../src/outbox/store.js';
 
-import { ALICE, agentMember, alice, aliceAgent, commandText, member, RUN, setup } from './support/harness.js';
+import {
+  ALICE,
+  agentMember,
+  alice,
+  aliceAgent,
+  BLAIR,
+  commandText,
+  member,
+  RUN,
+  setup,
+} from './support/harness.js';
 import { memoryStorage, snapshot, type TestStorage } from './support/sqlite.js';
 
 const QUESTION = formatId('question', 'questionAAA1');
 const PACKAGE_A = formatId('package', 'packageAAA01');
 const PACKAGE_B = formatId('package', 'packageBBB02');
 const OTHER_RUN = formatId('run', 'runBBBBBBB02');
+/** Blair's agent, on a run of its own. */
+const blairAgent: Principal = {
+  kind: 'agent_run',
+  user_id: BLAIR,
+  connection_id: formatId('connection', 'connBBBBBB02'),
+};
 const START = Date.parse('2026-11-28T10:00:00.000Z');
 
 /** A run's adapter sockets, as #13 will provide them. */
@@ -70,12 +86,15 @@ function clock() {
 
 interface Target {
   scope: string;
+  /** The run the item is addressed to. Defaults to RUN. */
+  run?: string;
   maxOpenPerRun?: number;
 }
 
 /**
- * Creates a feature and queues an inbox item for RUN about it, in the same transaction. Stands in
- * for the inbox routing #35 adds; the item type is one the protocol already defines.
+ * Creates a feature and queues an inbox item about it for the target run, in the same
+ * transaction. Stands in for the inbox routing #35 adds; the item type is one the protocol
+ * already defines.
  */
 function queueingHandler(target: Target) {
   return defineHandler({
@@ -87,7 +106,7 @@ function queueingHandler(target: Target) {
       const queued = enqueueInboxItem(
         ctx.sql,
         {
-          run_id: RUN,
+          run_id: target.run ?? RUN,
           scope: target.scope,
           item: {
             type: 'question.answered',
@@ -101,7 +120,9 @@ function queueingHandler(target: Target) {
         },
         { maxOpenPerRun: target.maxOpenPerRun ?? DEFAULT_OUTBOX_CONFIG.maxOpenPerRun },
       );
-      return { result: { feature_id: feature.id, item_id: queued.item_id } };
+      return {
+        result: { feature_id: feature.id, item_id: queued.queued ? queued.item_id : null },
+      };
     },
   });
 }
@@ -147,6 +168,7 @@ function coordinator(
     members: [
       [alice, member('contributor')],
       [aliceAgent, options.agent ?? agentMember('project')],
+      [blairAgent, member('contributor', { scope: 'project', run_id: OTHER_RUN })],
     ],
     ...(options.broadcast === undefined ? {} : { broadcast: options.broadcast }),
   });
@@ -193,7 +215,7 @@ describe('run outbox delivery', () => {
     expect(w.alarm.at).toBeUndefined();
   });
 
-  it('an acknowledgement settles every earlier row, refuses positions never issued, and never goes back', () => {
+  it('an acknowledgement settles every earlier row, refuses positions never sent, and never goes back', () => {
     const w = world();
     w.transport.online.set(RUN, aliceAgent);
     const fixture = coordinator(w);
@@ -204,10 +226,10 @@ describe('run outbox delivery', () => {
       [3, 2],
     ]);
 
-    expect(fixture.core.acknowledgeDelivery(RUN, 4)).toEqual({ ok: false, reason: 'beyond_last_position' });
+    expect(fixture.core.acknowledgeDelivery(RUN, 4)).toEqual({ ok: false, reason: 'beyond_sent_position' });
     expect(fixture.core.acknowledgeDelivery(OTHER_RUN, 1)).toEqual({
       ok: false,
-      reason: 'beyond_last_position',
+      reason: 'beyond_sent_position',
     });
     expect(fixture.core.acknowledgeDelivery(RUN, 0)).toBeUndefined();
     expect(fixture.core.acknowledgeDelivery(RUN, 1.5)).toBeUndefined();
@@ -477,7 +499,7 @@ describe('run outbox delivery', () => {
     expect(w.transport.sent.map((d) => d.seq)).toEqual([1, 2, 3]);
   });
 
-  it('a connection listed under the wrong run is not served, cancels nothing and does not arm the alarm', () => {
+  it('a run whose pass fails is not served, cancels nothing, and is retried after the longest delay', () => {
     const w = world();
     const fixture = coordinator(w, {
       agent: member('contributor', { scope: 'project', run_id: OTHER_RUN }),
@@ -488,10 +510,17 @@ describe('run outbox delivery', () => {
     expect(w.transport.sent).toEqual([]);
     expect(rows(w.storage)).toEqual([{ seq: 1, state: 'pending', attempts: 0, cancel_reason: null }]);
     expect(fixture.errors.some((m) => m.includes('not bound to the run'))).toBe(true);
-    expect(w.alarm.at).toBeUndefined();
+    // Neither a tight loop nor a forgotten run: the next try is one maximum delay away.
+    expect(w.alarm.at).toBe(w.time.ms + 80_000);
+
+    // Once the fault clears, the alarm's pass delivers.
+    fixture.authority.set(aliceAgent, agentMember('project'));
+    w.time.set(w.alarm.at!);
+    fixture.core.deliver();
+    expect(w.transport.sent.map((d) => d.seq)).toEqual([1]);
   });
 
-  it('a socket that closes mid-batch leaves the rest recorded as sent, retried with the same positions', () => {
+  it('a socket that closes mid-batch gives the unsent rows back their attempts, and a reconnect sends them', () => {
     const w = world();
     expect(create(coordinator(w), 'One').ok).toBe(true);
     let sends = 0;
@@ -519,34 +548,168 @@ describe('run outbox delivery', () => {
     w.storage.db.prepare('UPDATE outbox_positions SET last_seq = 2').run();
     fixture.core.deliver();
     expect(w.transport.sent.map((d) => d.seq)).toEqual([1]);
+    // Item 2 never left, so it keeps its unsent state and costs no attempt.
     expect(rows(w.storage).map((r) => [r.state, r.attempts])).toEqual([
       ['sent', 1],
+      ['pending', 0],
+    ]);
+    // The connection is gone, so the run does not wake the object.
+    expect(w.alarm.at).toBeUndefined();
+
+    fixture.core.runConnected(RUN);
+    expect(w.transport.sent.map((d) => d.seq)).toEqual([1, 1, 2]);
+    expect(rows(w.storage).map((r) => [r.state, r.attempts])).toEqual([
+      ['sent', 2],
       ['sent', 1],
     ]);
-    w.time.set(w.alarm.at!);
-    fixture.core.deliver();
-    expect(w.transport.sent.map((d) => d.seq)).toEqual([1, 1, 2]);
   });
 
-  it('a run with too many unsettled items refuses the causing command and writes nothing (H10)', () => {
+  it('a full outbox marks its run for a resync instead of refusing anyone’s command (H10)', () => {
     const w = world();
     w.target.maxOpenPerRun = 2;
     const fixture = coordinator(w);
     expect(create(fixture, 'One').ok).toBe(true);
     expect(create(fixture, 'Two').ok).toBe(true);
-    const before = snapshot(w.storage.db);
-    expect(create(fixture, 'Three')).toMatchObject({
-      ok: false,
-      error: { code: 'limit_exceeded', limit: 2 },
-    });
-    // Only the rejected receipt, which lets a retry get the same answer.
-    expect(snapshot(w.storage.db)).toEqual({ ...before, command_receipts: before['command_receipts']! + 1 });
 
-    // Settling items makes room again.
+    // The run is offline and full. Alice's next command still commits; the item is not queued.
+    const third = create(fixture, 'Three');
+    expect(third).toMatchObject({ ok: true, result: { item_id: null } });
+    expect(rows(w.storage)).toHaveLength(2);
+    expect(fixture.core.deliveryStatus(RUN)).toMatchObject({
+      pending: 2,
+      resync: { since: new Date(START).toISOString(), dropped: 1 },
+    });
+
+    // Freeing room does not resume queuing: the run has missed an item and needs a snapshot.
     w.transport.online.set(RUN, aliceAgent);
     fixture.core.runConnected(RUN);
     expect(fixture.core.acknowledgeDelivery(RUN, 2)).toEqual({ ok: true, acked: 2 });
-    expect(create(fixture, 'Four').ok).toBe(true);
+    expect(create(fixture, 'Four')).toMatchObject({ ok: true, result: { item_id: null } });
+    expect(fixture.core.deliveryStatus(RUN)).toMatchObject({ resync: { dropped: 2 } });
+
+    // After the snapshot (#13), items are queued and sent again, at the next position.
+    expect(fixture.core.resyncCompleted(RUN)).toBe(true);
+    expect(fixture.core.resyncCompleted(RUN)).toBe(false);
+    expect(fixture.core.deliveryStatus(RUN)).not.toHaveProperty('resync');
+    expect(create(fixture, 'Five').ok).toBe(true);
+    expect(w.transport.sent.map((d) => [d.seq, d.prev_seq])).toEqual([
+      [1, 0],
+      [2, 1],
+      [3, 2],
+    ]);
+  });
+
+  it('frames skip cancelled positions, so a conforming client applies every one in order (gap.ts)', () => {
+    const w = world();
+    w.transport.online.set(RUN, aliceAgent);
+    const fixture = coordinator(w, { agent: agentMember([PACKAGE_A]) });
+    for (const scope of [PACKAGE_A, PACKAGE_B, PACKAGE_A, PACKAGE_B, PACKAGE_A]) {
+      w.target.scope = scope;
+      expect(create(fixture).ok).toBe(true);
+    }
+    expect(w.transport.sent.map((d) => [d.seq, d.prev_seq])).toEqual([
+      [1, 0],
+      [3, 1],
+      [5, 3],
+    ]);
+    let state: SequenceState = { recovery_epoch: fixture.epoch, last_seq: 0, from_snapshot: false };
+    for (const frame of w.transport.sent) {
+      expect(checkSequence(state, frame)).toEqual({ action: 'apply' });
+      state = { ...state, last_seq: frame.seq };
+    }
+    // A resend of the newest is recognised as a duplicate, not a gap.
+    w.time.set(w.alarm.at!);
+    fixture.core.deliver();
+    expect(checkSequence(state, w.transport.sent.at(-1)!)).toEqual({ action: 'duplicate' });
+  });
+
+  it('a stalled row is sent again on a new connection, with fresh attempts', () => {
+    const w = world();
+    w.transport.online.set(RUN, aliceAgent);
+    const fixture = coordinator(w);
+    expect(create(fixture, 'One').ok).toBe(true);
+    for (let i = 0; i < 3; i++) {
+      w.time.set(w.alarm.at!);
+      fixture.core.deliver();
+    }
+    expect(rows(w.storage)[0]).toMatchObject({ state: 'stalled', attempts: 3 });
+    expect(create(fixture, 'Two').ok).toBe(true);
+    // The stalled position stays in the stream, so item 2 follows it.
+    expect(w.transport.sent.at(-1)).toMatchObject({ seq: 2, prev_seq: 1 });
+
+    w.transport.online.delete(RUN);
+    w.transport.online.set(RUN, aliceAgent);
+    const before = w.transport.sent.length;
+    fixture.core.runConnected(RUN);
+    expect(w.transport.sent.slice(before).map((d) => d.seq)).toEqual([1, 2]);
+    expect(rows(w.storage)[0]).toMatchObject({ state: 'sent', attempts: 1 });
+    // Its stall stays on record.
+    expect(
+      w.storage.db.prepare("SELECT count(*) AS n FROM events WHERE type = 'delivery.stalled'").get(),
+    ).toEqual({ n: 1 });
+  });
+
+  it('an unreadable stored item is cancelled with an event and does not hold up the rest', () => {
+    const w = world();
+    const fixture = coordinator(w);
+    const events: string[] = [];
+    for (const title of ['One', 'Two']) expect(create(fixture, title).ok).toBe(true);
+    // As after a schema change that no longer accepts the stored shape.
+    w.storage.db.prepare("UPDATE outbox SET item = json_set(item, '$.extra', 1) WHERE seq = 1").run();
+    const restarted = coordinator(w, {
+      init: false,
+      broadcast: (published) => events.push(...published.map((e) => e.type)),
+    });
+    w.transport.online.set(RUN, aliceAgent);
+    restarted.core.runConnected(RUN);
+    expect(w.transport.sent.map((d) => [d.seq, d.prev_seq])).toEqual([[2, 0]]);
+    expect(rows(w.storage).map((r) => [r.state, r.cancel_reason])).toEqual([
+      ['cancelled', 'malformed'],
+      ['sent', null],
+    ]);
+    expect(events).toEqual(['delivery.cancelled']);
+    expect(restarted.errors).toEqual([]);
+  });
+
+  it('an offline run never sets the alarm while another run is connected (C08)', () => {
+    const w = world();
+    const fixture = coordinator(w);
+    // RUN is offline with an item due now; Blair's run is connected with a retry 5s away.
+    expect(create(fixture, 'For Alice').ok).toBe(true);
+    w.target.run = OTHER_RUN;
+    w.transport.online.set(OTHER_RUN, blairAgent);
+    expect(create(fixture, 'For Blair').ok).toBe(true);
+    expect(w.transport.sent.map((d) => d.run_id)).toEqual([OTHER_RUN]);
+    expect(w.alarm.at).toBe(START + 5_000);
+
+    // Once Blair's run settles, nothing connected is due, and the offline run stays quiet.
+    expect(fixture.core.acknowledgeDelivery(OTHER_RUN, 1)).toEqual({ ok: true, acked: 1 });
+    expect(w.alarm.at).toBeUndefined();
+    expect(rows(w.storage).find((r) => r.state === 'pending')).toMatchObject({ attempts: 0 });
+  });
+
+  it('an acknowledgement of a position that was queued but never sent is refused', () => {
+    const w = world();
+    const fixture = coordinator(w, { outbox: { batchSize: 1 } });
+    for (const title of ['One', 'Two']) expect(create(fixture, title).ok).toBe(true);
+    w.transport.online.set(RUN, aliceAgent);
+    fixture.core.runConnected(RUN);
+    expect(w.transport.sent.map((d) => d.seq)).toEqual([1]);
+    expect(fixture.core.acknowledgeDelivery(RUN, 2)).toEqual({ ok: false, reason: 'beyond_sent_position' });
+    expect(rows(w.storage).map((r) => r.state)).toEqual(['sent', 'pending']);
+    expect(fixture.core.acknowledgeDelivery(RUN, 1)).toEqual({ ok: true, acked: 1 });
+  });
+
+  it('the alarm is written only when its time changes', () => {
+    const w = world();
+    w.transport.online.set(RUN, aliceAgent);
+    const fixture = coordinator(w);
+    expect(create(fixture, 'One').ok).toBe(true);
+    const sets = w.alarm.sets;
+    // A commit that queues nothing for anyone leaves the alarm where it was.
+    w.target.run = formatId('run', 'runNobody0003');
+    expect(create(fixture, 'Two').ok).toBe(true);
+    expect(w.alarm.sets).toBe(sets);
   });
 
   it('a queued item gets a delivery record, and a malformed item writes nothing', () => {

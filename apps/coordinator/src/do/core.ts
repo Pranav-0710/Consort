@@ -138,7 +138,7 @@ export class CoordinatorCore {
 
   /** The alarm handler: sends every due outbox row to its connected run, then re-arms. */
   deliver(): void {
-    if (this.#state.status === 'ready') this.#outbox.deliver();
+    if (this.#state.status === 'ready') this.#outbox.onAlarm();
   }
 
   /** A run's adapter connected (#13): it is sent everything it has not acknowledged. */
@@ -164,7 +164,16 @@ export class CoordinatorCore {
     return this.#outbox.cancelRun(runId, reason);
   }
 
-  /** Unsettled items and the age of the oldest, for the run's transport status (#25). */
+  /**
+   * The run was given a snapshot at a recorded boundary (#13) after its outbox filled, so items
+   * are queued for it again. False when it was not awaiting one.
+   */
+  resyncCompleted(runId: string): boolean | undefined {
+    if (this.#state.status !== 'ready' || !isId('run', runId)) return undefined;
+    return this.#outbox.resyncCompleted(runId);
+  }
+
+  /** Unsettled items, the age of the oldest and any pending resync, for run status (#25). */
   deliveryStatus(runId: string): OutboxStatus | undefined {
     if (this.#state.status !== 'ready' || !isId('run', runId)) return undefined;
     return this.#outbox.status(runId);
@@ -457,7 +466,7 @@ export class CoordinatorCore {
   /** After a commit: tell web subscribers, then send whatever the commit queued for runs. */
   #afterCommit(events: readonly EventRecord[]): void {
     this.#broadcast(events);
-    this.deliver();
+    if (this.#state.status === 'ready') this.#outbox.deliver();
   }
 
   #broadcast(events: readonly EventRecord[]): void {
