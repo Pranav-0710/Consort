@@ -1,0 +1,420 @@
+// The daemon's local store (issue #14; rules H04, H05, H10; stress C04, C05, H02).
+//
+// One SQLite file in the private data folder, opened through Node's built-in `node:sqlite`.
+// Durability comes first: WAL with synchronous=FULL, so a committed write survives a crash or
+// power loss, and every multi-row change runs in one transaction.
+//
+// What it holds:
+//   - credentials: a path to each project's credential file, never the credential itself
+//   - connection: the coordinator link's state per project
+//   - cursors: per subscription, the last position stored and the cursor to acknowledge
+//   - inbox: items received from the coordinator, stored once per item ID
+//   - outbox: commands and reports waiting to be sent, each with a fixed request ID
+//   - runs: the Claude Code runs this daemon serves
+//   - hook_metrics: how long hook calls took, for the overhead budget
+import { DatabaseSync } from 'node:sqlite';
+import { join } from 'node:path';
+
+import { securePrivateDir, securePrivateFile } from './paths.js';
+
+const MIGRATIONS: readonly (readonly string[])[] = [
+  [
+    `CREATE TABLE credentials (
+      project_id TEXT PRIMARY KEY,
+      credential_path TEXT NOT NULL
+    )`,
+    `CREATE TABLE connection (
+      project_id TEXT PRIMARY KEY,
+      state TEXT NOT NULL,
+      connection_generation INTEGER,
+      last_error TEXT,
+      updated_at TEXT NOT NULL
+    )`,
+    `CREATE TABLE cursors (
+      project_id TEXT NOT NULL,
+      run_id TEXT NOT NULL,
+      recovery_epoch TEXT NOT NULL,
+      last_seq INTEGER NOT NULL CHECK (last_seq >= 0),
+      cursor TEXT,
+      from_snapshot INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (project_id, run_id)
+    )`,
+    `CREATE TABLE inbox (
+      item_id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL,
+      run_id TEXT NOT NULL,
+      seq INTEGER NOT NULL,
+      type TEXT NOT NULL,
+      item TEXT NOT NULL,
+      state TEXT NOT NULL DEFAULT 'received' CHECK (state IN ('received', 'supplied')),
+      received_at TEXT NOT NULL
+    )`,
+    'CREATE INDEX inbox_by_run ON inbox (project_id, run_id, seq)',
+    `CREATE TABLE outbox (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      request_id TEXT NOT NULL UNIQUE,
+      project_id TEXT NOT NULL,
+      kind TEXT NOT NULL CHECK (kind IN ('command', 'report')),
+      payload TEXT NOT NULL,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    )`,
+    `CREATE TABLE runs (
+      run_id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL,
+      context_generation INTEGER NOT NULL DEFAULT 0,
+      checkout_id TEXT,
+      updated_at TEXT NOT NULL
+    )`,
+    `CREATE TABLE hook_metrics (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      hook TEXT NOT NULL,
+      duration_ms INTEGER NOT NULL,
+      outcome TEXT NOT NULL,
+      recorded_at TEXT NOT NULL
+    )`,
+  ],
+];
+
+export interface StoreLimits {
+  /** Items held in the inbox before new ones are refused (and so not acknowledged). */
+  readonly maxInbox: number;
+  /** Outbox entries in total. */
+  readonly maxOutbox: number;
+  /** Outbox room only commands may use, so optional reports can never crowd them out. */
+  readonly reservedForCommands: number;
+  /** Hook metric rows kept; older ones are dropped. */
+  readonly maxHookMetrics: number;
+}
+
+/** Provisional until the soak tests in #69. */
+export const DEFAULT_STORE_LIMITS: StoreLimits = {
+  maxInbox: 5_000,
+  maxOutbox: 1_000,
+  reservedForCommands: 200,
+  maxHookMetrics: 1_000,
+};
+
+export interface CursorState {
+  readonly recovery_epoch: string;
+  readonly last_seq: number;
+  readonly cursor: string | null;
+  readonly from_snapshot: boolean;
+}
+
+export interface StoredFrame {
+  readonly project_id: string;
+  readonly run_id: string;
+  readonly recovery_epoch: string;
+  readonly seq: number;
+  readonly cursor: string;
+  readonly item: { readonly item_id: string; readonly type: string };
+}
+
+export type PersistResult =
+  { readonly ok: true; readonly stored: boolean } | { readonly ok: false; readonly reason: 'inbox_full' };
+
+export interface OutboxEntry {
+  readonly request_id: string;
+  readonly project_id: string;
+  readonly kind: 'command' | 'report';
+  readonly payload: unknown;
+  readonly attempts: number;
+  readonly created_at: string;
+}
+
+export type EnqueueResult =
+  { readonly ok: true; readonly queued: boolean } | { readonly ok: false; readonly reason: 'outbox_full' };
+
+export interface ConnectionState {
+  readonly project_id: string;
+  readonly state: string;
+  readonly connection_generation: number | null;
+  readonly last_error: string | null;
+  readonly updated_at: string;
+}
+
+export class LocalStore {
+  readonly #db: DatabaseSync;
+  readonly #limits: StoreLimits;
+
+  private constructor(db: DatabaseSync, limits: StoreLimits) {
+    this.#db = db;
+    this.#limits = limits;
+  }
+
+  /** Opens (or creates) the store in `dir`, which is made private to the current user first. */
+  static open(dir: string, limits: Partial<StoreLimits> = {}): LocalStore {
+    securePrivateDir(dir);
+    const file = join(dir, 'store.db');
+    const db = new DatabaseSync(file);
+    try {
+      db.exec('PRAGMA journal_mode = WAL');
+      db.exec('PRAGMA synchronous = FULL');
+      db.exec('PRAGMA busy_timeout = 2000');
+      migrate(db);
+      securePrivateFile(file);
+    } catch (error) {
+      db.close();
+      throw error;
+    }
+    return new LocalStore(db, { ...DEFAULT_STORE_LIMITS, ...limits });
+  }
+
+  close(): void {
+    if (this.#db.isOpen) this.#db.close();
+  }
+
+  cursor(projectId: string, runId: string): CursorState | undefined {
+    const row = this.#db
+      .prepare(
+        'SELECT recovery_epoch, last_seq, cursor, from_snapshot FROM cursors WHERE project_id = ? AND run_id = ?',
+      )
+      .get(projectId, runId) as
+      { recovery_epoch: string; last_seq: number; cursor: string | null; from_snapshot: number } | undefined;
+    return row === undefined ? undefined : { ...row, from_snapshot: row.from_snapshot === 1 };
+  }
+
+  /**
+   * Stores an inbox item and advances the subscription's cursor to it, in one transaction, so
+   * the cursor never names a position whose item is not on disk (stress C05). An item already
+   * stored under the same ID is not stored again (stress C04). Optionally queues a report in the
+   * same transaction.
+   */
+  persistFrame(frame: StoredFrame, item: unknown, now: string, report?: NewOutboxEntry): PersistResult {
+    return this.#transaction(() => {
+      const known = this.#db.prepare('SELECT 1 FROM inbox WHERE item_id = ?').get(frame.item.item_id);
+      if (known === undefined) {
+        const held = this.#count("SELECT count(*) AS n FROM inbox WHERE state = 'received'");
+        if (held >= this.#limits.maxInbox) return { ok: false, reason: 'inbox_full' } as const;
+        this.#db
+          .prepare(
+            'INSERT INTO inbox (item_id, project_id, run_id, seq, type, item, received_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+          )
+          .run(
+            frame.item.item_id,
+            frame.project_id,
+            frame.run_id,
+            frame.seq,
+            frame.item.type,
+            JSON.stringify(item),
+            now,
+          );
+      }
+      this.#db
+        .prepare(
+          `INSERT INTO cursors (project_id, run_id, recovery_epoch, last_seq, cursor, from_snapshot, updated_at)
+           VALUES (?, ?, ?, ?, ?, 0, ?)
+           ON CONFLICT (project_id, run_id) DO UPDATE
+             SET recovery_epoch = excluded.recovery_epoch, last_seq = excluded.last_seq,
+                 cursor = excluded.cursor, from_snapshot = 0, updated_at = excluded.updated_at
+             WHERE excluded.last_seq > cursors.last_seq OR excluded.recovery_epoch <> cursors.recovery_epoch`,
+        )
+        .run(frame.project_id, frame.run_id, frame.recovery_epoch, frame.seq, frame.cursor, now);
+      // A report that does not fit is left out; the item is stored either way.
+      if (known === undefined && report !== undefined) this.#insertOutbox(report, now);
+      return { ok: true, stored: known === undefined } as const;
+    });
+  }
+
+  inboxItems(projectId: string, runId: string): { readonly item_id: string; readonly seq: number }[] {
+    return this.#db
+      .prepare('SELECT item_id, seq FROM inbox WHERE project_id = ? AND run_id = ? ORDER BY seq')
+      .all(projectId, runId) as { item_id: string; seq: number }[];
+  }
+
+  /**
+   * Queues an outbox entry under its own request ID, which never changes afterwards (rule H04).
+   * Reports may use the outbox only up to `maxOutbox - reservedForCommands`; commands may use all
+   * of it. A full outbox refuses the new entry and drops nothing already queued. The same request
+   * ID queued twice is kept once.
+   */
+  enqueue(entry: NewOutboxEntry, now: string): EnqueueResult {
+    return this.#transaction(() => {
+      const existing = this.#db.prepare('SELECT 1 FROM outbox WHERE request_id = ?').get(entry.request_id);
+      if (existing !== undefined) return { ok: true, queued: false } as const;
+      return this.#insertOutbox(entry, now)
+        ? ({ ok: true, queued: true } as const)
+        : ({ ok: false, reason: 'outbox_full' } as const);
+    });
+  }
+
+  outbox(): OutboxEntry[] {
+    return (
+      this.#db
+        .prepare('SELECT request_id, project_id, kind, payload, attempts, created_at FROM outbox ORDER BY id')
+        .all() as {
+        request_id: string;
+        project_id: string;
+        kind: 'command' | 'report';
+        payload: string;
+        attempts: number;
+        created_at: string;
+      }[]
+    ).map((row) => ({ ...row, payload: JSON.parse(row.payload) as unknown }));
+  }
+
+  setConnection(
+    projectId: string,
+    state: string,
+    now: string,
+    details: { generation?: number; error?: string } = {},
+  ): void {
+    this.#db
+      .prepare(
+        `INSERT INTO connection (project_id, state, connection_generation, last_error, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT (project_id) DO UPDATE
+           SET state = excluded.state, connection_generation = excluded.connection_generation,
+               last_error = excluded.last_error, updated_at = excluded.updated_at`,
+      )
+      .run(projectId, state, details.generation ?? null, details.error ?? null, now);
+  }
+
+  connections(): ConnectionState[] {
+    return this.#db
+      .prepare(
+        'SELECT project_id, state, connection_generation, last_error, updated_at FROM connection ORDER BY project_id',
+      )
+      .all() as unknown as ConnectionState[];
+  }
+
+  /** Records where a project's credential file is. The credential itself is never stored here. */
+  setCredentialRef(projectId: string, credentialPath: string): void {
+    this.#db
+      .prepare(
+        `INSERT INTO credentials (project_id, credential_path) VALUES (?, ?)
+         ON CONFLICT (project_id) DO UPDATE SET credential_path = excluded.credential_path`,
+      )
+      .run(projectId, credentialPath);
+  }
+
+  credentialRef(projectId: string): string | undefined {
+    const row = this.#db
+      .prepare('SELECT credential_path FROM credentials WHERE project_id = ?')
+      .get(projectId) as { credential_path: string } | undefined;
+    return row?.credential_path;
+  }
+
+  upsertRun(
+    run: { run_id: string; project_id: string; context_generation: number; checkout_id?: string },
+    now: string,
+  ): void {
+    this.#db
+      .prepare(
+        `INSERT INTO runs (run_id, project_id, context_generation, checkout_id, updated_at) VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT (run_id) DO UPDATE SET project_id = excluded.project_id,
+           context_generation = excluded.context_generation, checkout_id = excluded.checkout_id,
+           updated_at = excluded.updated_at`,
+      )
+      .run(run.run_id, run.project_id, run.context_generation, run.checkout_id ?? null, now);
+  }
+
+  contextGeneration(runId: string): number {
+    const row = this.#db.prepare('SELECT context_generation FROM runs WHERE run_id = ?').get(runId) as
+      { context_generation: number } | undefined;
+    return row?.context_generation ?? 0;
+  }
+
+  /** Records one hook call. Only the newest `maxHookMetrics` are kept. */
+  recordHookMetric(hook: string, durationMs: number, outcome: string, now: string): void {
+    this.#transaction(() => {
+      this.#db
+        .prepare('INSERT INTO hook_metrics (hook, duration_ms, outcome, recorded_at) VALUES (?, ?, ?, ?)')
+        .run(hook, Math.max(0, Math.round(durationMs)), outcome, now);
+      this.#db
+        .prepare('DELETE FROM hook_metrics WHERE id <= (SELECT max(id) FROM hook_metrics) - ?')
+        .run(this.#limits.maxHookMetrics);
+    });
+  }
+
+  /** Queue depths for status. Counts only: no item or command contents. */
+  depths(): { readonly inbox: number; readonly outbox_commands: number; readonly outbox_reports: number } {
+    return {
+      inbox: this.#count("SELECT count(*) AS n FROM inbox WHERE state = 'received'"),
+      outbox_commands: this.#count("SELECT count(*) AS n FROM outbox WHERE kind = 'command'"),
+      outbox_reports: this.#count("SELECT count(*) AS n FROM outbox WHERE kind = 'report'"),
+    };
+  }
+
+  cursors(): (CursorState & { readonly project_id: string; readonly run_id: string })[] {
+    return (
+      this.#db
+        .prepare(
+          'SELECT project_id, run_id, recovery_epoch, last_seq, cursor, from_snapshot FROM cursors ORDER BY project_id, run_id',
+        )
+        .all() as {
+        project_id: string;
+        run_id: string;
+        recovery_epoch: string;
+        last_seq: number;
+        cursor: string | null;
+        from_snapshot: number;
+      }[]
+    ).map((row) => ({ ...row, from_snapshot: row.from_snapshot === 1 }));
+  }
+
+  /** Test seam: makes every later write fail, as a full or read-only disk would (stress H02). */
+  simulateWriteFailure(): void {
+    this.#db.exec('PRAGMA query_only = ON');
+  }
+
+  /** Inserts unless the outbox is full for this kind. False when refused. */
+  #insertOutbox(entry: NewOutboxEntry, now: string): boolean {
+    const total = this.#count('SELECT count(*) AS n FROM outbox');
+    const room =
+      entry.kind === 'command'
+        ? this.#limits.maxOutbox
+        : this.#limits.maxOutbox - this.#limits.reservedForCommands;
+    if (total >= room) return false;
+    this.#db
+      .prepare(
+        'INSERT INTO outbox (request_id, project_id, kind, payload, created_at) VALUES (?, ?, ?, ?, ?)',
+      )
+      .run(entry.request_id, entry.project_id, entry.kind, JSON.stringify(entry.payload), now);
+    return true;
+  }
+
+  #count(query: string): number {
+    return (this.#db.prepare(query).get() as { n: number }).n;
+  }
+
+  #transaction<T>(fn: () => T): T {
+    this.#db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = fn();
+      this.#db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      if (this.#db.isTransaction) this.#db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+}
+
+export interface NewOutboxEntry {
+  readonly request_id: string;
+  readonly project_id: string;
+  readonly kind: 'command' | 'report';
+  readonly payload: unknown;
+}
+
+/** Applies pending migrations, tracked in `user_version`. Refuses a store from a newer build. */
+function migrate(db: DatabaseSync): void {
+  const version = (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
+  if (version > MIGRATIONS.length) {
+    throw new Error(`store is at schema ${version}, this build knows ${MIGRATIONS.length}`);
+  }
+  for (let next = version; next < MIGRATIONS.length; next++) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const statement of MIGRATIONS[next]!) db.exec(statement);
+      db.exec(`PRAGMA user_version = ${next + 1}`);
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+}
