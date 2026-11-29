@@ -633,7 +633,7 @@ describe('run outbox delivery', () => {
     expect(w.transport.sent.at(-1)).toMatchObject({ seq: 3, prev_seq: 2 });
   });
 
-  it('an item that cannot be sent on a live connection stalls, and the items after it still go out', () => {
+  it('an item that cannot be sent on a live connection stalls visibly instead of blocking the run silently', () => {
     const w = world();
     const fixture = coordinator(w);
     for (const title of ['One', 'Two']) expect(create(fixture, title).ok).toBe(true);

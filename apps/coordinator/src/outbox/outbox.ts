@@ -207,7 +207,9 @@ export class Outbox {
    * gone, every item from that one on gets its claim back and the run is left idle until it
    * reconnects. If the connection is still there, the failing item keeps its claim, so its
    * attempt counts toward a stall, and only the items after it are given back to go out on the
-   * next pass: one item that cannot be sent never holds up the rest.
+   * next pass. A client following the gap rules still cannot apply those later items until the
+   * failing one is resolved (#13's gap fetch), but the run stalls visibly, with events, instead
+   * of blocking silently. The transport should throw only when the connection is gone (ports.ts).
    */
   #send(runId: string, claimed: ClaimResult): PassOutcome {
     for (const [index, delivery] of claimed.deliveries.entries()) {
