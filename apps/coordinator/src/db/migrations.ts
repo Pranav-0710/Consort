@@ -136,6 +136,9 @@ export const MIGRATIONS: readonly Migration[] = [
         attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
         next_attempt_at TEXT NOT NULL,
         last_sent_at TEXT,
+        -- When the row first stalled. Kept when a new connection revives it, so a stall is
+        -- reported once however often the run reconnects.
+        stalled_at TEXT,
         settled_at TEXT,
         cancel_reason TEXT,
         created_at TEXT NOT NULL
@@ -145,11 +148,14 @@ export const MIGRATIONS: readonly Migration[] = [
       // The last inbox position issued to each run, so a position is never reused, even after
       // settled rows are pruned by the retention policy (#73). `resync_since` is set when the
       // run's outbox filled: no items are queued for it until it has taken a snapshot (#13).
+      // `last_dropped_seq` is the event behind the newest item not queued, which that snapshot
+      // must cover.
       `CREATE TABLE outbox_positions (
         run_id TEXT PRIMARY KEY,
         last_seq INTEGER NOT NULL CHECK (last_seq >= 0),
         resync_since TEXT,
-        dropped INTEGER NOT NULL DEFAULT 0 CHECK (dropped >= 0)
+        dropped INTEGER NOT NULL DEFAULT 0 CHECK (dropped >= 0),
+        last_dropped_seq INTEGER
       )`,
     ],
   },

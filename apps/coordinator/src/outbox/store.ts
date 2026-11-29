@@ -4,16 +4,21 @@
 //   pending ──send──▶ sent ──cursor ack──▶ acked
 //      │               │ └─no ack in time──▶ sent again, until maxAttempts, then stalled
 //      │               │                     (a new connection makes a stalled row pending again)
-//      └───────────────┴──revoked, out of scope, another epoch or unreadable──▶ cancelled
+//      └───────────────┴──revoked, out of scope, another epoch, unreadable or
+//                         superseded by a snapshot──▶ cancelled
 // A send never acknowledges anything: only the run's cursor acknowledgement settles a row. Rows
 // for a run with no live connection are not touched, so an offline adapter consumes no attempts.
 // Delivery never deletes a row; pruning settled rows belongs to the retention policy (#73).
 //
 // A run's frames form one stream: every position except those cancelled before they were ever
-// sent. Each frame's `prev_seq` names the position before it in that stream, so a client never
-// waits for a position the coordinator will not serve (protocol gap.ts). A run whose outbox is
-// full stops receiving items and is marked for a resync: its next connection starts from a
-// snapshot of current state (#13) instead of a backlog, and nobody else's command is refused.
+// sent. Each frame's `prev_seq` names the position before it in that stream (protocol gap.ts),
+// so a position that was never sent never opens a gap. A position cancelled after it was sent
+// stays in the stream: a client that missed it will ask for it, and #13's gap fetch must answer
+// that it was cancelled (or send a snapshot) rather than leave the client waiting.
+//
+// A run whose outbox is full stops receiving items and is marked for a resync: its next
+// connection starts from a snapshot of current state (#13) instead of a backlog, and nobody
+// else's command is refused.
 //
 // Everything here runs inside a transaction the caller opened.
 import { InboxItemSchema, type InboxItem } from '@consort/protocol';
@@ -27,7 +32,7 @@ import { DEFAULT_OUTBOX_CONFIG, retryDelay, type OutboxConfig } from './config.j
 import type { OutboxDelivery } from './ports.js';
 
 export type OutboxState = 'pending' | 'sent' | 'acked' | 'stalled' | 'cancelled';
-export type CancelReason = 'revoked' | 'out_of_scope' | 'epoch_changed' | 'malformed';
+export type CancelReason = 'revoked' | 'out_of_scope' | 'epoch_changed' | 'malformed' | 'superseded';
 
 /** Rows still waiting to be delivered or settled by an acknowledgement. */
 const OPEN = "('pending', 'sent', 'stalled')";
@@ -87,11 +92,15 @@ export function enqueueInboxItem(
     )?.n ?? 0;
   if (resyncing !== null || open >= config.maxOpenPerRun) {
     sql.exec(
-      `INSERT INTO outbox_positions (run_id, last_seq, resync_since, dropped) VALUES (?, 0, ?, 1)
+      `INSERT INTO outbox_positions (run_id, last_seq, resync_since, dropped, last_dropped_seq)
+       VALUES (?, 0, ?, 1, ?)
        ON CONFLICT (run_id) DO UPDATE
-         SET resync_since = coalesce(resync_since, excluded.resync_since), dropped = dropped + 1`,
+         SET resync_since = coalesce(resync_since, excluded.resync_since),
+             dropped = dropped + 1,
+             last_dropped_seq = max(coalesce(last_dropped_seq, 0), excluded.last_dropped_seq)`,
       input.run_id,
       input.now,
+      input.item.source_seq,
     );
     return { queued: false, reason: 'resync_required' };
   }
@@ -135,17 +144,39 @@ export function enqueueInboxItem(
   return { queued: true, item_id, seq };
 }
 
+export type ResyncResult =
+  /** Items are queued for the run again; `superseded` backlog rows were settled by the snapshot. */
+  | { readonly ok: true; readonly superseded: number }
+  /** Not awaiting a resync, or the snapshot is older than an item that was not queued. */
+  | { readonly ok: false; readonly reason: 'not_resyncing' | 'snapshot_too_old' };
+
 /**
- * The run was given a snapshot at a recorded boundary (#13), so it is no longer behind: items
- * are queued for it again. False when it was not awaiting one.
+ * The run took a snapshot of project state as of event `boundarySeq` (#13). If that covers
+ * every item it was not sent, it is no longer behind: its unsettled items from events up to the
+ * boundary are cancelled as superseded, which also frees its outbox, and items are queued for it
+ * again. An older snapshot leaves it awaiting a newer one.
  */
-export function clearResync(sql: SqlPort, runId: string): boolean {
-  return (
-    sql.exec(
-      'UPDATE outbox_positions SET resync_since = NULL, dropped = 0 WHERE run_id = ? AND resync_since IS NOT NULL',
+export function clearResync(sql: SqlPort, runId: string, boundarySeq: number, now: string): ResyncResult {
+  const row = first(
+    sql.exec<{ since: string | null; last: number | null }>(
+      'SELECT resync_since AS since, last_dropped_seq AS last FROM outbox_positions WHERE run_id = ?',
       runId,
-    ).rowsWritten > 0
+    ),
   );
+  if (row === undefined || row.since === null) return { ok: false, reason: 'not_resyncing' };
+  if ((row.last ?? 0) > boundarySeq) return { ok: false, reason: 'snapshot_too_old' };
+  const superseded = sql.exec(
+    `UPDATE outbox SET state = 'cancelled', cancel_reason = 'superseded', settled_at = ?
+      WHERE run_id = ? AND state IN ${OPEN} AND json_extract(item, '$.source_seq') <= ?`,
+    now,
+    runId,
+    boundarySeq,
+  ).rowsWritten;
+  sql.exec(
+    'UPDATE outbox_positions SET resync_since = NULL, dropped = 0, last_dropped_seq = NULL WHERE run_id = ?',
+    runId,
+  );
+  return { ok: true, superseded };
 }
 
 type DueRow = {
@@ -160,6 +191,7 @@ type DueRow = {
   readonly recovery_epoch: string;
   readonly causal_request_id: string;
   readonly attempts: number;
+  readonly stalled_at: string | null;
 };
 
 /** A claimed row as it was before the claim, so an item that never left can be given back. */
@@ -201,7 +233,7 @@ export function claimDue(
   const rows = sql
     .exec<DueRow>(
       `SELECT id, state, next_attempt_at, last_sent_at, seq, item_id, scope, item, recovery_epoch,
-              causal_request_id, attempts
+              causal_request_id, attempts, stalled_at
          FROM outbox
         WHERE run_id = ? AND state IN ${DUE} AND next_attempt_at <= ?
         ORDER BY seq
@@ -224,18 +256,6 @@ export function claimDue(
       cancelRow(sql, row.id, 'out_of_scope', now);
       continue;
     }
-    if (row.attempts >= input.config.maxAttempts) {
-      sql.exec("UPDATE outbox SET state = 'stalled' WHERE id = ?", row.id);
-      events.push(
-        deliveryEvent(sql, input.meta, row, now, 'delivery.stalled', {
-          run_id: input.runId,
-          item_id: row.item_id,
-          seq: row.seq,
-          attempts: row.attempts,
-        }),
-      );
-      continue;
-    }
     // A stored item that no longer reads as an inbox item (say, after a schema change) can never
     // be sent: cancel it visibly rather than let it block the run's batch on every pass.
     const item = InboxItemSchema.safeParse(safeJson(row.item));
@@ -251,6 +271,25 @@ export function claimDue(
       );
       continue;
     }
+    if (row.attempts >= input.config.maxAttempts) {
+      sql.exec(
+        "UPDATE outbox SET state = 'stalled', stalled_at = coalesce(stalled_at, ?) WHERE id = ?",
+        now,
+        row.id,
+      );
+      // Reported once: a revived row that stalls again adds nothing to the project log (H10).
+      if (row.stalled_at === null) {
+        events.push(
+          deliveryEvent(sql, input.meta, row, now, 'delivery.stalled', {
+            run_id: input.runId,
+            item_id: row.item_id,
+            seq: row.seq,
+            attempts: row.attempts,
+          }),
+        );
+      }
+      continue;
+    }
     const attempts = row.attempts + 1;
     const next = new Date(
       input.now.getTime() + retryDelay(input.config, attempts, input.random),
@@ -263,17 +302,21 @@ export function claimDue(
       row.id,
     );
     // Read after this loop's own cancellations, so a position cancelled just now is skipped.
+    // Walks back from this position and stops at the first match, so the cost is the run of
+    // never-sent cancellations just before it, not the run's whole history.
     const prev =
       first(
-        sql.exec<{ prev: number | null }>(
-          `SELECT max(seq) AS prev FROM outbox
+        sql.exec<{ seq: number }>(
+          `SELECT seq FROM outbox
             WHERE run_id = ? AND seq < ? AND recovery_epoch = ?
-              AND NOT (state = 'cancelled' AND last_sent_at IS NULL)`,
+              AND NOT (state = 'cancelled' AND last_sent_at IS NULL)
+            ORDER BY seq DESC
+            LIMIT 1`,
           input.runId,
           row.seq,
           input.meta.recovery_epoch,
         ),
-      )?.prev ?? 0;
+      )?.seq ?? 0;
     deliveries.push({
       run_id: input.runId,
       seq: row.seq,

@@ -33,6 +33,7 @@ import {
   type CancelReason,
   type ClaimResult,
   type OutboxStatus,
+  type ResyncResult,
 } from './store.js';
 
 export interface OutboxOptions {
@@ -106,8 +107,17 @@ export class Outbox {
     return result;
   }
 
-  resyncCompleted(runId: string): boolean | undefined {
-    return this.#write(() => clearResync(this.#o.storage.sql, runId));
+  resyncCompleted(runId: string, boundarySeq: number): ResyncResult | undefined {
+    const result = this.#write(() =>
+      clearResync(this.#o.storage.sql, runId, boundarySeq, this.#o.now().toISOString()),
+    );
+    this.rearm();
+    return result;
+  }
+
+  /** An alarm write failed, so what this object last set is no longer known. */
+  forgetAlarm(): void {
+    this.#alarmAt = undefined;
   }
 
   status(runId: string): OutboxStatus {
@@ -189,21 +199,29 @@ export class Outbox {
         this.#o.report(error);
       }
     }
-    return this.#send(claimed) ? 'served' : 'idle';
+    return this.#send(runId, claimed);
   }
 
-  /** False when the connection closed part-way; the items that never left get their claim back. */
-  #send(claimed: ClaimResult): boolean {
+  /**
+   * Hands the claimed items to the transport in order. If a send throws and the connection is
+   * gone, every item from that one on gets its claim back and the run is left idle until it
+   * reconnects. If the connection is still there, the failing item keeps its claim, so its
+   * attempt counts toward a stall, and only the items after it are given back to go out on the
+   * next pass: one item that cannot be sent never holds up the rest.
+   */
+  #send(runId: string, claimed: ClaimResult): PassOutcome {
     for (const [index, delivery] of claimed.deliveries.entries()) {
       try {
         this.#o.transport.send(delivery);
-      } catch {
-        const unsent = claimed.claims.slice(index);
+      } catch (error) {
+        const live = this.#o.transport.connection(runId) !== undefined;
+        if (live) this.#o.report(error);
+        const unsent = claimed.claims.slice(live ? index + 1 : index);
         this.#write(() => unclaim(this.#o.storage.sql, unsent));
-        return false;
+        return live ? 'served' : 'idle';
       }
     }
-    return true;
+    return 'served';
   }
 
   #connected(): readonly string[] {

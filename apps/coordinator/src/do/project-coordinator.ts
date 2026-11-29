@@ -27,10 +27,15 @@ function storagePort(storage: DurableObjectStorage): StoragePort {
   };
 }
 
-/** The object's one alarm. Setting it is a storage write, so it commits like one. */
-function alarmPort(storage: DurableObjectStorage): AlarmPort {
-  const failed = (error: unknown) =>
+/**
+ * The object's one alarm. Setting it is a storage write, so it commits like one. A failed write
+ * calls `onFailure`, so the core forgets the value it thought it set and writes it again.
+ */
+function alarmPort(storage: DurableObjectStorage, onFailure: () => void): AlarmPort {
+  const failed = (error: unknown) => {
     console.error('alarm update failed', error instanceof Error ? error.name : 'unknown');
+    onFailure();
+  };
   return {
     set: (atMs) => void storage.setAlarm(atMs).catch(failed),
     clear: () => void storage.deleteAlarm().catch(failed),
@@ -45,7 +50,7 @@ export class ProjectCoordinator extends DurableObject {
     // No transport until #13 adds adapter sockets: every run is offline, so nothing is sent.
     this.#core = new CoordinatorCore(storagePort(ctx.storage), {
       registry: PRODUCTION_REGISTRY,
-      alarm: alarmPort(ctx.storage),
+      alarm: alarmPort(ctx.storage, () => this.#core.alarmWriteFailed()),
     });
     void ctx.blockConcurrencyWhile(async () => {
       this.#core.start();

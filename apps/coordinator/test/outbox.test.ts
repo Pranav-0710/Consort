@@ -524,12 +524,16 @@ describe('run outbox delivery', () => {
     const w = world();
     expect(create(coordinator(w), 'One').ok).toBe(true);
     let sends = 0;
+    let open = true;
     const flaky: RunTransport = {
-      connectedRuns: () => [RUN],
-      connection: () => aliceAgent,
+      connectedRuns: () => (open ? [RUN] : []),
+      connection: () => (open ? aliceAgent : undefined),
       send: (delivery) => {
         sends += 1;
-        if (sends === 2) throw new Error('socket closed');
+        if (sends === 2) {
+          open = false;
+          throw new Error('socket closed');
+        }
         w.transport.sent.push(delivery);
       },
     };
@@ -556,6 +560,7 @@ describe('run outbox delivery', () => {
     // The connection is gone, so the run does not wake the object.
     expect(w.alarm.at).toBeUndefined();
 
+    open = true;
     fixture.core.runConnected(RUN);
     expect(w.transport.sent.map((d) => d.seq)).toEqual([1, 1, 2]);
     expect(rows(w.storage).map((r) => [r.state, r.attempts])).toEqual([
@@ -587,9 +592,13 @@ describe('run outbox delivery', () => {
     expect(create(fixture, 'Four')).toMatchObject({ ok: true, result: { item_id: null } });
     expect(fixture.core.deliveryStatus(RUN)).toMatchObject({ resync: { dropped: 2 } });
 
-    // After the snapshot (#13), items are queued and sent again, at the next position.
-    expect(fixture.core.resyncCompleted(RUN)).toBe(true);
-    expect(fixture.core.resyncCompleted(RUN)).toBe(false);
+    // Items Three and Four came from events 4 and 5. A snapshot as of event 4 misses Four.
+    expect(fixture.core.resyncCompleted(RUN, 4)).toEqual({ ok: false, reason: 'snapshot_too_old' });
+    expect(fixture.core.deliveryStatus(RUN)).toHaveProperty('resync');
+    // After a snapshot as of event 5 (#13), items are queued and sent again, at the next position.
+    expect(fixture.core.resyncCompleted(RUN, 5)).toEqual({ ok: true, superseded: 0 });
+    expect(fixture.core.resyncCompleted(RUN, 5)).toEqual({ ok: false, reason: 'not_resyncing' });
+    expect(fixture.core.resyncCompleted(RUN, -1)).toBeUndefined();
     expect(fixture.core.deliveryStatus(RUN)).not.toHaveProperty('resync');
     expect(create(fixture, 'Five').ok).toBe(true);
     expect(w.transport.sent.map((d) => [d.seq, d.prev_seq])).toEqual([
@@ -597,6 +606,88 @@ describe('run outbox delivery', () => {
       [2, 1],
       [3, 2],
     ]);
+  });
+
+  it('a completed resync settles the backlog its snapshot covers, so the next item queues', () => {
+    const w = world();
+    w.target.maxOpenPerRun = 2;
+    const fixture = coordinator(w);
+    // Events 2 and 3 queue items; event 4's item is not queued, and the run awaits a resync.
+    for (const title of ['One', 'Two', 'Three']) expect(create(fixture, title).ok).toBe(true);
+    // It reconnects: the backlog is resent but not yet acknowledged when the snapshot lands.
+    w.transport.online.set(RUN, aliceAgent);
+    fixture.core.runConnected(RUN);
+    expect(rows(w.storage).map((r) => r.state)).toEqual(['sent', 'sent']);
+
+    expect(fixture.core.resyncCompleted(RUN, 4)).toEqual({ ok: true, superseded: 2 });
+    expect(rows(w.storage).map((r) => [r.state, r.cancel_reason])).toEqual([
+      ['cancelled', 'superseded'],
+      ['cancelled', 'superseded'],
+    ]);
+    // No sooner resync: the next item is queued and sent, after the superseded positions.
+    const next = create(fixture, 'Four');
+    expect(next).toMatchObject({ ok: true, result: { item_id: expect.stringMatching(/^inb_/) } });
+    expect(fixture.core.deliveryStatus(RUN)).toEqual(
+      expect.not.objectContaining({ resync: expect.anything() }),
+    );
+    expect(w.transport.sent.at(-1)).toMatchObject({ seq: 3, prev_seq: 2 });
+  });
+
+  it('an item that cannot be sent on a live connection stalls, and the items after it still go out', () => {
+    const w = world();
+    const fixture = coordinator(w);
+    for (const title of ['One', 'Two']) expect(create(fixture, title).ok).toBe(true);
+    const live: RunTransport = {
+      connectedRuns: () => [RUN],
+      connection: () => aliceAgent,
+      send: (delivery) => {
+        // Say, a frame too large for the socket: this one item always fails; the socket stays up.
+        if (delivery.seq === 1) throw new Error('frame too large');
+        w.transport.sent.push(delivery);
+      },
+    };
+    const restarted = coordinator(w, { init: false, transport: live });
+    restarted.core.deliver();
+    expect(rows(w.storage).map((r) => [r.state, r.attempts])).toEqual([
+      ['sent', 1],
+      ['pending', 0],
+    ]);
+    // The run stays on the alarm, so item 2 goes out on the next pass and item 1 keeps retrying.
+    for (let i = 0; i < 10 && w.alarm.at !== undefined; i++) {
+      w.time.set(w.alarm.at);
+      restarted.core.deliver();
+    }
+    // Item 2 went out (and, unacknowledged, was retried); item 1 never reached the socket.
+    expect(w.transport.sent.length).toBeGreaterThan(0);
+    expect(new Set(w.transport.sent.map((d) => d.seq))).toEqual(new Set([2]));
+    expect(rows(w.storage)[0]).toMatchObject({ state: 'stalled', attempts: 3 });
+    // Its stall is visible. (Item 2, never acknowledged, stalls in its own right too.)
+    expect(
+      w.storage.db
+        .prepare(
+          "SELECT count(*) AS n FROM events WHERE type = 'delivery.stalled' AND json_extract(payload, '$.seq') = 1",
+        )
+        .get(),
+    ).toEqual({ n: 1 });
+    expect(restarted.errors.filter((m) => m === 'frame too large')).toHaveLength(3);
+  });
+
+  it('a row that stalls again after reconnects is reported once (H10)', () => {
+    const w = world();
+    w.transport.online.set(RUN, aliceAgent);
+    const fixture = coordinator(w);
+    expect(create(fixture).ok).toBe(true);
+    for (let cycle = 0; cycle < 4; cycle++) {
+      for (let i = 0; i < 3; i++) {
+        w.time.set(w.alarm.at!);
+        fixture.core.deliver();
+      }
+      expect(rows(w.storage)[0]).toMatchObject({ state: 'stalled' });
+      fixture.core.runConnected(RUN);
+    }
+    expect(
+      w.storage.db.prepare("SELECT count(*) AS n FROM events WHERE type = 'delivery.stalled'").get(),
+    ).toEqual({ n: 1 });
   });
 
   it('frames skip cancelled positions, so a conforming client applies every one in order (gap.ts)', () => {

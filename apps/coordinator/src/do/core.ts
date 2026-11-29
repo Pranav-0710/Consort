@@ -38,7 +38,7 @@ import { DEFAULT_RETRY_CONFIG, issueWindow, windowScope, type RetryConfig } from
 import { DEFAULT_OUTBOX_CONFIG, type OutboxConfig } from '../outbox/config.js';
 import { Outbox } from '../outbox/outbox.js';
 import { NO_ALARM, NO_TRANSPORT, type AlarmPort, type RunTransport } from '../outbox/ports.js';
-import type { AckResult, CancelReason, OutboxStatus } from '../outbox/store.js';
+import type { AckResult, CancelReason, OutboxStatus, ResyncResult } from '../outbox/store.js';
 
 export type ApplyResult =
   | {
@@ -165,12 +165,25 @@ export class CoordinatorCore {
   }
 
   /**
-   * The run was given a snapshot at a recorded boundary (#13) after its outbox filled, so items
-   * are queued for it again. False when it was not awaiting one.
+   * The run, marked for a resync when its outbox filled, took a snapshot of project state as of
+   * event `boundarySeq` (#13). If the snapshot covers every item it was not sent, its backlog up
+   * to the boundary is settled as superseded and items are queued for it again.
    */
-  resyncCompleted(runId: string): boolean | undefined {
-    if (this.#state.status !== 'ready' || !isId('run', runId)) return undefined;
-    return this.#outbox.resyncCompleted(runId);
+  resyncCompleted(runId: string, boundarySeq: number): ResyncResult | undefined {
+    if (
+      this.#state.status !== 'ready' ||
+      !isId('run', runId) ||
+      !Number.isSafeInteger(boundarySeq) ||
+      boundarySeq < 0
+    ) {
+      return undefined;
+    }
+    return this.#outbox.resyncCompleted(runId, boundarySeq);
+  }
+
+  /** The runtime could not write the alarm; the next re-arm writes it again. */
+  alarmWriteFailed(): void {
+    this.#outbox.forgetAlarm();
   }
 
   /** Unsettled items, the age of the oldest and any pending resync, for run status (#25). */
