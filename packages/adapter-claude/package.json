@@ -10,9 +10,12 @@
       "default": "./dist/index.js"
     }
   },
+  "bin": {
+    "consort": "./dist/cli/main.js"
+  },
   "scripts": {
     "build": "tsc -b",
-    "test": "vitest run --passWithNoTests"
+    "test": "tsc -p test && vitest run"
   },
   "dependencies": {
     "@consort/protocol": "0.0.0",
