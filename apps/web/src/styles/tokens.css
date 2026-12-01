@@ -1,0 +1,81 @@
+/*
+ * Design tokens. Components use only these custom properties, never raw colours.
+ * Light is the default; dark follows the system preference unless a theme is forced with
+ * data-theme="light" or data-theme="dark" on <html>.
+ * Text/background pairs are chosen for at least 4.5:1 contrast in both themes.
+ */
+:root {
+  color-scheme: light;
+
+  --color-bg: #ffffff;
+  --color-surface: #f5f6f8;
+  --color-border: #c9ced6;
+  --color-text: #1b1f24;
+  --color-text-muted: #545c66;
+  --color-link: #0b5cad;
+  --color-focus: #0b5cad;
+  --color-attention-bg: #fff4d6;
+  --color-attention-text: #6b4800;
+  --color-label-bg: #e8ecf1;
+  --color-label-text: #1b1f24;
+  --color-banner-bg: #eef1ff;
+  --color-banner-text: #2a347a;
+
+  --font-body: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  --font-mono: ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
+  --font-size-sm: 0.875rem;
+  --font-size-md: 1rem;
+  --font-size-lg: 1.25rem;
+  --font-size-xl: 1.625rem;
+  --line-height: 1.5;
+
+  --space-1: 0.25rem;
+  --space-2: 0.5rem;
+  --space-3: 0.75rem;
+  --space-4: 1rem;
+  --space-6: 1.5rem;
+  --space-8: 2rem;
+
+  --radius-sm: 4px;
+  --radius-md: 8px;
+  --focus-ring: 3px solid var(--color-focus);
+  --content-width: 72rem;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) {
+    color-scheme: dark;
+
+    --color-bg: #121418;
+    --color-surface: #1c2026;
+    --color-border: #3a414b;
+    --color-text: #e8eaed;
+    --color-text-muted: #a9b1bb;
+    --color-link: #7cb7ff;
+    --color-focus: #7cb7ff;
+    --color-attention-bg: #3d2f0a;
+    --color-attention-text: #ffd98a;
+    --color-label-bg: #2a3038;
+    --color-label-text: #e8eaed;
+    --color-banner-bg: #1f2547;
+    --color-banner-text: #c9d1ff;
+  }
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+
+  --color-bg: #121418;
+  --color-surface: #1c2026;
+  --color-border: #3a414b;
+  --color-text: #e8eaed;
+  --color-text-muted: #a9b1bb;
+  --color-link: #7cb7ff;
+  --color-focus: #7cb7ff;
+  --color-attention-bg: #3d2f0a;
+  --color-attention-text: #ffd98a;
+  --color-label-bg: #2a3038;
+  --color-label-text: #e8eaed;
+  --color-banner-bg: #1f2547;
+  --color-banner-text: #c9d1ff;
+}
