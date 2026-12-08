@@ -86,10 +86,16 @@ const MIGRATIONS: readonly (readonly string[])[] = [
       recorded_at TEXT NOT NULL
     )`,
   ],
+  // The run's context generation when each item was received, so a receipt report queued later
+  // still names the generation the item arrived under.
+  ['ALTER TABLE inbox ADD COLUMN context_generation INTEGER NOT NULL DEFAULT 0'],
 ];
 
 export interface StoreLimits {
-  /** Items held in the inbox before new ones are refused (and so not acknowledged). */
+  /**
+   * Items held in one run's inbox before new ones for that run are refused (and so not
+   * acknowledged). Per run, so one abandoned run cannot block the others.
+   */
   readonly maxInbox: number;
   /** Outbox entries in total. */
   readonly maxOutbox: number;
@@ -177,6 +183,8 @@ export interface WaitingReceipt {
   readonly item_id: string;
   readonly project_id: string;
   readonly run_id: string;
+  /** The run's context generation when the item was received. */
+  readonly context_generation: number;
   readonly received_at: string;
 }
 
@@ -256,19 +264,35 @@ export class LocalStore {
   /**
    * Stores an inbox item and advances the subscription's cursor to it, in one transaction, so
    * the cursor never names a position whose item is not on disk (stress C05). An item already
-   * stored under the same ID is not stored again (stress C04). A new item's `adapter_received`
-   * report is queued in the same transaction when it fits, and otherwise waits on the item for
-   * `queueWaitingReceipts`.
+   * stored under the same ID is not stored again (stress C04).
+   *
+   * The item is stored with the run's current context generation. Its `adapter_received` report
+   * is built by `receipt` from that generation and queued in the same transaction when it fits;
+   * otherwise it waits on the item for `queueReceipt`. `receipt` runs after the item is written
+   * and before the cursor moves.
    */
-  persistFrame(frame: StoredFrame, item: unknown, now: string, receipt: () => NewOutboxEntry): PersistResult {
+  persistFrame(
+    frame: StoredFrame,
+    item: unknown,
+    now: string,
+    receipt: (contextGeneration: number) => NewOutboxEntry,
+  ): PersistResult {
     return this.#transaction(() => {
       const known = this.hasItem(frame.item.item_id);
       if (!known) {
-        const held = this.#count("SELECT count(*) AS n FROM inbox WHERE state = 'received'");
+        const held = (
+          this.#db
+            .prepare(
+              "SELECT count(*) AS n FROM inbox WHERE state = 'received' AND project_id = ? AND run_id = ?",
+            )
+            .get(frame.project_id, frame.run_id) as { n: number }
+        ).n;
         if (held >= this.#limits.maxInbox) return { ok: false, reason: 'inbox_full' } as const;
+        const generation = this.contextGeneration(frame.run_id);
         this.#db
           .prepare(
-            'INSERT INTO inbox (item_id, project_id, run_id, seq, type, item, received_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+            `INSERT INTO inbox (item_id, project_id, run_id, seq, type, item, context_generation, received_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
           )
           .run(
             frame.item.item_id,
@@ -277,9 +301,10 @@ export class LocalStore {
             frame.seq,
             frame.item.type,
             JSON.stringify(item),
+            generation,
             now,
           );
-        if (this.#insertOutbox(receipt(), now)) this.#markReceiptQueued(frame.item.item_id);
+        if (this.#insertOutbox(receipt(generation), now)) this.#markReceiptQueued(frame.item.item_id);
       }
       this.#db
         .prepare(
@@ -299,7 +324,8 @@ export class LocalStore {
   waitingReceipts(limit: number): WaitingReceipt[] {
     return this.#db
       .prepare(
-        'SELECT item_id, project_id, run_id, received_at FROM inbox WHERE receipt_queued = 0 ORDER BY received_at, item_id LIMIT ?',
+        `SELECT item_id, project_id, run_id, context_generation, received_at FROM inbox
+         WHERE receipt_queued = 0 ORDER BY received_at, item_id LIMIT ?`,
       )
       .all(limit) as unknown as WaitingReceipt[];
   }

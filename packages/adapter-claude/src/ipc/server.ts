@@ -63,7 +63,13 @@ export async function startIpcServer(
   const isPipe = endpoint.startsWith('\\\\.\\pipe\\');
   if (!isPipe) rmSync(endpoint, { force: true });
   const seen = new NonceMemory(NONCE_MEMORY);
-  const server = createServer((socket) => serve(socket, token, handlers, seen));
+  // Every open connection, so closing the server can end them instead of waiting on them.
+  const open = new Set<Socket>();
+  const server = createServer((socket) => {
+    open.add(socket);
+    socket.once('close', () => open.delete(socket));
+    serve(socket, token, handlers, seen);
+  });
   server.maxConnections = MAX_CONNECTIONS;
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
@@ -75,7 +81,7 @@ export async function startIpcServer(
   if (!isPipe) securePrivateFile(endpoint);
   return {
     endpoint,
-    close: () => closeServer(server, isPipe ? undefined : endpoint),
+    close: () => closeServer(server, open, isPipe ? undefined : endpoint),
   };
 }
 
@@ -159,13 +165,19 @@ function reply(socket: Socket, response: IpcReply, close = false): void {
   if (close) socket.end();
 }
 
-function closeServer(server: Server, socketPath: string | undefined): Promise<void> {
-  return new Promise((resolve) =>
+/**
+ * Stops listening and ends every open connection. `server.close()` alone waits for each client
+ * to disconnect, and an authorized connection has no idle limit, so one long-lived client (an
+ * MCP server, say) would keep a stopping daemon, and its store lock, alive indefinitely.
+ */
+function closeServer(server: Server, open: Set<Socket>, socketPath: string | undefined): Promise<void> {
+  return new Promise((resolve) => {
     server.close(() => {
       if (socketPath !== undefined) rmSync(socketPath, { force: true });
       resolve();
-    }),
-  );
+    });
+    for (const socket of open) socket.destroy();
+  });
 }
 
 /** A bounded set of recently used nonces. */

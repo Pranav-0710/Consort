@@ -30,10 +30,10 @@ export function cursorAt(seq: number): string {
   return `c1.${Buffer.from(JSON.stringify({ seq })).toString('base64url')}.${'s'.repeat(22)}`;
 }
 
-/** An inbox frame for RUN at `seq`, following `prev_seq`. */
+/** An inbox frame for RUN (or `run`) at `seq`, following `prev_seq`. */
 export function inboxFrame(
   seq: number,
-  options: { prev?: number; itemId?: string; epoch?: string; text?: string } = {},
+  options: { prev?: number; itemId?: string; epoch?: string; text?: string; run?: string } = {},
 ) {
   return {
     kind: 'inbox',
@@ -45,7 +45,7 @@ export function inboxFrame(
       type: 'question.answered',
       item_id: options.itemId ?? formatId('inbox_item', `item${String(seq).padStart(8, '0')}`),
       project_id: PROJECT,
-      run_id: RUN,
+      run_id: options.run ?? RUN,
       source_seq: seq + 100,
       from: { kind: 'human', user_id: formatId('user', 'aliceAAAAA01') },
       question_id: formatId('question', 'questionAAA1'),

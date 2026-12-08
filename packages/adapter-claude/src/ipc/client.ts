@@ -35,13 +35,20 @@ export function callDaemon(method: string, params: unknown, options: CallOptions
   if (token === undefined || endpoint === undefined) return Promise.resolve(fail('daemon_unavailable'));
   const id = randomUUID();
   const nonce = randomBytes(16).toString('base64url');
-  const request = {
-    id,
-    nonce,
-    method,
-    params: params ?? null,
-    proof: requestProof(token, id, nonce, method),
-  };
+  // Serialized before connecting: parameters that are not plain JSON (a BigInt, a cycle) are the
+  // caller's mistake, answered as one, and must not throw later inside a socket event.
+  let line: string;
+  try {
+    line = `${JSON.stringify({
+      id,
+      nonce,
+      method,
+      params: params ?? null,
+      proof: requestProof(token, id, nonce, method),
+    })}\n`;
+  } catch {
+    return Promise.resolve(fail('bad_request'));
+  }
   return new Promise<CallResult>((resolve) => {
     let settled = false;
     let buffer = '';
@@ -55,7 +62,7 @@ export function callDaemon(method: string, params: unknown, options: CallOptions
     const timer = setTimeout(() => finish(fail('timeout')), Math.max(0, options.deadlineMs));
     const socket = connect(endpoint);
     socket.setEncoding('utf8');
-    socket.once('connect', () => socket.write(`${JSON.stringify(request)}\n`));
+    socket.once('connect', () => socket.write(line));
     socket.on('data', (chunk: string) => {
       buffer += chunk;
       const newline = buffer.indexOf('\n');

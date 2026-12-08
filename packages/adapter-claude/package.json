@@ -11,7 +11,7 @@
     }
   },
   "bin": {
-    "consort": "./dist/cli/main.js"
+    "consort": "./bin/consort.js"
   },
   "scripts": {
     "build": "tsc -b",

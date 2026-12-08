@@ -220,6 +220,42 @@ describe('local IPC', () => {
       await running.stop();
     }
   });
+
+  it('stopping the daemon ends open connections and releases the store lock at once', async () => {
+    const dir = freshDir();
+    const running = await startDaemon({ dataDir: dir });
+    // An authorized client that stays connected, as a long-lived MCP server would.
+    const socket = connect(readEndpoint(dir)!);
+    socket.on('error', () => {});
+    socket.setEncoding('utf8');
+    const closed = new Promise<void>((resolve) => socket.once('close', () => resolve()));
+    await new Promise<void>((resolve) => {
+      socket.once('connect', () => socket.write(`${signedLine(readToken(dir)!, 'ping')}\n`));
+      socket.once('data', () => resolve());
+    });
+
+    const started = Date.now();
+    await running.stop();
+    expect(Date.now() - started).toBeLessThan(AUTH_DEADLINE_MS);
+    await closed;
+    // The lock is free, so the next daemon for this folder starts.
+    const next = await startDaemon({ dataDir: dir });
+    await next.stop();
+  });
+
+  it('parameters that are not plain JSON are refused, and the call does not throw', async () => {
+    const running = await startDaemon({ dataDir: freshDir() });
+    try {
+      const options = { dataDir: running.dataDir, deadlineMs: 2_000 };
+      expect(await callDaemon('ping', { n: 10n }, options)).toEqual({
+        ok: false,
+        error: { code: 'bad_request' },
+      });
+      expect(await callDaemon('ping', null, options)).toEqual({ ok: true, result: { pong: true } });
+    } finally {
+      await running.stop();
+    }
+  });
 });
 
 describe('consort status', () => {

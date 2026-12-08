@@ -1,13 +1,14 @@
 // The daemon's durable inbox and outbox (issue #14; rules H04, H05, H10; stress C04, C05, H02).
 import { execFileSync } from 'node:child_process';
 import { chmodSync, mkdirSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 
-import { formatId } from '@consort/protocol';
+import { COMMAND_PAYLOADS, formatId } from '@consort/protocol';
 import { afterAll, describe, expect, it } from 'vitest';
 
 import { Daemon } from '../src/daemon/daemon.js';
-import { checkPrivate, parseAllowTrustees } from '../src/store/paths.js';
+import { checkPrivate, dataDir, parseAllowTrustees } from '../src/store/paths.js';
 import { LocalStore, StoreLockedError } from '../src/store/store.js';
 
 import {
@@ -113,6 +114,20 @@ describe('the local store', () => {
     db.close();
     expect(() => LocalStore.open(dir)).toThrow(/schema 99/);
   });
+
+  it('ignores an empty or relative data-home variable rather than using the current folder', () => {
+    const linuxDefault = join(homedir(), '.local', 'share', 'consort');
+    expect(dataDir({ XDG_DATA_HOME: '' }, 'linux')).toBe(linuxDefault);
+    expect(dataDir({ XDG_DATA_HOME: 'relative/data' }, 'linux')).toBe(linuxDefault);
+    expect(dataDir({ XDG_DATA_HOME: '/srv/data' }, 'linux')).toBe(join('/srv/data', 'consort'));
+
+    const windowsDefault = join(homedir(), 'AppData', 'Local', 'Consort');
+    expect(dataDir({ LOCALAPPDATA: '' }, 'win32')).toBe(windowsDefault);
+    expect(dataDir({ LOCALAPPDATA: 'AppData' }, 'win32')).toBe(windowsDefault);
+    expect(dataDir({ LOCALAPPDATA: 'C:\\Users\\a\\AppData\\Local' }, 'win32')).toBe(
+      join('C:\\Users\\a\\AppData\\Local', 'Consort'),
+    );
+  });
 });
 
 describe('receiving inbox items', () => {
@@ -131,11 +146,50 @@ describe('receiving inbox items', () => {
     store.close();
   });
 
-  it('killing the process between receive and persist re-delivers it (C05)', () => {
+  it('a crash partway through storing a frame leaves neither the item nor the cursor, so it is sent again (C05)', () => {
+    const dir = tempDir();
+    const store = LocalStore.open(dir);
+    const frame = inboxFrame(1);
+    const stored = {
+      project_id: PROJECT,
+      run_id: RUN,
+      recovery_epoch: frame.recovery_epoch,
+      seq: frame.seq,
+      cursor: frame.cursor,
+      item: { item_id: frame.item.item_id, type: frame.item.type },
+    };
+    // The receipt is built after the item row is written and before the cursor moves, so failing
+    // there is a failure halfway through the write.
+    let reached = false;
+    expect(() =>
+      store.persistFrame(stored, frame.item, new Date().toISOString(), () => {
+        reached = store.hasItem(frame.item.item_id) && store.cursor(PROJECT, RUN) === undefined;
+        throw new Error('died mid-write');
+      }),
+    ).toThrow('died mid-write');
+    expect(reached).toBe(true);
+    store.close();
+
+    // After restart nothing of the half-done write is there: no item, no cursor, no report.
+    const restarted = LocalStore.open(dir);
+    expect(restarted.inboxItems(PROJECT, RUN)).toEqual([]);
+    expect(restarted.cursor(PROJECT, RUN)).toBeUndefined();
+    expect(restarted.outbox()).toEqual([]);
+    // The coordinator never got an acknowledgement, resends, and the item is stored as new.
+    const link = fakeLink();
+    expect(new Daemon(restarted, { link }).receive(SUBSCRIPTION, frame)).toEqual({
+      action: 'stored',
+      duplicate: false,
+    });
+    expect(link.acks).toEqual([cursorAt(1)]);
+    restarted.close();
+  });
+
+  it('a write that fails before anything is stored re-delivers the item (C05)', () => {
     const dir = tempDir();
     const first = LocalStore.open(dir);
     const firstLink = fakeLink();
-    // The process dies before the transaction commits: nothing it wrote is on disk.
+    // The write fails before the transaction commits: nothing it wrote is on disk.
     first.simulateWriteFailure();
     expect(new Daemon(first, { link: firstLink }).receive(SUBSCRIPTION, inboxFrame(1))).toEqual({
       action: 'recovery_needed',
@@ -198,27 +252,51 @@ describe('receiving inbox items', () => {
     store.close();
   });
 
-  it('a stored item queues one adapter_received report for it', () => {
+  it('a stored item queues one adapter_received report for it, in the protocol’s own shape', () => {
     const store = LocalStore.open(tempDir());
     store.upsertRun({ run_id: RUN, project_id: PROJECT, context_generation: 3 }, new Date().toISOString());
     new Daemon(store).receive(SUBSCRIPTION, inboxFrame(1));
-    expect(store.outbox()).toEqual([
-      expect.objectContaining({
-        kind: 'report',
-        project_id: PROJECT,
-        payload: {
-          type: 'delivery.observe',
-          observation: expect.objectContaining({
-            kind: 'adapter_received',
-            observed_by: 'adapter',
-            item_id: inboxFrame(1).item.item_id,
-            run_id: RUN,
-            context_generation: 3,
-          }),
-        },
-      }),
-    ]);
+    const [entry] = store.outbox();
+    expect(entry).toMatchObject({
+      kind: 'report',
+      project_id: PROJECT,
+      payload: {
+        type: 'delivery.observe',
+        agent: { run_id: RUN, context_generation: 3 },
+        payload: { item_id: inboxFrame(1).item.item_id, observation: 'adapter_received' },
+      },
+    });
+    // The command payload is exactly what the coordinator will validate.
+    const { type, payload } = entry!.payload as { type: 'delivery.observe'; payload: unknown };
+    expect(COMMAND_PAYLOADS[type].safeParse(payload).success).toBe(true);
     store.close();
+  });
+
+  it('a receipt queued later still names the context generation the item arrived under', () => {
+    const dir = tempDir();
+    // Room for one report only.
+    const store = LocalStore.open(dir, { maxOutbox: 3, reservedForCommands: 2 });
+    const daemon = new Daemon(store);
+    store.upsertRun({ run_id: RUN, project_id: PROJECT, context_generation: 1 }, new Date().toISOString());
+    daemon.receive(SUBSCRIPTION, inboxFrame(1));
+    // Item 2 arrives under generation 1, but its receipt has to wait for room.
+    daemon.receive(SUBSCRIPTION, inboxFrame(2));
+    expect(daemon.status().queues.receipts_waiting).toBe(1);
+    // The run moves on to generation 2 before the receipt is queued.
+    store.upsertRun({ run_id: RUN, project_id: PROJECT, context_generation: 2 }, new Date().toISOString());
+    store.close();
+
+    const roomier = LocalStore.open(dir, { maxOutbox: 10, reservedForCommands: 2 });
+    new Daemon(roomier).sweepReceipts();
+    const generations = roomier
+      .outbox()
+      .map((e) => e.payload as { agent: { context_generation: number }; payload: { item_id: string } })
+      .map((p) => [p.payload.item_id, p.agent.context_generation]);
+    expect(generations).toEqual([
+      [inboxFrame(1).item.item_id, 1],
+      [inboxFrame(2).item.item_id, 1],
+    ]);
+    roomier.close();
   });
 
   it('a gap is reported for fetching and nothing is stored or acknowledged', () => {
@@ -255,7 +333,7 @@ describe('receiving inbox items', () => {
     store.close();
   });
 
-  it('a full inbox refuses the item without acknowledging it', () => {
+  it('a full inbox refuses the item without acknowledging it, and blocks only its own run', () => {
     const store = LocalStore.open(tempDir(), { maxInbox: 1 });
     const link = fakeLink();
     const daemon = new Daemon(store, { link });
@@ -263,6 +341,14 @@ describe('receiving inbox items', () => {
     expect(daemon.receive(SUBSCRIPTION, inboxFrame(2))).toEqual({ action: 'refused', reason: 'inbox_full' });
     expect(store.cursor(PROJECT, RUN)).toMatchObject({ last_seq: 1 });
     expect(link.acks).toEqual([cursorAt(1)]);
+
+    // Another run's inbox has its own room, so one abandoned run cannot block the rest.
+    const other = formatId('run', 'runBBBBBBB02');
+    const otherFrame = inboxFrame(1, { run: other, itemId: formatId('inbox_item', 'otherItem0001') });
+    expect(daemon.receive({ project_id: PROJECT, run_id: other }, otherFrame)).toEqual({
+      action: 'stored',
+      duplicate: false,
+    });
     store.close();
   });
 
@@ -358,9 +444,10 @@ describe('the outbox', () => {
     const restarted = new Daemon(roomier);
     restarted.sweepReceipts();
     const reports = roomier.outbox().filter((e) => e.kind === 'report');
-    expect(
-      reports.map((e) => (e.payload as { observation: { item_id: string } }).observation.item_id),
-    ).toEqual([inboxFrame(1).item.item_id, inboxFrame(2).item.item_id]);
+    expect(reports.map((e) => (e.payload as { payload: { item_id: string } }).payload.item_id)).toEqual([
+      inboxFrame(1).item.item_id,
+      inboxFrame(2).item.item_id,
+    ]);
     expect(restarted.status().queues.receipts_waiting).toBe(0);
     roomier.close();
   });

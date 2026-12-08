@@ -12,18 +12,27 @@
 import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, posix, win32 } from 'node:path';
 import { randomBytes } from 'node:crypto';
 
-/** The per-user data folder. `CONSORT_DATA_DIR` overrides it, for tests and side-by-side setups. */
+/**
+ * The per-user data folder. `CONSORT_DATA_DIR` overrides it, for tests and side-by-side setups.
+ * An empty or relative `LOCALAPPDATA` or `XDG_DATA_HOME` is ignored, as the XDG spec requires,
+ * so the store never lands in whatever folder the daemon happened to start in.
+ */
 export function dataDir(env: NodeJS.ProcessEnv = process.env, platform = process.platform): string {
   const override = env['CONSORT_DATA_DIR'];
   if (override !== undefined && override !== '') return override;
   if (platform === 'win32') {
-    return join(env['LOCALAPPDATA'] ?? join(homedir(), 'AppData', 'Local'), 'Consort');
+    return join(absolute(env['LOCALAPPDATA'], win32) ?? join(homedir(), 'AppData', 'Local'), 'Consort');
   }
   if (platform === 'darwin') return join(homedir(), 'Library', 'Application Support', 'Consort');
-  return join(env['XDG_DATA_HOME'] ?? join(homedir(), '.local', 'share'), 'consort');
+  return join(absolute(env['XDG_DATA_HOME'], posix) ?? join(homedir(), '.local', 'share'), 'consort');
+}
+
+/** `value` when it is an absolute path, otherwise undefined. */
+function absolute(value: string | undefined, paths: typeof win32 | typeof posix): string | undefined {
+  return value !== undefined && value !== '' && paths.isAbsolute(value) ? value : undefined;
 }
 
 /** The folder or a file in it could not be made private to the current user. */

@@ -13,13 +13,18 @@
 //
 // The coordinator connection itself arrives in #28; until then the link is a port, and tests
 // drive it with a fake.
+//
+// An outbox payload is what #28 will wrap in a command envelope: `{ type, payload }`, where
+// `payload` is exactly the command's protocol payload. A command the daemon sends on a run's
+// behalf also carries `agent: { run_id, context_generation }`, fixed when it is queued, because
+// the generation it was observed under must not change if the run moves on before it is sent.
 import {
   canonicalPayloadHash,
   checkSequence,
   formatId,
   InboxFrameSchema,
   isId,
-  type DeliveryObservation,
+  type CommandPayload,
 } from '@consort/protocol';
 
 import type { LocalStore, NewOutboxEntry } from '../store/store.js';
@@ -145,7 +150,7 @@ export class Daemon {
           },
           frame.item,
           now,
-          () => this.#receivedReport(frame.item.item_id, subscription, now),
+          (generation) => this.#receivedReport(frame.item.item_id, subscription, generation),
         );
         if (!result.ok) return { action: 'refused', reason: result.reason };
         outcome = { action: 'stored', duplicate: !result.stored };
@@ -234,10 +239,11 @@ export class Daemon {
   #sweepReceipts(): void {
     const now = this.#now().toISOString();
     for (const waiting of this.#store.waitingReceipts(RECEIPT_SWEEP)) {
+      // The generation the item arrived under, not the run's generation now.
       const entry = this.#receivedReport(
         waiting.item_id,
         { project_id: waiting.project_id, run_id: waiting.run_id },
-        waiting.received_at,
+        waiting.context_generation,
       );
       if (!this.#store.queueReceipt(waiting.item_id, entry, now)) return;
     }
@@ -265,21 +271,21 @@ export class Daemon {
     }
   }
 
-  /** The `adapter_received` observation for a stored item (delivery.ts, fact 1). */
-  #receivedReport(itemId: string, subscription: Subscription, now: string): NewOutboxEntry {
-    const observation: DeliveryObservation = {
-      kind: 'adapter_received',
-      observed_by: 'adapter',
-      item_id: itemId,
-      run_id: subscription.run_id,
-      context_generation: this.#store.contextGeneration(subscription.run_id),
-      observed_at: now,
-    };
+  /**
+   * The `delivery.observe` report that a stored item was received (delivery.ts, fact 1), under
+   * the context generation the item arrived in.
+   */
+  #receivedReport(itemId: string, subscription: Subscription, contextGeneration: number): NewOutboxEntry {
+    const payload: CommandPayload<'delivery.observe'> = { item_id: itemId, observation: 'adapter_received' };
     return {
       request_id: formatId('request', randomBody()),
       project_id: subscription.project_id,
       kind: 'report',
-      payload: { type: 'delivery.observe', observation },
+      payload: {
+        type: 'delivery.observe',
+        agent: { run_id: subscription.run_id, context_generation: contextGeneration },
+        payload,
+      },
     };
   }
 
