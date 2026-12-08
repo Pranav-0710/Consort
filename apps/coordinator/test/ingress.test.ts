@@ -5,7 +5,7 @@ import type { ApplyResult } from '../src/do/core.js';
 import type { Principal } from '../src/mutations/principal.js';
 import { handleRequest, type CoordinatorStub, type RouterDeps } from '../src/worker/router.js';
 
-import { alice, BLAIR, commandText, OTHER_PROJECT, PROJECT, setup } from './support/harness.js';
+import { alice, BLAIR, commandText, OTHER_PROJECT, PROJECT, setup, NO_READS } from './support/harness.js';
 
 const FEATURE = { title: 'Checkout', goal: 'Ship checkout' };
 const URL_FOR = (project: string) => `https://coordinator.test/v1/projects/${project}/commands`;
@@ -15,6 +15,7 @@ const failing: CoordinatorStub = {
   applyCommand: () => Promise.reject(new Error('must not be called')),
   issueCommandWindow: () => Promise.reject(new Error('must not be called')),
   readReceipt: () => Promise.reject(new Error('must not be called')),
+  ...NO_READS,
 };
 
 /** A Worker wired to a real core, recording what reaches the object. */
@@ -33,6 +34,7 @@ function worker(principal: Principal | null) {
         },
         issueCommandWindow: (p) => Promise.resolve(fixture.core.issueCommandWindow(p)),
         readReceipt: (p, request) => Promise.resolve(fixture.core.readReceipt(p, request)),
+        ...NO_READS,
       };
     },
   };

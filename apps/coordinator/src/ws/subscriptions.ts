@@ -1,0 +1,416 @@
+// Live subscriptions (issue #13; rules H05, H06, H10; stress C05, C07, E03, E04, G03, G04).
+//
+// A web socket is a position in the event log. After every commit, hello and acknowledgement the
+// log is read from that position in bounded batches, so a live event and a replayed one take the
+// same path and a missed broadcast costs nothing. Each batch resolves the principal's current
+// standing in the same transaction that reads it. A socket may be sent only so many events beyond
+// the last it acknowledged, so a long replay advances at the client's pace.
+//
+// An adapter socket carries its run's inbox. The outbox (src/outbox) decides what to send and
+// when; this is its transport.
+//
+// After `snapshot_required` a socket is sent nothing more until the client has fetched a snapshot
+// and said hello again, on the same socket or a new one, with the snapshot's cursor.
+import {
+  ClientFrameSchema,
+  isSupported,
+  PROTOCOL_VERSION,
+  protocolError,
+  type ErrorCode,
+  type ProtocolError,
+  type ServerFrame,
+} from '@consort/protocol';
+
+import type { SqlPort } from '../db/sql.js';
+import type { ProjectMeta } from '../mutations/apply.js';
+import { Rejection } from '../mutations/errors.js';
+import type { Principal } from '../mutations/principal.js';
+import type { Authority } from '../mutations/registry.js';
+import type { RunTransport } from '../outbox/ports.js';
+import type { ResyncResult } from '../outbox/store.js';
+import {
+  checkCursor,
+  eventsHeldAfter,
+  viewFor,
+  type CursorCheck,
+  type SnapshotReason,
+  type View,
+} from '../replay/cursor.js';
+import { awaitingResync, inboxFrame, readEvents, type ReplayConfig } from '../replay/replay.js';
+
+import {
+  attachmentOf,
+  matches,
+  runTag,
+  tagFor,
+  tagsFor,
+  update,
+  type Attachment,
+  type Socket,
+  type SocketHost,
+  type SocketIdentity,
+  type SubscriptionFilter,
+} from './sockets.js';
+
+type ClosingFrame = Extract<ServerFrame, { kind: 'closing' }>;
+export type ClosingReason = ClosingFrame['reason'];
+
+/** Application close codes, alongside the `closing` frame that explains them. */
+export const CLOSE_CODES = {
+  revoked: 4401,
+  expired: 4402,
+  fenced: 4409,
+  protocol_unsupported: 4426,
+  shutdown: 4503,
+} as const satisfies Record<ClosingReason, number>;
+/** The client sent something that is not a protocol frame. No `closing` frame describes this. */
+export const CLOSE_BAD_FRAME = 4400;
+
+/** Far above any hello or acknowledgement: a cursor is at most 1,200 characters. */
+const MAX_FRAME_CHARS = 8 * 1024;
+
+type Refused = { readonly ok: false; readonly error: ProtocolError };
+
+export interface SubscriptionOptions {
+  readonly host: SocketHost;
+  readonly config: ReplayConfig;
+  readonly now: () => Date;
+  readonly report: (error: unknown) => void;
+  /** Runs `body` in one transaction, after resolving the principal's current standing in it. */
+  readonly withStanding: <T extends { readonly ok: boolean }>(
+    principal: Principal,
+    body: (sql: SqlPort, standing: { readonly meta: ProjectMeta; readonly authority: Authority }) => T,
+  ) => T | Refused;
+  /** The run outbox. */
+  readonly runs: {
+    connected(runId: string): void;
+    acknowledge(runId: string, seq: number): unknown;
+    resyncCompleted(runId: string, boundarySeq: number): ResyncResult | undefined;
+  };
+}
+
+export type OpenResult =
+  { readonly ok: true; readonly attachment: Attachment; readonly tags: readonly string[] } | Refused;
+
+export class Subscriptions {
+  readonly #o: SubscriptionOptions;
+
+  constructor(options: SubscriptionOptions) {
+    this.#o = options;
+  }
+
+  /**
+   * Authorizes a new connection. The runtime then accepts the socket with these tags and this
+   * attachment. An adapter's new connection fences every older one of the same run (rule H07).
+   */
+  open(identity: SocketIdentity): OpenResult {
+    const opened = this.#view(identity.principal, (sql, view) => {
+      const run_id = view.kind === 'adapter' ? view.principal.id : null;
+      return { ok: true as const, run_id, generation: run_id === null ? 0 : nextGeneration(sql, run_id) };
+    });
+    if (!opened.ok) return opened;
+    const { run_id, generation } = opened;
+    if (run_id !== null) this.close({ run_id, max_generation: generation - 1 }, 'fenced');
+    const attachment: Attachment = {
+      principal: identity.principal,
+      credential: identity.credential,
+      state: 'new',
+      run_id,
+      generation,
+      position: 0,
+      acked: 0,
+      stamp: '',
+    };
+    return { ok: true, attachment, tags: tagsFor(attachment) };
+  }
+
+  /** A frame from a client. Never throws. */
+  message(socket: Socket, data: unknown): void {
+    this.#guard(socket, () => {
+      const attachment = attachmentOf(socket);
+      if (attachment === undefined) return;
+      const raw = typeof data === 'string' && data.length <= MAX_FRAME_CHARS ? parse(data) : undefined;
+      // Before the frame's shape is judged: a newer client's hello may carry fields unknown here.
+      if (speaksUnsupported(raw)) {
+        this.#close(socket, 'protocol_unsupported', 'unsupported_protocol_version');
+        return;
+      }
+      const frame = ClientFrameSchema.safeParse(raw);
+      if (!frame.success) {
+        this.#drop(socket, CLOSE_BAD_FRAME, 'bad_frame');
+      } else if (frame.data.kind === 'hello') {
+        this.#hello(socket, attachment, frame.data.cursor);
+      } else if (attachment.state === 'live') {
+        this.#acknowledge(socket, attachment, frame.data.cursor);
+      }
+      // An acknowledgement before hello, or while a snapshot is awaited, refers to nothing.
+    });
+  }
+
+  /** The socket closed or failed: it is sent nothing more. */
+  gone(socket: Socket): void {
+    this.#drop(socket, 1000, '');
+  }
+
+  /**
+   * After a commit: closes every socket whose principal lost access, tells those whose view
+   * changed to take a snapshot, and sends web sockets what they have not seen. Never throws.
+   */
+  refresh(): void {
+    let sockets: readonly Socket[] = [];
+    try {
+      sockets = this.#o.host.sockets();
+    } catch (error) {
+      this.#o.report(error);
+    }
+    for (const socket of sockets) this.#guard(socket, () => this.#check(socket));
+  }
+
+  /**
+   * Closes every matching socket with a `closing` frame and a close code, and returns how many.
+   * Nothing is sent to them afterwards (stress E03). A filter must name something.
+   */
+  close(filter: SubscriptionFilter, reason: ClosingReason, code?: ErrorCode): number {
+    if (Object.values(filter).every((value) => value === undefined)) {
+      throw new TypeError('close: an empty filter would close every socket');
+    }
+    let closed = 0;
+    for (const socket of this.#o.host.sockets(tagFor(filter))) {
+      const attachment = attachmentOf(socket);
+      if (attachment === undefined || !matches(attachment, filter)) continue;
+      this.#close(socket, reason, code);
+      closed += 1;
+    }
+    return closed;
+  }
+
+  /** The run outbox's way to its adapters (src/outbox/ports.ts). */
+  readonly transport: RunTransport = {
+    connectedRuns: () => [
+      ...new Set(
+        this.#o.host.sockets().flatMap((socket) => {
+          const attachment = attachmentOf(socket);
+          return attachment?.state === 'live' && attachment.run_id !== null ? [attachment.run_id] : [];
+        }),
+      ),
+    ],
+    connection: (runId) => {
+      const socket = this.#liveRun(runId);
+      return socket === undefined ? undefined : attachmentOf(socket)?.principal;
+    },
+    send: (delivery) => {
+      const socket = this.#liveRun(delivery.run_id);
+      const attachment = socket === undefined ? undefined : attachmentOf(socket);
+      if (socket === undefined || attachment === undefined) throw new Error('no live connection');
+      const frame = this.#view(attachment.principal, (sql, view) =>
+        standsAs(view, attachment)
+          ? { ok: true as const, frame: inboxFrame(sql, view, delivery) }
+          : { ok: true as const, frame: undefined },
+      );
+      if (!frame.ok) this.#closeFor(socket, frame.error);
+      else if (frame.frame === undefined) this.#requireSnapshot(socket, 'scope_changed');
+      else if (this.#send(socket, frame.frame)) return;
+      // The socket is no longer live, so the outbox gives the item its attempt back.
+      throw new Error('the connection ended');
+    },
+  };
+
+  #hello(socket: Socket, attachment: Attachment, cursor: string | null): void {
+    const checked = this.#view(attachment.principal, (sql, view) => ({
+      ok: true as const,
+      view,
+      bound: isBound(view, attachment),
+      at: checkCursor(sql, view, cursor),
+    }));
+    if (!checked.ok) return this.#closeFor(socket, checked.error);
+    if (!checked.bound) return this.#close(socket, 'fenced', 'identity_mismatch');
+    const { view, at } = checked;
+    const greeted = this.#send(socket, {
+      kind: 'hello',
+      protocol_version: { ...PROTOCOL_VERSION },
+      recovery_epoch: view.meta.recovery_epoch,
+      ...(attachment.run_id === null ? {} : { connection_generation: attachment.generation }),
+      server_time: this.#o.now().toISOString(),
+    });
+    if (!greeted) return;
+    if (!at.ok) return this.#requireSnapshot(socket, at.reason);
+    const { run_id } = attachment;
+    if (run_id === null) {
+      update(socket, { state: 'live', position: at.seq, acked: at.seq, stamp: view.stamp });
+      this.#check(socket);
+      return;
+    }
+    // Presenting a snapshot's cursor is how the run shows it holds that snapshot.
+    if (at.snapshotBoundary !== undefined) this.#o.runs.resyncCompleted(run_id, at.snapshotBoundary);
+    // A client's cursor only ever passes what it has durably stored (stress C05).
+    this.#o.runs.acknowledge(run_id, at.seq);
+    update(socket, { state: 'live', stamp: view.stamp });
+    this.#check(socket);
+    if (attachmentOf(socket)?.state === 'live') this.#o.runs.connected(run_id);
+  }
+
+  #acknowledge(socket: Socket, attachment: Attachment, cursor: string): void {
+    const checked = this.#view(attachment.principal, (sql, view) => ({
+      ok: true as const,
+      at: standsAs(view, attachment)
+        ? checkCursor(sql, view, cursor)
+        : ({ ok: false, reason: 'scope_changed' } satisfies CursorCheck),
+    }));
+    if (!checked.ok) return this.#closeFor(socket, checked.error);
+    if (!checked.at.ok) return this.#requireSnapshot(socket, checked.at.reason);
+    if (attachment.run_id !== null) {
+      this.#o.runs.acknowledge(attachment.run_id, checked.at.seq);
+      return;
+    }
+    // Never past what was sent here: another tab's cursor is valid but may be further on.
+    const seq = Math.min(checked.at.seq, attachment.position);
+    update(socket, { acked: Math.max(attachment.acked, seq) });
+    this.#check(socket);
+  }
+
+  /**
+   * Brings one socket up to date with the principal's current standing and, for a live web
+   * socket, with the event log.
+   */
+  #check(socket: Socket): void {
+    for (;;) {
+      const attachment = attachmentOf(socket);
+      if (attachment === undefined) return;
+      const live = attachment.state === 'live';
+      const room = this.#o.config.maxUnacked - (attachment.position - attachment.acked);
+      const limit = Math.max(0, Math.min(this.#o.config.batchSize, room));
+      const step = this.#view(attachment.principal, (sql, view) => {
+        const none = { ok: true as const, frames: [], resync: undefined };
+        if (!live) return none;
+        const resync = this.#whyResync(sql, view, attachment);
+        if (resync !== undefined) return { ...none, resync };
+        if (view.kind === 'adapter') return none;
+        return { ...none, frames: readEvents(sql, view, attachment.position, limit) };
+      });
+      if (!step.ok) return this.#closeFor(socket, step.error);
+      if (step.resync !== undefined) return this.#requireSnapshot(socket, step.resync);
+      for (const frame of step.frames) {
+        if (!this.#send(socket, frame)) return;
+      }
+      const last = step.frames.at(-1);
+      if (last === undefined) return;
+      update(socket, { position: last.event.seq });
+      if (step.frames.length < limit) return;
+    }
+  }
+
+  /** Why a live subscription cannot simply continue, if it cannot. */
+  #whyResync(sql: SqlPort, view: View, attachment: Attachment): SnapshotReason | undefined {
+    if (!standsAs(view, attachment)) return 'scope_changed';
+    if (view.kind === 'adapter') {
+      return awaitingResync(sql, view.principal.id) ? 'gap_unavailable' : undefined;
+    }
+    const held = eventsHeldAfter(sql, attachment.position);
+    return held === true ? undefined : held;
+  }
+
+  #liveRun(runId: string): Socket | undefined {
+    return this.#o.host
+      .sockets(runTag(runId))
+      .find((socket) => attachmentOf(socket)?.state === 'live' && attachmentOf(socket)?.run_id === runId);
+  }
+
+  #view<T extends { readonly ok: boolean }>(
+    principal: Principal,
+    body: (sql: SqlPort, view: View) => T,
+  ): T | Refused {
+    return this.#o.withStanding(principal, (sql, { meta, authority }) => {
+      const view = viewFor(principal, authority, meta);
+      if (view === undefined) throw new Rejection(protocolError('principal_not_allowed'));
+      return body(sql, view);
+    });
+  }
+
+  /** False when the socket turned out to be gone. */
+  #send(socket: Socket, frame: ServerFrame): boolean {
+    try {
+      socket.send(JSON.stringify(frame));
+      return true;
+    } catch {
+      this.#drop(socket, 1011, 'send_failed');
+      return false;
+    }
+  }
+
+  #requireSnapshot(socket: Socket, reason: SnapshotReason): void {
+    update(socket, { state: 'snapshot' });
+    this.#send(socket, { kind: 'snapshot_required', reason });
+  }
+
+  /** Closes a socket whose principal was refused. A fault of ours is worth a retry. */
+  #closeFor(socket: Socket, error: ProtocolError): void {
+    const ours = error.code === 'internal_error' || error.code === 'project_unavailable';
+    const reason = ours ? 'shutdown' : error.code === 'connection_fenced' ? 'fenced' : 'revoked';
+    this.#close(socket, reason, error.code);
+  }
+
+  #close(socket: Socket, reason: ClosingReason, code?: ErrorCode): void {
+    // An expired session can be renewed and a restart passes; the rest will fail the same way.
+    const retry = reason === 'shutdown' || reason === 'expired';
+    const frame: ServerFrame = { kind: 'closing', reason, retry, ...(code === undefined ? {} : { code }) };
+    if (this.#send(socket, frame)) this.#drop(socket, CLOSE_CODES[reason], reason);
+  }
+
+  #drop(socket: Socket, code: number, reason: string): void {
+    try {
+      // First, so nothing is sent to a socket that is still closing.
+      update(socket, { state: 'closed' });
+      socket.close(code, reason);
+    } catch {
+      // Already closed.
+    }
+  }
+
+  /** A fault on one socket closes that socket and reaches no other. */
+  #guard(socket: Socket, work: () => void): void {
+    try {
+      work();
+    } catch (error) {
+      this.#o.report(error);
+      this.#close(socket, 'shutdown', 'internal_error');
+    }
+  }
+}
+
+/** The connection is still bound to the run it was opened for. */
+function isBound(view: View, attachment: Attachment): boolean {
+  return attachment.run_id === null ? view.kind === 'web' : attachment.run_id === view.principal.id;
+}
+
+/** The subscription's standing is what it was when it began. */
+function standsAs(view: View, attachment: Attachment): boolean {
+  return isBound(view, attachment) && view.stamp === attachment.stamp;
+}
+
+function nextGeneration(sql: SqlPort, runId: string): number {
+  return sql
+    .exec<{ generation: number }>(
+      `INSERT INTO run_connections (run_id, generation) VALUES (?, 1)
+       ON CONFLICT (run_id) DO UPDATE SET generation = generation + 1
+       RETURNING generation`,
+      runId,
+    )
+    .one().generation;
+}
+
+function parse(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+}
+
+/** A hello that names a protocol version this coordinator cannot speak. */
+function speaksUnsupported(raw: unknown): boolean {
+  if (raw === null || typeof raw !== 'object') return false;
+  const { kind, protocol_version: version } = raw as Record<string, unknown>;
+  if (kind !== 'hello' || version === null || typeof version !== 'object') return false;
+  const { major, minor } = version as Record<string, unknown>;
+  return typeof major === 'number' && typeof minor === 'number' && !isSupported({ major, minor });
+}

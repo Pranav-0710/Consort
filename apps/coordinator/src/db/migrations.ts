@@ -159,6 +159,25 @@ export const MIGRATIONS: readonly Migration[] = [
       )`,
     ],
   },
+  {
+    version: 4,
+    name: 'replay',
+    statements: [
+      // One row (#13). `cursor_key` signs this project's cursors and is created on first use.
+      // `retention_floor` is the oldest event still kept.
+      `CREATE TABLE replay_state (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        cursor_key TEXT,
+        retention_floor INTEGER NOT NULL DEFAULT 1 CHECK (retention_floor >= 1)
+      )`,
+      'INSERT INTO replay_state (id) VALUES (1)',
+      // Each run's latest connection generation. A new connection fences the older ones (H07).
+      `CREATE TABLE run_connections (
+        run_id TEXT PRIMARY KEY,
+        generation INTEGER NOT NULL CHECK (generation >= 1)
+      )`,
+    ],
+  },
 ];
 
 export type MigrationState =

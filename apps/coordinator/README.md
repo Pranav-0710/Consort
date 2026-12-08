@@ -11,10 +11,12 @@ Cloudflare Worker ingress plus one SQLite-backed Durable Object per project: aut
 | Path | What it holds |
 | --- | --- |
 | `src/index.ts` | Worker entry. Exports `ProjectCoordinator`. Its authenticator accepts nobody until sign-in (#19) and pairing (#21) exist. |
-| `src/worker/` | `router.ts` routes and authenticates; `routes/commands.ts` handles `POST .../commands` (bounded body read, `validateAtIngress`, RPC), `POST .../command-windows` and `GET .../commands/:requestId`. |
+| `src/worker/` | `router.ts` routes and authenticates; `routes/commands.ts` handles `POST .../commands` (bounded body read, `validateAtIngress`, RPC), `POST .../command-windows` and `GET .../commands/:requestId`; `routes/events.ts`, `routes/snapshot.ts` and `routes/ws.ts` serve catching up (#13). |
 | `src/do/` | `project-coordinator.ts` is the thin Durable Object; `core.ts` is its logic (startup migrations, `init`, `applyCommand`, outbox delivery). The object's `alarm()` runs outbox retries. |
 | `src/db/` | `sql.ts` is the storage port (the subset of the Durable Object SQL API used); `migrations.ts` holds the ordered migrations. |
-| `src/outbox/` | `store.ts` queues inbox items for runs and keeps their delivery state; `outbox.ts` delivers them after commit, on the alarm and when a run connects; `ports.ts` is the transport and alarm boundary with #13; `config.ts` holds the provisional retry timing. |
+| `src/outbox/` | `store.ts` queues inbox items for runs and keeps their delivery state; `outbox.ts` delivers them after commit, on the alarm and when a run connects; `ports.ts` is the transport and alarm boundary; `config.ts` holds the provisional retry timing. |
+| `src/replay/` | `cursor.ts` signs and checks cursors; `replay.ts` reads replay batches and takes snapshots. |
+| `src/ws/` | `subscriptions.ts` runs live subscriptions and is the outbox's transport; `sockets.ts` is the WebSocket boundary: attachments, tags and close filters. |
 | `src/mutations/` | `apply.ts` is the single mutation path; `windows.ts` issues and checks command windows; `receipts.ts` keeps and reads retained outcomes; `registry.ts` defines what a handler declares; `production.ts` is the deployed registry (empty for now). |
 | `wrangler.jsonc` | Worker and Durable Object binding. No routes are configured. |
 
@@ -56,15 +58,42 @@ Receipts are kept until their window expires plus a grace period, and expired re
 Web clients follow the event log by cursor (#13). Agent runs get inbox items through the outbox, because their receipt must be durable:
 
 - An item is queued with `enqueueInboxItem` inside the transaction of the change that caused it. It gets a fixed position in its run's inbox and a `delivery` record. Its scope names the package it concerns: a package-scoped run receives only items for its packages, and `'project'` reaches only project-scoped runs.
-- When a run's outbox is full, the item is not queued and the run is marked for a resync. The causing command still commits, so one abandoned run never blocks anyone else. Nothing more is queued for that run until it has taken a snapshot of current state. #13 then calls `resyncCompleted(run, boundarySeq)` with the snapshot's event boundary. A snapshot older than an item that was not queued is refused. Otherwise the run's unsettled items from events up to the boundary are cancelled as superseded, which frees its outbox, and queuing resumes.
+- When a run's outbox is full, the item is not queued and the run is marked for a resync. The causing command still commits, so one abandoned run never blocks anyone else. Nothing more is queued for that run until it has taken a snapshot of current state. The subscription then calls `resyncCompleted(run, boundarySeq)` with the snapshot's event boundary. A snapshot older than an item that was not queued is refused. Otherwise the run's unsettled items from events up to the boundary are cancelled as superseded, which frees its outbox, and queuing resumes.
 - After each commit, on each alarm and when a run connects, every due item for a connected run is recorded as sent with its next retry time, then handed to the transport. A send is never an acknowledgement: a row stays `sent` until the run's cursor acknowledgement (`acknowledgeDelivery`) reaches its position. An acknowledgement beyond the last position actually sent is refused.
 - Each frame's `prev_seq` names the previous position in the run's stream, skipping positions cancelled before they were ever sent, so a client following the protocol's gap rules never waits for a position that will not be served.
 - Retries back off exponentially with jitter, up to a cap. After the attempt limit a row becomes `stalled` with a `delivery.stalled` event, and it is never deleted. A stalled row is not retried on the same connection; a new connection sends it again with fresh attempts, and if it stalls again no second event is written. A cursor acknowledgement is cumulative, so one that passes a stalled row settles it too.
-- Rows for a run with no live connection are not touched, so an offline adapter consumes no attempts and never wakes the object. If a connection closes part-way through a batch, the rows that never left get their attempts back. If one item fails to send while the connection stays up, that item's attempt counts, so it stalls visibly rather than blocking the run silently. The items after it are still sent, but a client following the gap rules cannot apply them until #13's gap fetch resolves the failed one. The alarm is set only from connected runs' retry times, never sooner than a minimum delay, is written only when its time changes, and is re-armed from storage at startup. A run whose delivery pass fails is retried after the longest retry delay.
+- Rows for a run with no live connection are not touched, so an offline adapter consumes no attempts and never wakes the object. If a connection closes part-way through a batch, the rows that never left get their attempts back. If one item fails to send while the connection stays up, that item's attempt counts, so it stalls visibly rather than blocking the run silently. The items after it are still sent, but a client following the gap rules cannot apply them until a gap fetch resolves the failed one. The alarm is set only from connected runs' retry times, never sooner than a minimum delay, is written only when its time changes, and is re-armed from storage at startup. A run whose delivery pass fails is retried after the longest retry delay.
 - Before sending, the run's current standing is resolved. A refused credential cancels the run's rows, a row outside the credential's scope is cancelled, a row from an earlier recovery epoch is cancelled rather than replayed, and a stored item that no longer reads as an inbox item is cancelled with a `delivery.cancelled` event.
 - A resend carries the same item ID and position, so the adapter deduplicates it (#14).
 
-`deliveryStatus` gives the unsettled count, the stalled count, the oldest unsettled age and any pending resync, for the run's status (#25). Sockets, frames, cursor signing and cursor verification belong to #13; until then the deployed object has no transport and sends nothing. The timing and limits in `outbox/config.ts` are provisional until #69.
+`deliveryStatus` gives the unsettled count, the stalled count, the oldest unsettled age and any pending resync, for the run's status (#25). The timing and limits in `outbox/config.ts` are provisional until #69.
+
+## Catching up (#13)
+
+| Route | Returns |
+| --- | --- |
+| `GET /v1/projects/:id/snapshot` | The caller's current view, the event it was taken at (`boundary_seq`) and the cursor that follows it. |
+| `GET /v1/projects/:id/events?cursor=…` | The next `batch` after a cursor, or `snapshot_required` with the reason. Use it to fill a gap. |
+| `GET /v1/projects/:id/ws/web` | A person's WebSocket: the project's events. |
+| `GET /v1/projects/:id/ws/adapter` | An agent run's WebSocket: that run's inbox, never events. |
+
+How a client follows a project:
+
+1. Open the socket and send `hello` with the last cursor it stored, or null.
+2. On `snapshot_required`, fetch the snapshot, then send `hello` again with its cursor, on the same socket or a new one. Nothing is sent in between.
+3. Store each frame, then send `cursor_ack` with its cursor. **Web clients must do this too:** a web socket is sent at most `maxUnacked` events beyond the last one acknowledged, so one that never acknowledges stops receiving.
+
+What the coordinator guarantees:
+
+- **A cursor is never access.** Every read resolves the caller's current standing first, then checks the cursor against it. Cursors are signed with a random key that stays in the project's object, and name the project, principal, view, membership-policy version, recovery epoch and retention floor.
+- **One path for live and replayed events.** A web socket is a position in the event log. After each commit, `hello` and `cursor_ack`, the log is read from that position in batches, and each batch resolves the principal's standing in the same transaction. A broadcast lost in a crash is read from the log later.
+- **Losing access closes the socket** with a `closing` frame and a close code (`CLOSE_CODES`). `closeSubscriptions(filter, reason)` does it at once, for membership changes (#20) and revocation (#22); otherwise it happens at the next commit. A changed membership policy or credential scope sends `snapshot_required` instead.
+- **A run's new connection fences its older ones.** The coordinator counts a generation per run when the socket opens. Checking the generation on commands belongs to #24.
+- **Sockets hibernate.** Everything about a socket lives in its attachment and tags, so the object can leave memory while it stays open.
+
+A run's snapshot holds its own run, the packages its credential names and, if its outbox filled, the unsettled items its cursor moves past. Issues that own a record type add its contents to `takeSnapshot`. `compactEvents` raises the retention floor; nothing calls it until the retention policy (#73).
+
+No socket opens until the Worker has an `authenticate` (#19, #21) and a `credentialOf` that names the session or credential behind a request. Browsers send cookies on cross-site WebSocket requests, so #19 must also check `Origin`.
 
 ## Adding to it
 
@@ -73,4 +102,4 @@ Web clients follow the event log by cursor (#13). Agent runs get inbox items thr
 
 ## Tests
 
-`npm test` runs on Node against `node:sqlite` through the same storage port. Nothing runs in workerd yet: `@cloudflare/vitest-pool-workers` 0.23.0 requires vitest 4, and this repo uses vitest 5. Behaviour specific to the Cloudflare runtime (RPC serialization, `blockConcurrencyWhile`, the real SQLite build) is therefore not covered by these tests.
+`npm test` runs on Node against `node:sqlite` through the same storage port. Nothing runs in workerd yet: `@cloudflare/vitest-pool-workers` 0.23.0 requires vitest 4, and this repo uses vitest 5. Behaviour specific to the Cloudflare runtime (RPC serialization, `blockConcurrencyWhile`, WebSocket hibernation, the real SQLite build) is therefore not covered by these tests.

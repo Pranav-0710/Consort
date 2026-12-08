@@ -3,15 +3,13 @@
 // The boundary with #13: the outbox decides what to send and when, and keeps the delivery
 // record. The transport owns the sockets. It builds the inbox frame around each item (signed
 // cursor included), and it verifies a `cursor_ack` before reporting the acknowledged position
-// back through `CoordinatorCore.acknowledgeDelivery`. Until #13 the deployed object has no
-// transport, so no run is ever connected and nothing is sent.
+// back through `CoordinatorCore.acknowledgeDelivery`. The transport is src/ws/subscriptions.ts.
 //
-// What #13 must also do, because nothing on the delivery path does it:
-//   - On connect, read `deliveryStatus(run).resync`. When it is set, send `snapshot_required`
-//     before any inbox frame, then call `resyncCompleted(run, boundarySeq)` once the client has
-//     the snapshot.
-//   - Answer a gap fetch for a position cancelled after it was sent by saying it was cancelled
-//     (or with a snapshot), never by leaving the client waiting.
+// What the transport also does, because nothing on the delivery path does it:
+//   - When the run awaits a resync, send `snapshot_required` before any inbox frame, then call
+//     `resyncCompleted(run, boundarySeq)` once the client shows it has the snapshot.
+//   - Answer a gap fetch across a position cancelled after it was sent by linking the frames
+//     around it (src/replay), never by leaving the client waiting.
 //   - Throw from `send` only when the connection is gone. A send that fails while the socket
 //     stays up still costs that item an attempt, so it stalls rather than retries forever.
 import type { InboxItem } from '@consort/protocol';
@@ -42,7 +40,7 @@ export interface RunTransport {
   send(delivery: OutboxDelivery): void;
 }
 
-/** No sockets: every run is offline. The deployed default until #13. */
+/** No sockets: every run is offline. For tests. */
 export const NO_TRANSPORT: RunTransport = {
   connectedRuns: () => [],
   connection: () => undefined,

@@ -10,12 +10,16 @@ import type { StoragePort } from '../db/sql.js';
 import type { Principal } from '../mutations/principal.js';
 import { PRODUCTION_REGISTRY } from '../mutations/production.js';
 import type { AlarmPort } from '../outbox/ports.js';
+import type { Replay, Snapshot } from '../replay/replay.js';
+import { errorResponse } from '../worker/routes/commands.js';
+import { IDENTITY_HEADER, isUpgrade } from '../worker/routes/ws.js';
 
 import {
   CoordinatorCore,
   type ApplyResult,
   type InitInput,
   type InitResult,
+  type ReadResult,
   type ReceiptResult,
   type WindowResult,
 } from './core.js';
@@ -47,9 +51,9 @@ export class ProjectCoordinator extends DurableObject {
 
   constructor(ctx: DurableObjectState, env: Cloudflare.Env) {
     super(ctx, env);
-    // No transport until #13 adds adapter sockets: every run is offline, so nothing is sent.
     this.#core = new CoordinatorCore(storagePort(ctx.storage), {
       registry: PRODUCTION_REGISTRY,
+      sockets: { sockets: (tag) => ctx.getWebSockets(tag) },
       alarm: alarmPort(ctx.storage, () => this.#core.alarmWriteFailed()),
     });
     void ctx.blockConcurrencyWhile(async () => {
@@ -85,5 +89,47 @@ export class ProjectCoordinator extends DurableObject {
   /** The principal's own receipt for a request (#11). */
   readReceipt(principal: Principal, requestId: string): ReceiptResult {
     return this.#core.readReceipt(principal, requestId);
+  }
+
+  /** The next batch after a cursor (#13). */
+  replay(principal: Principal, cursor: string | null): ReadResult<Replay> {
+    return this.#core.replay(principal, cursor);
+  }
+
+  /** The principal's current view (#13). */
+  snapshot(principal: Principal): ReadResult<Snapshot> {
+    return this.#core.snapshot(principal);
+  }
+
+  /** WebSocket upgrades from the Worker (worker/routes/ws.ts), and nothing else. */
+  override fetch(request: Request): Response {
+    if (!isUpgrade(request)) return new Response(null, { status: 426 });
+    const opened = this.#core.openSocket(parseJson(request.headers.get(IDENTITY_HEADER)));
+    if (!opened.ok) return errorResponse(opened.error);
+    const { 0: client, 1: server } = new WebSocketPair();
+    // Hibernation: the object may leave memory while the socket stays open.
+    this.ctx.acceptWebSocket(server, [...opened.tags]);
+    server.serializeAttachment(opened.attachment);
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  override webSocketMessage(socket: WebSocket, message: string | ArrayBuffer): void {
+    this.#core.socketMessage(socket, message);
+  }
+
+  override webSocketClose(socket: WebSocket): void {
+    this.#core.socketClosed(socket);
+  }
+
+  override webSocketError(socket: WebSocket): void {
+    this.#core.socketClosed(socket);
+  }
+}
+
+function parseJson(text: string | null): unknown {
+  try {
+    return text === null ? undefined : JSON.parse(text);
+  } catch {
+    return undefined;
   }
 }

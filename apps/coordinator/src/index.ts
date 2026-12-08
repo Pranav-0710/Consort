@@ -17,7 +17,14 @@ type StubMatches = {
     ? true
     : never;
 };
-const stubMatches: StubMatches = { applyCommand: true, issueCommandWindow: true, readReceipt: true };
+const stubMatches: StubMatches = {
+  applyCommand: true,
+  issueCommandWindow: true,
+  readReceipt: true,
+  replay: true,
+  snapshot: true,
+  fetch: true,
+};
 void stubMatches;
 
 interface Env {
