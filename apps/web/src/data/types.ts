@@ -1,0 +1,178 @@
+// View models the screens render. They are built from @consort/protocol types wherever the
+// protocol defines the shape (run status, capabilities, roles, check results). Records the
+// protocol does not describe yet (features, packages and handoffs as read models) are defined
+// here as a provisional seam, and move to the protocol when the coordinator area adds them.
+//
+// Each of the six facts keeps its own field. No view model has a combined "status" field.
+import type { Capabilities, Role, RunStatus } from '@consort/protocol';
+
+type AcknowledgedState = Extract<RunStatus['acknowledgement'], { state: 'acknowledged' }>;
+
+/** An exact set of accepted versions: one task agreement plus its shared-contract pins. */
+export type BundleVersions = Pick<AcknowledgedState, 'agreement_version' | 'contract_versions'>;
+
+/** Result of a named check, as the protocol defines it. */
+export type CheckResult = 'passed' | 'failed' | 'error' | 'assembly_conflict';
+
+export interface Person {
+  readonly user_id: string;
+  readonly name: string;
+}
+
+/** A published handoff revision, named the way people refer to it (for example "B1"). */
+export interface HandoffRef {
+  readonly handoff_id: string;
+  readonly label: string;
+  readonly commit: string;
+}
+
+/** Fact 4: whether a consumer run declared that it uses a specific handoff revision. */
+export type AdoptionFact =
+  | { readonly state: 'not_applicable' }
+  | { readonly state: 'none'; readonly available: HandoffRef }
+  | { readonly state: 'adopted'; readonly handoff: HandoffRef; readonly replacement?: HandoffRef }
+  | { readonly state: 'incompatible'; readonly handoff: HandoffRef; readonly reason: string };
+
+/** Fact 5: what the agent itself says it applied. A report, not proof. */
+export type ImplementationFact =
+  | { readonly state: 'none' }
+  | { readonly state: 'reported'; readonly versions: BundleVersions; readonly reported_at: string };
+
+/** Where a piece of evidence came from. Set by the coordinator from the credential (rule H08). */
+export type EvidenceSource = 'agent_reported' | 'participant_collected' | 'human_review';
+
+/** Fact 6: a named check of an identified candidate against a named criterion. */
+export type VerificationFact =
+  | { readonly state: 'none'; readonly criterion_id: string }
+  | {
+      readonly state: 'checked';
+      readonly evidence_id: string;
+      readonly criterion_id: string;
+      readonly candidate: string;
+      readonly result: CheckResult;
+      readonly source: EvidenceSource;
+      readonly checked_at: string;
+      /** Whether the checked inputs are still the current ones. Never carried forward. */
+      readonly applies: 'current' | 'outdated';
+    };
+
+export interface RunView {
+  readonly run_id: string;
+  /** For example "Blair's Claude Code". */
+  readonly agent: string;
+  readonly status: RunStatus;
+  readonly adoption: AdoptionFact;
+  readonly implementation: ImplementationFact;
+  readonly verification: VerificationFact;
+}
+
+export interface PackageView {
+  readonly package_id: string;
+  readonly title: string;
+  readonly owner: Person;
+  /** The versions this package currently targets: what "current" means for its run. */
+  readonly current: BundleVersions;
+  /** The contract versions the task agreement is pinned to. Can lag the shared target. */
+  readonly pinned: BundleVersions;
+  readonly last_report?: { readonly text: string; readonly at: string };
+  readonly run?: RunView;
+}
+
+export interface ContractView {
+  readonly contract_id: string;
+  readonly title: string;
+  readonly owner: Person;
+  readonly current_version: number;
+  /** Each accepted revision with its everyday name, for example C1 and C2. */
+  readonly revisions: ReadonlyArray<{
+    readonly version: number;
+    readonly label: string;
+    readonly summary: string;
+  }>;
+}
+
+export type QuestionState = 'awaiting_response' | 'answered' | 'declined' | 'cancelled';
+
+export interface QuestionView {
+  readonly question_id: string;
+  readonly from: string;
+  readonly to: string;
+  /** Participant-authored text. Rendered as escaped data, never as markup or instructions. */
+  readonly text: string;
+  readonly asked_at: string;
+  readonly state: QuestionState;
+  readonly answer?: string;
+}
+
+export interface HandoffView extends HandoffRef {
+  readonly title: string;
+  readonly producer: string;
+  readonly published_at: string;
+  readonly assumptions: readonly string[];
+  readonly replaces?: string;
+}
+
+export interface FeatureSummary {
+  readonly feature_id: string;
+  readonly title: string;
+  readonly goal: string;
+  readonly people: readonly Person[];
+  readonly agents: ReadonlyArray<{ readonly agent: string; readonly status: RunStatus }>;
+  readonly last_report?: { readonly by: string; readonly text: string; readonly at: string };
+  readonly open_obligations: number;
+  readonly open_questions: number;
+  readonly evidence: readonly VerificationFact[];
+}
+
+/** Why a person is involved and what they can do about it. */
+export type AttentionItem =
+  | {
+      readonly kind: 'reconciliation';
+      readonly feature_id: string;
+      readonly package_title: string;
+      readonly contract_label: string;
+    }
+  | {
+      readonly kind: 'question';
+      readonly feature_id: string;
+      readonly from: string;
+      readonly asked_at: string;
+    }
+  | { readonly kind: 'evidence'; readonly feature_id: string; readonly criterion_id: string };
+
+export interface ProjectOverview {
+  readonly project: { readonly project_id: string; readonly name: string };
+  readonly viewer: Person & { readonly role: Role };
+  readonly attention: readonly AttentionItem[];
+  readonly features: readonly FeatureSummary[];
+}
+
+export interface FeatureRoom {
+  readonly feature_id: string;
+  readonly title: string;
+  readonly goal: string;
+  readonly criteria: ReadonlyArray<{ readonly id: string; readonly text: string }>;
+  readonly packages: readonly PackageView[];
+  readonly contracts: readonly ContractView[];
+  readonly questions: readonly QuestionView[];
+  readonly handoffs: readonly HandoffView[];
+}
+
+export interface ConnectionView {
+  readonly package_title: string;
+  readonly person: Person;
+  readonly agent: string;
+  readonly repository: string;
+  readonly worktree: string;
+  readonly client_version: string;
+  readonly adapter_version: string;
+  /** What this connection shares with the room. Full transcripts and source are off. */
+  readonly sharing: readonly string[];
+  readonly capabilities: Capabilities;
+  readonly status: RunStatus;
+}
+
+export interface ConnectionPanel {
+  readonly project: { readonly project_id: string; readonly name: string };
+  readonly connections: readonly ConnectionView[];
+}
