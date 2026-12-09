@@ -1,7 +1,7 @@
 // The run outbox's rows (issue #12; rules H05, H06, H10; stress C03, C04, C08, H05).
 //
 // A row is one inbox item addressed to one run, at a fixed position in that run's inbox:
-//   pending ──send──▶ sent ──cursor ack──▶ acked
+//   pending ──send──▶ sent ──cursor ack, or carried in a resync snapshot──▶ acked
 //      │               │ └─no ack in time──▶ sent again, until maxAttempts, then stalled
 //      │               │                     (a new connection makes a stalled row pending again)
 //      └───────────────┴──revoked, out of scope, another epoch, unreadable or
@@ -145,18 +145,40 @@ export function enqueueInboxItem(
 }
 
 export type ResyncResult =
-  /** Items are queued for the run again; `superseded` backlog rows were settled by the snapshot. */
-  | { readonly ok: true; readonly superseded: number }
+  /**
+   * Items are queued for the run again. Of its backlog up to the boundary, `acked` rows were
+   * carried in the snapshot it presented and `superseded` rows were not.
+   */
+  | { readonly ok: true; readonly acked: number; readonly superseded: number }
   /** Not awaiting a resync, or the snapshot is older than an item that was not queued. */
   | { readonly ok: false; readonly reason: 'not_resyncing' | 'snapshot_too_old' };
 
 /**
- * The run took a snapshot of project state as of event `boundarySeq` (#13). If that covers
- * every item it was not sent, it is no longer behind: its unsettled items from events up to the
- * boundary are cancelled as superseded, which also frees its outbox, and items are queued for it
- * again. An older snapshot leaves it awaiting a newer one.
+ * What the run's snapshot carried: its inbox through `through`, in `recovery_epoch`, as
+ * `authority` could see it.
  */
-export function clearResync(sql: SqlPort, runId: string, boundarySeq: number, now: string): ResyncResult {
+export interface CarriedInbox {
+  readonly through: number;
+  readonly recovery_epoch: string;
+  readonly authority: Authority;
+}
+
+/**
+ * The run took a snapshot of project state as of event `boundarySeq` (#13). If that covers
+ * every item it was not sent, it is no longer behind and items are queued for it again. Its
+ * unsettled items from events up to the boundary are settled, which also frees its outbox:
+ * those the snapshot carried (`carried`) as acknowledged, since the run holds them, and the
+ * rest as superseded. The snapshot carried every readable row in scope up to its position,
+ * because nothing is queued while a run awaits a resync. An older snapshot leaves it awaiting a
+ * newer one.
+ */
+export function clearResync(
+  sql: SqlPort,
+  runId: string,
+  boundarySeq: number,
+  now: string,
+  carried?: CarriedInbox,
+): ResyncResult {
   const row = first(
     sql.exec<{ since: string | null; last: number | null }>(
       'SELECT resync_since AS since, last_dropped_seq AS last FROM outbox_positions WHERE run_id = ?',
@@ -165,6 +187,27 @@ export function clearResync(sql: SqlPort, runId: string, boundarySeq: number, no
   );
   if (row === undefined || row.since === null) return { ok: false, reason: 'not_resyncing' };
   if ((row.last ?? 0) > boundarySeq) return { ok: false, reason: 'snapshot_too_old' };
+  let acked = 0;
+  if (carried !== undefined) {
+    const open = sql
+      .exec<{ id: number; scope: string; item: string }>(
+        `SELECT id, scope, item FROM outbox
+          WHERE run_id = ? AND state IN ${OPEN} AND seq <= ? AND recovery_epoch = ?
+            AND json_extract(item, '$.source_seq') <= ?`,
+        runId,
+        carried.through,
+        carried.recovery_epoch,
+        boundarySeq,
+      )
+      .toArray();
+    for (const candidate of open) {
+      // The same rules the snapshot applied when it chose what to carry.
+      if (!covers(carried.authority, candidate.scope)) continue;
+      if (!InboxItemSchema.safeParse(safeJson(candidate.item)).success) continue;
+      sql.exec("UPDATE outbox SET state = 'acked', settled_at = ? WHERE id = ?", now, candidate.id);
+      acked += 1;
+    }
+  }
   const superseded = sql.exec(
     `UPDATE outbox SET state = 'cancelled', cancel_reason = 'superseded', settled_at = ?
       WHERE run_id = ? AND state IN ${OPEN} AND json_extract(item, '$.source_seq') <= ?`,
@@ -176,7 +219,7 @@ export function clearResync(sql: SqlPort, runId: string, boundarySeq: number, no
     'UPDATE outbox_positions SET resync_since = NULL, dropped = 0, last_dropped_seq = NULL WHERE run_id = ?',
     runId,
   );
-  return { ok: true, superseded };
+  return { ok: true, acked, superseded };
 }
 
 type DueRow = {

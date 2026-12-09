@@ -7,7 +7,7 @@
 //
 // What the transport also does, because nothing on the delivery path does it:
 //   - When the run awaits a resync, send `snapshot_required` before any inbox frame, then call
-//     `resyncCompleted(run, boundarySeq)` once the client shows it has the snapshot.
+//     `resyncCompleted(run, boundarySeq, carried)` once the client shows it has the snapshot.
 //   - Answer a gap fetch across a position cancelled after it was sent by linking the frames
 //     around it (src/replay), never by leaving the client waiting.
 //   - Throw from `send` only when the connection is gone. A send that fails while the socket

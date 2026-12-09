@@ -58,7 +58,7 @@ Receipts are kept until their window expires plus a grace period, and expired re
 Web clients follow the event log by cursor (#13). Agent runs get inbox items through the outbox, because their receipt must be durable:
 
 - An item is queued with `enqueueInboxItem` inside the transaction of the change that caused it. It gets a fixed position in its run's inbox and a `delivery` record. Its scope names the package it concerns: a package-scoped run receives only items for its packages, and `'project'` reaches only project-scoped runs.
-- When a run's outbox is full, the item is not queued and the run is marked for a resync. The causing command still commits, so one abandoned run never blocks anyone else. Nothing more is queued for that run until it has taken a snapshot of current state. The subscription then calls `resyncCompleted(run, boundarySeq)` with the snapshot's event boundary. A snapshot older than an item that was not queued is refused. Otherwise the run's unsettled items from events up to the boundary are cancelled as superseded, which frees its outbox, and queuing resumes.
+- When a run's outbox is full, the item is not queued and the run is marked for a resync. The causing command still commits, so one abandoned run never blocks anyone else. Nothing more is queued for that run until it has taken a snapshot of current state. The subscription then calls `resyncCompleted(run, boundarySeq, carried)` with the snapshot's event boundary. A snapshot older than an item that was not queued is refused. Otherwise the run's unsettled items from events up to the boundary are settled, which frees its outbox, and queuing resumes. Items the snapshot carried are settled as acknowledged, because the run holds them. The rest, such as items outside its scope, are cancelled as superseded.
 - After each commit, on each alarm and when a run connects, every due item for a connected run is recorded as sent with its next retry time, then handed to the transport. A send is never an acknowledgement: a row stays `sent` until the run's cursor acknowledgement (`acknowledgeDelivery`) reaches its position. An acknowledgement beyond the last position actually sent is refused.
 - Each frame's `prev_seq` names the previous position in the run's stream, skipping positions cancelled before they were ever sent, so a client following the protocol's gap rules never waits for a position that will not be served.
 - Retries back off exponentially with jitter, up to a cap. After the attempt limit a row becomes `stalled` with a `delivery.stalled` event, and it is never deleted. A stalled row is not retried on the same connection; a new connection sends it again with fresh attempts, and if it stalls again no second event is written. A cursor acknowledgement is cumulative, so one that passes a stalled row settles it too.
@@ -77,11 +77,13 @@ Web clients follow the event log by cursor (#13). Agent runs get inbox items thr
 | `GET /v1/projects/:id/ws/web` | A person's WebSocket: the project's events. |
 | `GET /v1/projects/:id/ws/adapter` | An agent run's WebSocket: that run's inbox, never events. |
 
+The bodies are defined in `packages/protocol` (`SnapshotSchema`, `ReplayResponseSchema`, `CommandResponseSchema`, `ErrorResponseSchema`), and the coordinator's types come from them.
+
 How a client follows a project:
 
 1. Open the socket and send `hello` with the last cursor it stored, or null.
-2. On `snapshot_required`, fetch the snapshot, then send `hello` again with its cursor, on the same socket or a new one. Nothing is sent in between.
-3. Store each frame, then send `cursor_ack` with its cursor. **Web clients must do this too:** a web socket is sent at most `maxUnacked` events beyond the last one acknowledged, so one that never acknowledges stops receiving.
+2. On `snapshot_required`, fetch the snapshot, then send `hello` again with its cursor, on the same socket or a new one. Nothing is sent in between. A socket that has not said `hello` within `helloTimeoutMs` is closed.
+3. Store each frame, then send `cursor_ack` with its cursor. **Web clients must do this too:** a web socket is sent at most `maxUnacked` events beyond the last one acknowledged, so one that never acknowledges stops receiving. The rule is written next to `CursorAckFrameSchema`.
 
 What the coordinator guarantees:
 
@@ -90,10 +92,14 @@ What the coordinator guarantees:
 - **Losing access closes the socket** with a `closing` frame and a close code (`CLOSE_CODES`). `closeSubscriptions(filter, reason)` does it at once, for membership changes (#20) and revocation (#22); otherwise it happens at the next commit. A changed membership policy or credential scope sends `snapshot_required` instead.
 - **A run's new connection fences its older ones.** The coordinator counts a generation per run when the socket opens. Checking the generation on commands belongs to #24.
 - **Sockets hibernate.** Everything about a socket lives in its attachment and tags, so the object can leave memory while it stays open.
+- **Open sockets are bounded (rule H10).** Each commit costs work per open socket, so a person may hold at most `maxSocketsPerUser` web sockets in a project, and one session at most `maxSocketsPerCredential`. A further upgrade gets 429 `limit_exceeded`, naming the limit. After a commit, standing is resolved once per principal, and only a live socket with something new to send reads the log.
+- **An event that no longer parses is never skipped silently.** A reader that reaches it, over HTTP or a socket, gets the events before it, and then `snapshot_required` (`gap_unavailable`). The snapshot's cursor lies past it. The event is reported each time, as an error for the operator.
 
-A run's snapshot holds its own run, the packages its credential names and, if its outbox filled, the unsettled items its cursor moves past. Issues that own a record type add its contents to `takeSnapshot`. `compactEvents` raises the retention floor; nothing calls it until the retention policy (#73).
+A run's snapshot holds its own run, the packages its credential names and, if its outbox filled, the unsettled items its cursor moves past. Presenting that snapshot's cursor settles those items as acknowledged, because the run now holds them. Issues that own a record type add its contents to `takeSnapshot`. `compactEvents` raises the retention floor; nothing calls it until the retention policy (#73).
 
-No socket opens until the Worker has an `authenticate` (#19, #21) and a `credentialOf` that names the session or credential behind a request. Browsers send cookies on cross-site WebSocket requests, so #19 must also check `Origin`.
+No socket opens until the Worker has an `authenticate` (#19, #21) and a `credentialOf` that names the session or credential behind a request. Browsers send cookies on cross-site requests, WebSocket upgrades included, so the router refuses any request whose `Origin` is not in `allowedOrigins`, and any web socket upgrade without one, before authenticating. Adapters send no `Origin`, so the router can't refuse a cookie request that lacks one: #19's authenticator must.
+
+Standing is resolved per principal, not per session. A revoked session whose user is still a member keeps its sockets until #19 or #22 calls `closeSubscriptions({ credential })`, so those issues must do so when they revoke.
 
 ## Adding to it
 

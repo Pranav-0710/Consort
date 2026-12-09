@@ -31,6 +31,7 @@ import {
   unclaim,
   type AckResult,
   type CancelReason,
+  type CarriedInbox,
   type ClaimResult,
   type OutboxStatus,
   type ResyncResult,
@@ -107,9 +108,9 @@ export class Outbox {
     return result;
   }
 
-  resyncCompleted(runId: string, boundarySeq: number): ResyncResult | undefined {
+  resyncCompleted(runId: string, boundarySeq: number, carried?: CarriedInbox): ResyncResult | undefined {
     const result = this.#write(() =>
-      clearResync(this.#o.storage.sql, runId, boundarySeq, this.#o.now().toISOString()),
+      clearResync(this.#o.storage.sql, runId, boundarySeq, this.#o.now().toISOString(), carried),
     );
     this.rearm();
     return result;

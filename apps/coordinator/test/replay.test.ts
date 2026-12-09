@@ -2,7 +2,15 @@
 // C07, E03, E04, G03, G04).
 import { createHmac } from 'node:crypto';
 
-import { checkSequence, formatId, untrusted, type SequenceState } from '@consort/protocol';
+import {
+  checkSequence,
+  ErrorResponseSchema,
+  formatId,
+  ReplayResponseSchema,
+  SnapshotSchema,
+  untrusted,
+  type SequenceState,
+} from '@consort/protocol';
 import { formatCursor, parseCursor } from '@consort/protocol/internal';
 import { describe, expect, it } from 'vitest';
 
@@ -11,6 +19,7 @@ import type { Principal } from '../src/mutations/principal.js';
 import { defineHandler, type Authority } from '../src/mutations/registry.js';
 import { enqueueInboxItem } from '../src/outbox/store.js';
 import { compactEvents, hmacSha256Hex } from '../src/replay/cursor.js';
+import type { ReplayConfig } from '../src/replay/replay.js';
 import { handleRequest, type CoordinatorStub, type RouterDeps } from '../src/worker/router.js';
 import { IDENTITY_HEADER } from '../src/worker/routes/ws.js';
 import { CLOSE_BAD_FRAME, CLOSE_CODES } from '../src/ws/subscriptions.js';
@@ -27,6 +36,7 @@ import {
   RUN,
   seedRecord,
   setup,
+  WEB_ORIGIN,
 } from './support/harness.js';
 import { ack, connect, hello, testHost, type TestSocket } from './support/sockets.js';
 
@@ -83,14 +93,21 @@ function handler(target: Target) {
 }
 
 function world(
-  options: { batchSize?: number; maxUnacked?: number; agentScope?: readonly string[] | 'project' } = {},
+  options: {
+    batchSize?: number;
+    maxUnacked?: number;
+    agentScope?: readonly string[] | 'project';
+    replay?: Partial<ReplayConfig>;
+    now?: () => Date;
+  } = {},
 ) {
   const host = testHost();
   const target: Target = { scope: null, maxOpenPerRun: 1000 };
   const fixture = setup({
     sockets: host,
     handlers: [handler(target)],
-    replay: { batchSize: options.batchSize ?? 100, maxUnacked: options.maxUnacked ?? 200 },
+    replay: { batchSize: options.batchSize ?? 100, maxUnacked: options.maxUnacked ?? 200, ...options.replay },
+    ...(options.now === undefined ? {} : { now: options.now }),
     members: [
       [alice, person()],
       [blair, person()],
@@ -353,6 +370,34 @@ describe('web subscriptions', () => {
     expect(pages).toEqual([10, 10, 10, 10, 6]);
   });
 
+  it('a stored event that no longer parses sends readers to a snapshot instead of a retry loop', () => {
+    const w = world();
+    const { cursor } = w.snap(alice); // at 1
+    w.create('a', 3); // 2 to 4
+    w.storage.db.prepare("UPDATE events SET source = 'from_the_future' WHERE seq = 3").run();
+
+    // Over HTTP: the event before it is served, then the reader is told to take a snapshot.
+    const first = w.replayFrom(alice, cursor);
+    if (first.kind !== 'batch') throw new Error(first.reason);
+    expect(first.frames.map((f) => (f.kind === 'event' ? f.event.seq : f.seq))).toEqual([2]);
+    expect(first.has_more).toBe(true);
+    expect(w.replayFrom(alice, first.cursor)).toEqual(required('gap_unavailable'));
+
+    // Over a socket: the same, with no closing frame.
+    const socket = w.subscribe(alice, cursor);
+    expect(seqs(socket)).toEqual([2]);
+    expect(socket.last()).toEqual(required('gap_unavailable'));
+    expect(socket.closed).toBeUndefined();
+    // Reported each time a reader reaches it: twice over HTTP, once on the socket.
+    expect(w.errors.filter((e) => e.startsWith('event 3 '))).toHaveLength(3);
+
+    // The snapshot lies past the bad event, so the client continues from there.
+    const snapshot = w.snap(alice);
+    hello(w.core, socket, snapshot.cursor);
+    w.create('after');
+    expect(seqs(socket)).toEqual([2, 5]);
+  });
+
   it("another tab's later cursor does not let this one be sent more than its own limit", () => {
     const w = world({ batchSize: 10, maxUnacked: 20 });
     const { cursor } = w.snap(alice);
@@ -442,6 +487,52 @@ describe('web subscriptions', () => {
     expect(socket.closed?.code).toBe(CLOSE_CODES.protocol_unsupported);
   });
 
+  it("a person's sockets are capped per session and per user, and the refusal names the limit (H10)", () => {
+    const w = world({ replay: { maxSocketsPerCredential: 2, maxSocketsPerUser: 3 } });
+    w.subscribe(alice, undefined, 'session-1');
+    w.subscribe(alice, undefined, 'session-1');
+    expect(w.core.openSocket({ principal: alice, credential: 'session-1' })).toMatchObject({
+      ok: false,
+      error: { code: 'limit_exceeded', field: 'sockets_per_session', limit: 2 },
+    });
+    w.subscribe(alice, undefined, 'session-2');
+    expect(w.core.openSocket({ principal: alice, credential: 'session-3' })).toMatchObject({
+      ok: false,
+      error: { code: 'limit_exceeded', field: 'sockets_per_user', limit: 3 },
+    });
+    // Another member is not affected, and a closed socket frees its place.
+    expect(w.core.openSocket({ principal: blair, credential: 'session-9' }).ok).toBe(true);
+    const first = w.host.list[0]!;
+    first.close();
+    w.core.socketClosed(first);
+    expect(w.core.openSocket({ principal: alice, credential: 'session-3' }).ok).toBe(true);
+  });
+
+  it('a socket that never says hello is closed after the timeout and stops counting against the limit', () => {
+    let now = Date.parse('2026-12-09T10:00:00Z');
+    const w = world({
+      now: () => new Date(now),
+      replay: { maxSocketsPerCredential: 1, helloTimeoutMs: 30_000 },
+    });
+    const silent = connect(w.core, w.host, alice, 'session-1');
+    now += 20_000;
+    w.create();
+    expect(silent.closed).toBeUndefined();
+    expect(w.core.openSocket({ principal: alice, credential: 'session-1' }).ok).toBe(false);
+
+    now += 20_000;
+    // Opening another socket sweeps it, so the new one fits.
+    expect(w.core.openSocket({ principal: alice, credential: 'session-1' }).ok).toBe(true);
+    expect(silent.closed?.code).toBe(CLOSE_CODES.expired);
+    expect(silent.last()).toMatchObject({ kind: 'closing', reason: 'expired', code: 'limit_exceeded' });
+
+    // A commit sweeps too.
+    const other = connect(w.core, w.host, blair, 'session-2');
+    now += 40_000;
+    w.create();
+    expect(other.closed?.code).toBe(CLOSE_CODES.expired);
+  });
+
   it('one broken socket does not stop another or the command', () => {
     const w = world();
     const dead = w.subscribe(alice);
@@ -477,6 +568,13 @@ describe('closing subscriptions', () => {
     w.create();
     expect(socket.events()).toEqual([]);
     expect(socket.last()).toMatchObject({ kind: 'closing', reason: 'revoked', code: 'not_a_member' });
+  });
+
+  it('a generation filter without a run is refused, since every web socket has generation 0', () => {
+    const w = world();
+    const socket = w.subscribe(alice);
+    expect(() => w.core.closeSubscriptions({ max_generation: 5 }, 'revoked')).toThrow(/run_id/);
+    expect(socket.closed).toBeUndefined();
   });
 
   it('sockets are tagged by principal, credential and generation, and a filter closes only its matches', () => {
@@ -596,6 +694,31 @@ describe('adapter subscriptions', () => {
     ).toEqual({ action: 'apply' });
   });
 
+  it('items a run received through a resync snapshot are settled as acknowledged, the rest as superseded', () => {
+    const w = world({ agentScope: [PACKAGE_A] });
+    const socket = w.subscribe(aliceAgent);
+    w.target.scope = PACKAGE_A;
+    w.target.maxOpenPerRun = 3;
+    w.create('one');
+    w.create('two');
+    expect(socket.items()).toHaveLength(2);
+    socket.close();
+    w.core.socketClosed(socket);
+    w.create('offline');
+    w.create('dropped');
+    // A row its credential no longer covers is not carried, so it is not acknowledged either.
+    w.storage.db.prepare('UPDATE outbox SET scope = ? WHERE seq = 3').run(PACKAGE_B);
+
+    const snapshot = w.snap(aliceAgent);
+    expect(snapshot.inbox).toMatchObject([{ answer: { text: 'one' } }, { answer: { text: 'two' } }]);
+    w.subscribe(aliceAgent, snapshot.cursor);
+    expect(w.storage.db.prepare('SELECT seq, state, cancel_reason FROM outbox ORDER BY seq').all()).toEqual([
+      { seq: 1, state: 'acked', cancel_reason: null },
+      { seq: 2, state: 'acked', cancel_reason: null },
+      { seq: 3, state: 'cancelled', cancel_reason: 'superseded' },
+    ]);
+  });
+
   it('a gap fetch links across a position cancelled after it was sent, so the client never waits for it (C07)', () => {
     const w = world();
     const socket = w.subscribe(aliceAgent);
@@ -671,6 +794,7 @@ describe('read routes', () => {
       },
     };
     const deps: RouterDeps = {
+      allowedOrigins: [WEB_ORIGIN],
       authenticate: () => Promise.resolve(principal),
       credentialOf: () => Promise.resolve(credential),
       coordinatorFor: () => stub,
@@ -679,18 +803,40 @@ describe('read routes', () => {
       handleRequest(new Request(`${BASE}/${path}`, { headers }), d);
     return { ...w, upgrades, stub, deps, get };
   }
-  const UPGRADE = { upgrade: 'websocket' };
+  const UPGRADE = { upgrade: 'websocket', origin: WEB_ORIGIN };
 
   it('GET snapshot then GET events catches a client up, and neither is cached', async () => {
     const r = routes(alice);
     const response = await r.get('snapshot');
     expect([response.status, response.headers.get('cache-control')]).toEqual([200, 'no-store']);
-    const { cursor } = (await response.json()) as { cursor: string };
+    // Every body is what the protocol says it is, so the web client can validate it (#27).
+    const { cursor } = SnapshotSchema.parse(await response.json());
     r.create();
     const events = await r.get(`events?cursor=${encodeURIComponent(cursor)}`);
     expect(events.headers.get('cache-control')).toBe('no-store');
-    expect(await events.json()).toMatchObject({ kind: 'batch', frames: [{ event: { seq: 2 } }] });
-    expect(await (await r.get('events')).json()).toEqual(required('cursor_invalid'));
+    const batch = ReplayResponseSchema.parse(await events.json());
+    expect(batch).toMatchObject({ kind: 'batch', frames: [{ event: { seq: 2 } }] });
+    const refused = ReplayResponseSchema.parse(await (await r.get('events')).json());
+    expect(refused).toEqual(required('cursor_invalid'));
+    r.stand(alice, undefined);
+    expect(ErrorResponseSchema.parse(await (await r.get('snapshot')).json())).toMatchObject({
+      error: { code: 'not_a_member' },
+    });
+  });
+
+  it('a web socket upgrade from another site, or with no Origin, is refused before authentication', async () => {
+    let asked = 0;
+    const r = routes(alice);
+    const counting = { ...r.deps, authenticate: () => (asked++, Promise.resolve(alice)) };
+    for (const origin of ['https://evil.test', undefined]) {
+      const headers = origin === undefined ? { upgrade: 'websocket' } : { upgrade: 'websocket', origin };
+      expect((await r.get('ws/web', headers, counting)).status).toBe(403);
+    }
+    expect([asked, r.upgrades.length]).toEqual([0, 0]);
+    expect((await r.get('ws/web', UPGRADE, counting)).status).toBe(204);
+    // An adapter is not a browser and sends no Origin.
+    const agentRoutes = routes(aliceAgent);
+    expect((await agentRoutes.get('ws/adapter', { upgrade: 'websocket' })).status).toBe(204);
   });
 
   it('a non-member gets 403, nobody gets 401, and a failed call is 503', async () => {
@@ -725,7 +871,7 @@ describe('read routes', () => {
   it('each endpoint takes only its own kind of principal, with an upgrade and a credential', async () => {
     const person = routes(alice);
     expect((await person.get('ws/adapter', UPGRADE)).status).toBe(403);
-    expect((await person.get('ws/web')).status).toBe(426);
+    expect((await person.get('ws/web', { origin: WEB_ORIGIN })).status).toBe(426);
     expect((await person.get('ws/other', UPGRADE)).status).toBe(404);
     const run = routes(aliceAgent);
     expect((await run.get('ws/web', UPGRADE)).status).toBe(403);

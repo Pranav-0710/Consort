@@ -1,7 +1,7 @@
 // @consort/protocol: the command shape, catalogue and validator (#8), the shape of
-// everything the coordinator sends out (#9), and command windows and receipts (#11). Shared
-// by the web client, the adapter and the coordinator. Runtime-neutral: no Node built-ins, DOM
-// or Cloudflare.
+// everything the coordinator sends out (#9), command windows and receipts (#11), and HTTP
+// response bodies (#13). Shared by the web client, the adapter and the coordinator.
+// Runtime-neutral: no Node built-ins, DOM or Cloudflare.
 //
 // Cursor claims are deliberately absent: clients see only the opaque `Cursor` string. The
 // coordinator reads claims through `@consort/protocol/internal` (stress E04).
@@ -21,6 +21,7 @@ export * from './ids.js';
 export * from './inbox.js';
 export * from './limits.js';
 export * from './receipts.js';
+export * from './responses.js';
 export * from './status.js';
 export * from './validate.js';
 export * from './version.js';

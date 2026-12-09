@@ -75,7 +75,7 @@ function stubOf(fixture: ReturnType<typeof timed>): CoordinatorStub {
 }
 
 function deps(stub: CoordinatorStub, principal: Principal = alice): RouterDeps {
-  return { authenticate: () => Promise.resolve(principal), coordinatorFor: () => stub };
+  return { authenticate: () => Promise.resolve(principal), coordinatorFor: () => stub, allowedOrigins: [] };
 }
 
 describe('a request is bound to its window', () => {

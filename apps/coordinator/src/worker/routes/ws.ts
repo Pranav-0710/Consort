@@ -5,8 +5,8 @@
 //
 // The Worker authenticates, then passes the upgrade to the project's object on a new request that
 // carries the identity it derived and none of the client's own headers. The object is reachable
-// only through the Worker. A browser sends cookies on cross-site WebSocket requests too, so a
-// cookie-based authenticator (#19) must also check the Origin header.
+// only through the Worker. A browser sends cookies on cross-site WebSocket requests too, so the
+// router refuses a web upgrade whose Origin is not the web app's (RouterDeps.allowedOrigins).
 import { protocolError } from '@consort/protocol';
 
 import type { SocketIdentity } from '../../ws/sockets.js';

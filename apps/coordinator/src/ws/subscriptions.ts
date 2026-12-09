@@ -24,19 +24,26 @@ import {
 import type { SqlPort } from '../db/sql.js';
 import type { ProjectMeta } from '../mutations/apply.js';
 import { Rejection } from '../mutations/errors.js';
-import type { Principal } from '../mutations/principal.js';
+import { principalKey, type Principal } from '../mutations/principal.js';
 import type { Authority } from '../mutations/registry.js';
 import type { RunTransport } from '../outbox/ports.js';
-import type { ResyncResult } from '../outbox/store.js';
+import type { CarriedInbox, ResyncResult } from '../outbox/store.js';
 import {
   checkCursor,
   eventsHeldAfter,
+  headSeq,
   viewFor,
   type CursorCheck,
   type SnapshotReason,
   type View,
 } from '../replay/cursor.js';
-import { awaitingResync, inboxFrame, readEvents, type ReplayConfig } from '../replay/replay.js';
+import {
+  awaitingResync,
+  inboxFrame,
+  readEvents,
+  unreadableEvent,
+  type ReplayConfig,
+} from '../replay/replay.js';
 
 import {
   attachmentOf,
@@ -85,7 +92,7 @@ export interface SubscriptionOptions {
   readonly runs: {
     connected(runId: string): void;
     acknowledge(runId: string, seq: number): unknown;
-    resyncCompleted(runId: string, boundarySeq: number): ResyncResult | undefined;
+    resyncCompleted(runId: string, boundarySeq: number, carried: CarriedInbox): ResyncResult | undefined;
   };
 }
 
@@ -111,6 +118,10 @@ export class Subscriptions {
     if (!opened.ok) return opened;
     const { run_id, generation } = opened;
     if (run_id !== null) this.close({ run_id, max_generation: generation - 1 }, 'fenced');
+    else {
+      const full = this.#atLimit(identity);
+      if (full !== undefined) return { ok: false, error: full };
+    }
     const attachment: Attachment = {
       principal: identity.principal,
       credential: identity.credential,
@@ -120,6 +131,7 @@ export class Subscriptions {
       position: 0,
       acked: 0,
       stamp: '',
+      opened_at: this.#o.now().getTime(),
     };
     return { ok: true, attachment, tags: tagsFor(attachment) };
   }
@@ -163,16 +175,47 @@ export class Subscriptions {
     } catch (error) {
       this.#o.report(error);
     }
-    for (const socket of sockets) this.#guard(socket, () => this.#check(socket));
+    // Standing is resolved once per principal, not once per socket (rule H10). Only a live
+    // socket with something new to send does further work, and that work checks standing again
+    // for every batch it reads.
+    const byPrincipal = new Map<string, { principal: Principal; sockets: Socket[] }>();
+    for (const socket of sockets) {
+      const attachment = attachmentOf(socket);
+      if (attachment === undefined) continue;
+      const key = principalKey(attachment.principal);
+      const group = byPrincipal.get(key) ?? { principal: attachment.principal, sockets: [] };
+      group.sockets.push(socket);
+      byPrincipal.set(key, group);
+    }
+    for (const { principal, sockets: group } of byPrincipal.values()) {
+      let standing: { readonly ok: true; readonly view: View; readonly head: number } | Refused;
+      try {
+        standing = this.#view(principal, (sql, view) => ({ ok: true as const, view, head: headSeq(sql) }));
+      } catch (error) {
+        this.#o.report(error);
+        standing = { ok: false, error: protocolError('internal_error') };
+      }
+      for (const socket of group) {
+        this.#guard(socket, () => {
+          if (!standing.ok) return this.#closeFor(socket, standing.error);
+          this.#refreshOne(socket, standing.view, standing.head);
+        });
+      }
+    }
   }
 
   /**
    * Closes every matching socket with a `closing` frame and a close code, and returns how many.
-   * Nothing is sent to them afterwards (stress E03). A filter must name something.
+   * Nothing is sent to them afterwards (stress E03). A filter must name something, and
+   * `max_generation` only together with `run_id`.
    */
   close(filter: SubscriptionFilter, reason: ClosingReason, code?: ErrorCode): number {
     if (Object.values(filter).every((value) => value === undefined)) {
       throw new TypeError('close: an empty filter would close every socket');
+    }
+    // A person's sockets all have generation 0, so a generation alone would match every one.
+    if (filter.max_generation !== undefined && filter.run_id === undefined) {
+      throw new TypeError('close: max_generation needs the run_id it counts within');
     }
     let closed = 0;
     for (const socket of this.#o.host.sockets(tagFor(filter))) {
@@ -215,6 +258,57 @@ export class Subscriptions {
     },
   };
 
+  /** One socket after a commit, given its principal's standing and the log's head. */
+  #refreshOne(socket: Socket, view: View, head: number): void {
+    const attachment = attachmentOf(socket);
+    if (attachment === undefined) return;
+    if (attachment.state === 'new') {
+      if (this.#silent(attachment)) this.#close(socket, 'expired', 'limit_exceeded');
+      return;
+    }
+    if (attachment.state !== 'live') return;
+    if (!standsAs(view, attachment)) return this.#requireSnapshot(socket, 'scope_changed');
+    // A web socket already sent everything has nothing to read.
+    if (attachment.run_id === null && attachment.position >= head) return;
+    this.#check(socket);
+  }
+
+  /** A socket that opened long enough ago to have said hello, and has not. */
+  #silent(attachment: Attachment): boolean {
+    return this.#o.now().getTime() - (attachment.opened_at ?? 0) > this.#o.config.helloTimeoutMs;
+  }
+
+  /**
+   * Refuses a person's new socket at the limits, after closing their sockets that never said
+   * hello. Undefined when it may open.
+   */
+  #atLimit(identity: SocketIdentity): ProtocolError | undefined {
+    const key = principalKey(identity.principal);
+    let mine = 0;
+    let session = 0;
+    for (const socket of this.#o.host.sockets(`principal:${key}`)) {
+      const attachment = attachmentOf(socket);
+      if (attachment === undefined) continue;
+      if (attachment.state === 'new' && this.#silent(attachment)) {
+        this.#close(socket, 'expired', 'limit_exceeded');
+        continue;
+      }
+      mine += 1;
+      if (attachment.credential === identity.credential) session += 1;
+    }
+    const { maxSocketsPerUser, maxSocketsPerCredential } = this.#o.config;
+    if (session >= maxSocketsPerCredential) {
+      return protocolError('limit_exceeded', {
+        field: 'sockets_per_session',
+        limit: maxSocketsPerCredential,
+      });
+    }
+    if (mine >= maxSocketsPerUser) {
+      return protocolError('limit_exceeded', { field: 'sockets_per_user', limit: maxSocketsPerUser });
+    }
+    return undefined;
+  }
+
   #hello(socket: Socket, attachment: Attachment, cursor: string | null): void {
     const checked = this.#view(attachment.principal, (sql, view) => ({
       ok: true as const,
@@ -240,8 +334,15 @@ export class Subscriptions {
       this.#check(socket);
       return;
     }
-    // Presenting a snapshot's cursor is how the run shows it holds that snapshot.
-    if (at.snapshotBoundary !== undefined) this.#o.runs.resyncCompleted(run_id, at.snapshotBoundary);
+    // Presenting a snapshot's cursor is how the run shows it holds that snapshot, and the inbox
+    // items it carried up to the cursor's position.
+    if (at.snapshotBoundary !== undefined) {
+      this.#o.runs.resyncCompleted(run_id, at.snapshotBoundary, {
+        through: at.seq,
+        recovery_epoch: view.meta.recovery_epoch,
+        authority: view.authority,
+      });
+    }
     // A client's cursor only ever passes what it has durably stored (stress C05).
     this.#o.runs.acknowledge(run_id, at.seq);
     update(socket, { state: 'live', stamp: view.stamp });
@@ -285,7 +386,8 @@ export class Subscriptions {
         const resync = this.#whyResync(sql, view, attachment);
         if (resync !== undefined) return { ...none, resync };
         if (view.kind === 'adapter') return none;
-        return { ...none, frames: readEvents(sql, view, attachment.position, limit) };
+        const read = readEvents(sql, view, attachment.position, limit);
+        return { ...none, frames: read.frames, unreadable: read.unreadable };
       });
       if (!step.ok) return this.#closeFor(socket, step.error);
       if (step.resync !== undefined) return this.#requireSnapshot(socket, step.resync);
@@ -293,8 +395,13 @@ export class Subscriptions {
         if (!this.#send(socket, frame)) return;
       }
       const last = step.frames.at(-1);
+      if (last !== undefined) update(socket, { position: last.event.seq });
+      if ('unreadable' in step && step.unreadable !== undefined) {
+        // A retryable close would bring the client straight back to the same event.
+        this.#o.report(unreadableEvent(step.unreadable));
+        return this.#requireSnapshot(socket, 'gap_unavailable');
+      }
       if (last === undefined) return;
-      update(socket, { position: last.event.seq });
       if (step.frames.length < limit) return;
     }
   }

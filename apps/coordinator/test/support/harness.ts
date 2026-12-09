@@ -38,6 +38,8 @@ export const RUN = formatId('run', 'runAAAAAAA01');
 export const CHECKOUT = formatId('checkout', 'checkoutAA01');
 /** Named by commands built for a principal that holds no window, such as a removed member. */
 export const NO_WINDOW = formatId('command_window', 'noWindowIssued');
+/** The web app's origin, as the router is configured with it. */
+export const WEB_ORIGIN = 'https://consort.test';
 
 export const alice: Principal = { kind: 'human', user_id: ALICE };
 export const blair: Principal = { kind: 'human', user_id: BLAIR };

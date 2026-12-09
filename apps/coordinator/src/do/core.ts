@@ -14,6 +14,7 @@ import {
   isId,
   protocolError,
   validateCommandJson,
+  type CommandCommitted,
   type CommandWindow,
   type EventRecord,
   type ProtocolError,
@@ -38,7 +39,7 @@ import { DEFAULT_RETRY_CONFIG, issueWindow, windowScope, type RetryConfig } from
 import { DEFAULT_OUTBOX_CONFIG, type OutboxConfig } from '../outbox/config.js';
 import { Outbox } from '../outbox/outbox.js';
 import { NO_ALARM, type AlarmPort, type RunTransport } from '../outbox/ports.js';
-import type { AckResult, CancelReason, OutboxStatus, ResyncResult } from '../outbox/store.js';
+import type { AckResult, CancelReason, CarriedInbox, OutboxStatus, ResyncResult } from '../outbox/store.js';
 import { viewFor, type View } from '../replay/cursor.js';
 import {
   DEFAULT_REPLAY_CONFIG,
@@ -57,16 +58,12 @@ import {
 } from '../ws/sockets.js';
 import { Subscriptions, type ClosingReason, type OpenResult } from '../ws/subscriptions.js';
 
+/**
+ * `POST /commands`. Its shape lives in the protocol (CommandResponseSchema); the refusal keeps
+ * `ProtocolError`, which the schema's `ProtocolErrorSchema` describes.
+ */
 export type ApplyResult =
-  | {
-      readonly ok: true;
-      readonly request_id: string;
-      readonly outcome: 'committed';
-      readonly events: readonly { readonly seq: number; readonly type: string }[];
-      readonly result: Record<string, unknown>;
-      /** True when this is the retained outcome of an earlier identical request. */
-      readonly replayed: boolean;
-    }
+  | (Omit<CommandCommitted, 'events'> & { readonly events: readonly CommandCommitted['events'][number][] })
   | { readonly ok: false; readonly error: ProtocolError; readonly replayed?: true };
 
 export type WindowResult =
@@ -148,7 +145,7 @@ export class CoordinatorCore {
       runs: {
         connected: (runId) => this.runConnected(runId),
         acknowledge: (runId, seq) => this.acknowledgeDelivery(runId, seq),
-        resyncCompleted: (runId, boundarySeq) => this.resyncCompleted(runId, boundarySeq),
+        resyncCompleted: (runId, boundarySeq, carried) => this.resyncCompleted(runId, boundarySeq, carried),
       },
     });
     this.#outbox = new Outbox({
@@ -207,9 +204,10 @@ export class CoordinatorCore {
   /**
    * The run, marked for a resync when its outbox filled, took a snapshot of project state as of
    * event `boundarySeq` (#13). If the snapshot covers every item it was not sent, its backlog up
-   * to the boundary is settled as superseded and items are queued for it again.
+   * to the boundary is settled and items are queued for it again: what the snapshot carried
+   * (`carried`) as acknowledged, the rest as superseded.
    */
-  resyncCompleted(runId: string, boundarySeq: number): ResyncResult | undefined {
+  resyncCompleted(runId: string, boundarySeq: number, carried?: CarriedInbox): ResyncResult | undefined {
     if (
       this.#state.status !== 'ready' ||
       !isId('run', runId) ||
@@ -218,7 +216,7 @@ export class CoordinatorCore {
     ) {
       return undefined;
     }
-    return this.#outbox.resyncCompleted(runId, boundarySeq);
+    return this.#outbox.resyncCompleted(runId, boundarySeq, carried);
   }
 
   /** The runtime could not write the alarm; the next re-arm writes it again. */
@@ -235,7 +233,9 @@ export class CoordinatorCore {
   /** The next batch after a cursor, or why the caller needs a snapshot first (#13). */
   replay(principal: unknown, cursor: unknown): ReadResult<Replay> {
     const at = typeof cursor === 'string' ? cursor : null;
-    return this.#read(principal, (sql, view) => replay(sql, view, at, this.#replay));
+    return this.#read(principal, (sql, view) =>
+      replay(sql, view, at, this.#replay, (error) => this.#report(error)),
+    );
   }
 
   /** The caller's current view at a recorded event boundary, and the cursor that follows it. */

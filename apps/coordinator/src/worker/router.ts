@@ -35,6 +35,14 @@ export interface RouterDeps {
    */
   credentialOf?(request: Request, principal: Principal): Promise<string | null>;
   coordinatorFor(projectId: string): CoordinatorStub;
+  /**
+   * The web app's origins, such as `https://consort.example`. Browsers send cookies on
+   * cross-site requests, WebSocket upgrades included, so a request whose `Origin` header names
+   * any other site is refused before it is authenticated, and a web socket upgrade must name
+   * one of these. Empty refuses every browser. A request with no `Origin` is not refused here,
+   * because adapters send none; a cookie-based authenticator must refuse it (#19, ADR 0002).
+   */
+  readonly allowedOrigins: readonly string[];
 }
 
 const PROJECT_ROUTE =
@@ -70,6 +78,13 @@ export async function handleRequest(request: Request, deps: RouterDeps): Promise
   if (found === undefined || !isId('project', projectId)) return new Response(null, { status: 404 });
   if (request.method !== found.method) {
     return new Response(null, { status: 405, headers: { allow: found.method } });
+  }
+
+  // Before authentication, so a cross-site request never reaches a session lookup.
+  const origin = request.headers.get('origin');
+  const browserOnly = found.route.kind === 'ws' && found.route.endpoint === 'web';
+  if ((origin !== null || browserOnly) && !deps.allowedOrigins.includes(origin ?? '')) {
+    return new Response(null, { status: 403 });
   }
 
   const principal = await deps.authenticate(request);

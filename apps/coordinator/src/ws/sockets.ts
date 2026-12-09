@@ -56,6 +56,8 @@ export interface Attachment extends SocketIdentity {
   readonly acked: number;
   /** The standing the subscription began under (`View.stamp`). */
   readonly stamp: string;
+  /** When it opened, in milliseconds since the epoch, so one that never says hello can be closed. */
+  readonly opened_at: number;
 }
 
 /** The socket's attachment. One that cannot be read counts as closed. */
@@ -90,7 +92,7 @@ export interface SubscriptionFilter {
   readonly principal?: Principal;
   readonly credential?: string;
   readonly run_id?: string;
-  /** Only connections of this generation or older. */
+  /** Only connections of this generation or older. Requires `run_id`. */
   readonly max_generation?: number;
 }
 

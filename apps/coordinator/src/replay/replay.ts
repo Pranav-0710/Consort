@@ -8,12 +8,14 @@ import {
   InboxItemSchema,
   type Cursor,
   type InboxItem,
+  type ReplayResponse,
   type ServerFrame,
+  type Snapshot,
 } from '@consort/protocol';
 
 import { first, type SqlPort, type SqlRow } from '../db/sql.js';
 
-import { checkCursor, headSeq, issueCursor, type SnapshotReason, type View } from './cursor.js';
+import { checkCursor, headSeq, issueCursor, type View } from './cursor.js';
 
 /** Provisional until the soak tests in #69. */
 export interface ReplayConfig {
@@ -21,57 +23,74 @@ export interface ReplayConfig {
   readonly batchSize: number;
   /** Events a web socket may be sent beyond the last it acknowledged. */
   readonly maxUnacked: number;
+  /**
+   * Open web sockets one person may hold in the project, and one session may hold. Every commit
+   * costs work per open socket, so one member's idle tabs must not slow everyone (rule H10). An
+   * agent run holds one: its new connection fences the older ones.
+   */
+  readonly maxSocketsPerUser: number;
+  readonly maxSocketsPerCredential: number;
+  /** A socket that has not said hello by then is closed. */
+  readonly helloTimeoutMs: number;
 }
 
-export const DEFAULT_REPLAY_CONFIG: ReplayConfig = { batchSize: 100, maxUnacked: 200 };
+export const DEFAULT_REPLAY_CONFIG: ReplayConfig = {
+  batchSize: 100,
+  maxUnacked: 200,
+  maxSocketsPerUser: 20,
+  maxSocketsPerCredential: 10,
+  helloTimeoutMs: 30_000,
+};
 
 export type EventFrame = Extract<ServerFrame, { kind: 'event' }>;
 export type InboxFrame = Extract<ServerFrame, { kind: 'inbox' }>;
 
-export type Replay =
-  | {
-      readonly kind: 'batch';
-      readonly frames: readonly (EventFrame | InboxFrame)[];
-      /** Where to continue: the last frame's cursor, or the caller's own when there is none. */
-      readonly cursor: string;
-      readonly has_more: boolean;
-    }
-  | { readonly kind: 'snapshot_required'; readonly reason: SnapshotReason };
+/** `GET /events`: its shape lives in the protocol (ReplayResponseSchema). */
+export type Replay = ReplayResponse;
+export type { Snapshot };
 
-export interface Snapshot {
-  readonly kind: 'snapshot';
-  readonly project_id: string;
-  readonly recovery_epoch: string;
-  /** The last event this snapshot reflects. */
-  readonly boundary_seq: number;
-  /** Where to continue from. Nothing between the snapshot and the next frame is missed. */
-  readonly cursor: Cursor;
-  /**
-   * Current records the caller may see. Issues that own a record type add its contents here, and
-   * must leave out what has been redacted (#73).
-   */
-  readonly records: readonly { readonly id: string; readonly type: string; readonly version: number }[];
-  /** For a run that fell too far behind: the unsettled items its cursor moves past. */
-  readonly inbox: readonly InboxItem[];
-}
-
-/** One batch after the cursor, or why the caller needs a snapshot first. */
-export function replay(sql: SqlPort, view: View, cursor: string | null, config: ReplayConfig): Replay {
+/**
+ * One batch after the cursor, or why the caller needs a snapshot first. `report` hears about a
+ * stored event that no longer reads as one.
+ */
+export function replay(
+  sql: SqlPort,
+  view: View,
+  cursor: string | null,
+  config: ReplayConfig,
+  report: (error: unknown) => void = () => {},
+): Replay {
   const at = checkCursor(sql, view, cursor);
   if (!at.ok) return { kind: 'snapshot_required', reason: at.reason };
   if (view.kind === 'adapter' && awaitingResync(sql, view.principal.id)) {
     return { kind: 'snapshot_required', reason: 'gap_unavailable' };
   }
-  const read = view.kind === 'web' ? readEvents : readInbox;
   // One more than the batch says whether anything follows it.
-  const rows = read(sql, view, at.seq, config.batchSize + 1);
+  let rows: (EventFrame | InboxFrame)[];
+  if (view.kind === 'web') {
+    const read = readEvents(sql, view, at.seq, config.batchSize + 1);
+    if (read.unreadable !== undefined) {
+      report(unreadableEvent(read.unreadable));
+      // The events before it can still be sent. The next request then starts at the bad event.
+      if (read.frames.length === 0) return { kind: 'snapshot_required', reason: 'gap_unavailable' };
+      return { kind: 'batch', frames: read.frames, cursor: read.frames.at(-1)!.cursor, has_more: true };
+    }
+    rows = read.frames;
+  } else {
+    rows = readInbox(sql, view, at.seq, config.batchSize + 1);
+  }
   const frames = rows.slice(0, config.batchSize);
   return {
     kind: 'batch',
     frames,
-    cursor: frames.at(-1)?.cursor ?? cursor!,
+    cursor: frames.at(-1)?.cursor ?? (cursor as Cursor),
     has_more: rows.length > frames.length,
   };
+}
+
+/** What the operator is told about a stored event that no longer reads as one. */
+export function unreadableEvent(seq: number): Error {
+  return new Error(`event ${seq} no longer reads as an event record; readers are sent to a snapshot`);
 }
 
 interface EventRow extends SqlRow {
@@ -88,37 +107,51 @@ interface EventRow extends SqlRow {
   payload: string;
 }
 
+export interface EventRead {
+  /** The readable events, in order, up to the first that is not. */
+  readonly frames: EventFrame[];
+  /**
+   * The first stored event that no longer reads as an event record, say after a protocol change.
+   * It is never skipped silently: a reader that reaches it is sent to a snapshot, whose cursor
+   * lies past it.
+   */
+  readonly unreadable?: number;
+}
+
 /** Up to `limit` events after `after`, as frames for a web subscription that stands there. */
-export function readEvents(sql: SqlPort, view: View, after: number, limit: number): EventFrame[] {
-  let prev = after;
-  return sql
+export function readEvents(sql: SqlPort, view: View, after: number, limit: number): EventRead {
+  const rows = sql
     .exec<EventRow>(
       'SELECT * FROM events WHERE seq > ? AND recovery_epoch = ? ORDER BY seq LIMIT ?',
       after,
       view.meta.recovery_epoch,
       limit,
     )
-    .toArray()
-    .map((row) => {
-      const frame: EventFrame = {
-        kind: 'event',
-        prev_seq: prev,
-        event: EventRecordSchema.parse({
-          seq: row.seq,
-          recovery_epoch: row.recovery_epoch,
-          type: row.type,
-          record: { type: row.record_type, id: row.record_id, version: row.record_version },
-          actor: JSON.parse(row.actor),
-          source: row.source,
-          causal_request_id: row.causal_request_id,
-          server_time: row.server_time,
-          payload: JSON.parse(row.payload),
-        }),
-        cursor: issueCursor(sql, view, row.seq),
-      };
-      prev = row.seq;
-      return frame;
+    .toArray();
+  const frames: EventFrame[] = [];
+  let prev = after;
+  for (const row of rows) {
+    const event = EventRecordSchema.safeParse({
+      seq: row.seq,
+      recovery_epoch: row.recovery_epoch,
+      type: row.type,
+      record: { type: row.record_type, id: row.record_id, version: row.record_version },
+      actor: safeJson(row.actor),
+      source: row.source,
+      causal_request_id: row.causal_request_id,
+      server_time: row.server_time,
+      payload: safeJson(row.payload),
     });
+    if (!event.success) return { frames, unreadable: row.seq };
+    frames.push({
+      kind: 'event',
+      prev_seq: prev,
+      event: event.data,
+      cursor: issueCursor(sql, view, row.seq),
+    });
+    prev = row.seq;
+  }
+  return { frames };
 }
 
 /**
@@ -196,7 +229,8 @@ export function takeSnapshot(sql: SqlPort, view: View): Snapshot {
     ...base,
     cursor: issueCursor(sql, view, inboxPosition(sql, view, resync), boundary_seq),
     records: runRecords(sql, view),
-    // Completing a resync settles these as superseded, so the snapshot has to carry them.
+    // The run holds these once it presents this snapshot's cursor, so completing the resync
+    // settles them as acknowledged.
     inbox: resync ? openItems(sql, view) : [],
   };
 }
@@ -281,8 +315,13 @@ function scopeFilter(view: View): { readonly sql: string; readonly bindings: rea
 }
 
 function parseItem(text: string): InboxItem | undefined {
+  return InboxItemSchema.safeParse(safeJson(text)).data;
+}
+
+/** Undefined for text that is not JSON, so the schema rejects it. */
+function safeJson(text: string): unknown {
   try {
-    return InboxItemSchema.safeParse(JSON.parse(text)).data;
+    return JSON.parse(text);
   } catch {
     return undefined;
   }
