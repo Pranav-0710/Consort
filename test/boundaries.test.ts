@@ -1,7 +1,7 @@
 // Proves the workspace dependency rules in eslint.config.mjs reject what issue #2 requires.
 // Each case lints a snippet as if it lived at the given path, using the real repo config,
 // and checks which rule fired, not just that something did.
-// Dynamic and type-only imports (import(), typeof import()) are not covered yet: see #85.
+// Dynamic and type-only imports (import(), typeof import()) are covered too (#85).
 import { fileURLToPath } from 'node:url';
 
 import { ESLint } from 'eslint';
@@ -14,6 +14,7 @@ const BOUNDARY_RULES = new Set([
   'no-restricted-imports',
   'no-restricted-globals',
   'consort/no-cross-workspace-relative',
+  'consort/no-dynamic-boundary-import',
 ]);
 
 const PRODUCT_WORKSPACES = [
@@ -83,6 +84,66 @@ describe('workspace boundaries', () => {
     }
   });
 
+  it('any product workspace importing spike/ through import() or an import type is rejected', async () => {
+    for (const dir of PRODUCT_WORKSPACES) {
+      const file = `${dir}/src/a.ts`;
+      expect(
+        await firedRules(file, "export const load = () => import('@consort/spike-harness');"),
+        file,
+      ).toEqual(['consort/no-dynamic-boundary-import']);
+      expect(
+        await firedRules(file, "export type H = typeof import('@consort/spike-harness');"),
+        file,
+      ).toEqual(['consort/no-dynamic-boundary-import']);
+      expect(
+        await firedRules(file, "export const load = () => import('../../../spike/harness/src/index.js');"),
+        file,
+      ).toEqual(['consort/no-cross-workspace-relative']);
+      expect(
+        await firedRules(file, "export type H = typeof import('../../../spike/harness/src/index.js');"),
+        file,
+      ).toEqual(['consort/no-cross-workspace-relative']);
+    }
+  });
+
+  it('a disallowed @consort package is rejected in import() and import types', async () => {
+    expect(
+      await firedRules('packages/protocol/src/a.ts', "export const load = () => import('@consort/client');"),
+    ).toEqual(['consort/no-dynamic-boundary-import']);
+    expect(
+      await firedRules('apps/web/src/a.ts', 'export const load = () => import(`@consort/coordinator`);'),
+    ).toEqual(['consort/no-dynamic-boundary-import']);
+    expect(
+      await firedRules('apps/coordinator/src/a.ts', "export type W = import('@consort/web').App;"),
+    ).toEqual(['consort/no-dynamic-boundary-import']);
+  });
+
+  it('protocol rejects Node built-ins and Cloudflare types in import() and import types', async () => {
+    const file = 'packages/protocol/src/schema.ts';
+    expect(await firedRules(file, "export const load = () => import('node:fs');")).toEqual([
+      'consort/no-dynamic-boundary-import',
+    ]);
+    expect(await firedRules(file, "export const load = () => import('crypto');")).toEqual([
+      'consort/no-dynamic-boundary-import',
+    ]);
+    expect(
+      await firedRules(file, "export type S = import('@cloudflare/workers-types').DurableObjectState;"),
+    ).toEqual(['consort/no-dynamic-boundary-import']);
+  });
+
+  it('the spike harness may import no other workspace', async () => {
+    const file = 'spike/harness/src/a.ts';
+    expect(await firedRules(file, "import { x } from '@consort/protocol';\nexport { x };")).toEqual([
+      'no-restricted-imports',
+    ]);
+    expect(await firedRules(file, "export const load = () => import('@consort/client');")).toEqual([
+      'consort/no-dynamic-boundary-import',
+    ]);
+    expect(await firedRules(file, "export type P = typeof import('@consort/protocol');")).toEqual([
+      'consort/no-dynamic-boundary-import',
+    ]);
+  });
+
   it('tools importing coordinator source is rejected', async () => {
     for (const file of [
       'tools/check-runner/src/a.ts',
@@ -112,6 +173,18 @@ describe('workspace boundaries', () => {
     ).toEqual([]);
     expect(
       await firedRules('tools/measure/src/a.ts', "import { x } from '@consort/protocol';\nexport { x };"),
+    ).toEqual([]);
+    expect(
+      await firedRules('apps/web/src/a.ts', "export const load = () => import('@consort/client');"),
+    ).toEqual([]);
+    expect(
+      await firedRules('packages/client/src/a.ts', "export type P = typeof import('@consort/protocol');"),
+    ).toEqual([]);
+    expect(
+      await firedRules('apps/coordinator/src/a.ts', "export const load = () => import('./commands/b.js');"),
+    ).toEqual([]);
+    expect(
+      await firedRules('packages/adapter-claude/src/a.ts', "export const load = () => import('node:fs');"),
     ).toEqual([]);
   });
 
