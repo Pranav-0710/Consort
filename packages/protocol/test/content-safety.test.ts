@@ -28,7 +28,7 @@ const LRM = ch(0x200e);
 const SAMPLES = {
   platform_credential: ['consort', 'run', 'Q7f2Kx9LmP4vR8tY1wZ3nB6c'].join('_'),
   github_token: ['gh', 'p_'].join('') + 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8',
-  anthropic_key: ['sk', 'ant', 'api03', 'Zx81Qw72Er63Ty54Ui45Op36'].join('-'),
+  anthropic_key: ['sk', 'ant', 'api03', 'Zx81Qw72'.repeat(3)].join('-'),
   openai_key: ['sk', 'proj', 'Ab12Cd34Ef56Gh78Ij90Kl12Mn34Op56Qr'].join('-'),
   aws_access_key: ['AK', 'IA'].join('') + 'Z7Q4XR2M9KPL3VTN',
   google_api_key: ['AI', 'za'].join('') + 'Sy1aB2cD3eF4gH5iJ6kL7mN8oP9qR0sT1uV',
