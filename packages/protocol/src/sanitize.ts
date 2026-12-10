@@ -15,6 +15,13 @@ import { findSecretIn } from './secrets.js';
 // text display in a different order from the one it is stored in. They are removed. The
 // directional marks (U+200E, U+200F, U+061C) only nudge neighbouring characters and are kept.
 const BIDI_CONTROLS = /[\u202A-\u202E\u2066-\u2069]/g;
+// Invisible format characters that plain text has no use for and that can hide content: the
+// soft hyphen, Mongolian vowel separator, zero-width space, word joiner and invisible operators,
+// the deprecated format controls, the byte-order mark, interlinear annotation marks, and the tag
+// characters (U+E0000 to U+E007F), which models read but people cannot see. Characters words
+// need are kept: zero-width joiner and non-joiner (emoji, Indic and Persian scripts), variation
+// selectors, and the directional marks.
+const INVISIBLE = /[\u00AD\u180E\u200B\u2060-\u2064\u206A-\u206F\uFEFF\uFFF9-\uFFFB\u{E0000}-\u{E007F}]/gu;
 /** C0 controls except tab and line feed, DEL, and the C1 controls. */
 function isRemovedControl(code: number): boolean {
   return (code <= 0x1f && code !== 0x09 && code !== 0x0a) || (code >= 0x7f && code <= 0x9f);
@@ -32,15 +39,14 @@ function removeControls(text: string): string {
 const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
 
 /**
- * Text as it is stored: unpaired surrogates replaced, NFC, every line break as `\n`, and
- * control and bidirectional-override characters removed. Markup is left exactly as written.
+ * Text as it is stored: unpaired surrogates replaced, every line break as `\n`, control,
+ * bidirectional-override and invisible format characters removed, then NFC. Composition comes
+ * last because removing a character can bring a base and its combining mark together. Markup is
+ * left exactly as written.
  */
 export function normalizeText(text: string): string {
-  const lines = text
-    .replace(LONE_SURROGATE, '\uFFFD')
-    .normalize('NFC')
-    .replace(/\r\n?|[\u2028\u2029\u0085]/g, '\n');
-  return removeControls(lines).replace(BIDI_CONTROLS, '');
+  const lines = text.replace(LONE_SURROGATE, '\uFFFD').replace(/\r\n?|[\u2028\u2029\u0085]/g, '\n');
+  return removeControls(lines).replace(BIDI_CONTROLS, '').replace(INVISIBLE, '').normalize('NFC');
 }
 
 /** `value` with every string in it normalized. Object keys are left alone: schemas restrict them. */
@@ -95,7 +101,57 @@ export const LINK_MAX_CHARS = 2048;
 // refused because browsers read them as `/` in https URLs, which can move the host.
 const LINK_CHARS = /^[\x21-\x5B\x5D-\x7E]+$/;
 const LABEL = '[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?';
-const HOST = new RegExp(`^(?:${LABEL}(?:\\.${LABEL})*|\\[[0-9A-Fa-f:.]+\\])(?::[0-9]{1,5})?$`);
+const HOST_NAME = new RegExp(`^${LABEL}(?:\\.${LABEL})*$`);
+
+function isPort(text: string): boolean {
+  return /^[0-9]{1,5}$/.test(text) && Number(text) <= 65535;
+}
+
+function isIpv4(text: string): boolean {
+  const parts = text.split('.');
+  return parts.length === 4 && parts.every((part) => /^[0-9]{1,3}$/.test(part) && Number(part) <= 255);
+}
+
+/** An IPv6 address as written inside brackets: eight groups, or fewer with one `::`. */
+function isIpv6(text: string): boolean {
+  const halves = text.split('::');
+  if (halves.length > 2) return false;
+  const groups = halves.flatMap((half) => (half === '' ? [] : half.split(':')));
+  let count = groups.length;
+  const last = groups[groups.length - 1];
+  if (last !== undefined && last.includes('.')) {
+    if (!isIpv4(last)) return false;
+    groups.pop();
+    count += 1;
+  }
+  if (!groups.every((group) => /^[0-9A-Fa-f]{1,4}$/.test(group))) return false;
+  return halves.length === 2 ? count <= 7 : count === 8;
+}
+
+/** A host name or bracketed IPv6 address, then an optional port from 0 to 65535. */
+function isAuthority(authority: string): boolean {
+  let host = authority;
+  let port: string | undefined;
+  if (authority.startsWith('[')) {
+    const close = authority.indexOf(']');
+    if (close === -1) return false;
+    host = authority.slice(1, close);
+    const after = authority.slice(close + 1);
+    if (after !== '') {
+      if (!after.startsWith(':')) return false;
+      port = after.slice(1);
+    }
+    if (!isIpv6(host)) return false;
+  } else {
+    const colon = authority.indexOf(':');
+    if (colon !== -1) {
+      host = authority.slice(0, colon);
+      port = authority.slice(colon + 1);
+    }
+    if (!HOST_NAME.test(host)) return false;
+  }
+  return port === undefined || isPort(port);
+}
 
 /**
  * Whether `value` is a link Consort will store: `https`, a host, and no user info. It says
@@ -109,7 +165,7 @@ export function isUntrustedLink(value: unknown): value is string {
   const rest = value.slice(scheme[0].length);
   const end = rest.search(/[/?#]/);
   const authority = end === -1 ? rest : rest.slice(0, end);
-  return !authority.includes('@') && HOST.test(authority);
+  return !authority.includes('@') && isAuthority(authority);
 }
 
 /** A link field: stored as untrusted data and never fetched. For #49 and #54 to adopt. */

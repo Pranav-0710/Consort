@@ -24,28 +24,47 @@ export type SecretKind =
  */
 export const PLATFORM_CREDENTIAL_PREFIX = 'consort_';
 
-// Each pattern is anchored on a distinctive prefix and a minimum length, to keep ordinary prose
-// (`sk-learn`, `ghp` in a word) from matching. None of them uses nested quantifiers, so a
-// hostile 8,000-character field cannot make matching slow.
+// Each pattern starts with a distinctive prefix and needs a minimum length, to keep ordinary
+// prose (`sk-learn`, `ghp` in a word) from matching. Prefixes distinctive enough on their own
+// match anywhere, so `TOKEN_ghp_…` and `xghp_…` are found; the short `sk-` and `AKIA` prefixes
+// must not follow a letter or digit, so `risk-…` and `TAKIA…` are not. The legacy OpenAI form
+// takes letters and digits only, so hyphenated prose such as `sk-learn-and-pandas-…` is not a key.
+//
+// Speed: matching cost must stay linear in the input, since fields reach 64 KiB. Every pattern
+// but the JWT one ends in an unbounded run with nothing after it, so each start is checked in
+// one pass. The JWT pattern has a `.` after each run, so it may only start where the character
+// before cannot belong to a run; with `\b` instead, `-eyJ` repeated made it quadratic.
 const PATTERNS: ReadonlyArray<readonly [SecretKind, RegExp]> = [
-  ['platform_credential', /\bconsort_[a-z]{2,16}_[A-Za-z0-9_-]{20,}/],
-  ['github_token', /\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{60,})/],
-  ['anthropic_key', /\bsk-ant-[A-Za-z0-9_-]{20,}/],
-  ['openai_key', /\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{32,}/],
-  ['aws_access_key', /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/],
-  ['google_api_key', /\bAIza[0-9A-Za-z_-]{35}/],
-  ['slack_token', /\bxox[abposr]-[A-Za-z0-9-]{10,}/],
-  ['stripe_key', /\b[rs]k_live_[A-Za-z0-9]{20,}/],
+  ['platform_credential', /consort_[a-z]{2,16}_[A-Za-z0-9_-]{20,}/],
+  ['github_token', /gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{60,}/],
+  ['anthropic_key', /sk-ant-[A-Za-z0-9_-]{20,}/],
+  ['openai_key', /(?<![A-Za-z0-9])sk-(?:(?:proj|svcacct|admin)-[A-Za-z0-9_-]{32,}|[A-Za-z0-9]{32,})/],
+  ['aws_access_key', /(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9])/],
+  ['google_api_key', /AIza[0-9A-Za-z_-]{35}/],
+  ['slack_token', /xox[abposr]-[A-Za-z0-9-]{10,}/],
+  ['stripe_key', /[rs]k_live_[A-Za-z0-9]{20,}/],
   ['private_key', /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----/],
-  ['jwt', /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/],
+  ['jwt', /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/],
 ];
 
-/** The kind of the first credential found in `text`, or undefined. */
-export function findSecret(text: string): SecretKind | undefined {
+// Invisible format characters (soft hyphens, zero-width spaces, joiners, tag characters) can
+// split a token without changing how it looks. Stored text keeps the ones words need, so the
+// scan also checks a copy with every one of them removed.
+const FORMAT_CHARS = /\p{Cf}/gu;
+
+function firstMatch(text: string): SecretKind | undefined {
   for (const [kind, pattern] of PATTERNS) {
     if (pattern.test(text)) return kind;
   }
   return undefined;
+}
+
+/** The kind of the first credential found in `text`, or undefined. */
+export function findSecret(text: string): SecretKind | undefined {
+  const kind = firstMatch(text);
+  if (kind !== undefined) return kind;
+  const visible = text.replace(FORMAT_CHARS, '');
+  return visible.length === text.length ? undefined : firstMatch(visible);
 }
 
 export interface SecretFinding {
@@ -90,8 +109,17 @@ export function findSecretIn(value: unknown, path = 'payload'): SecretFinding | 
 
 export type LogValue = string | number | boolean | null;
 
+/** Longest string value a log line carries. Longer ones are redacted without being scanned. */
+const LOG_STRING_MAX = 128;
 /** A string that is safe to log as it is: an ID, code, enum value or ISO time. */
-const LOGGABLE_STRING = /^[A-Za-z0-9_.:+-]{0,128}$/;
+const LOGGABLE_STRING = /^[A-Za-z0-9_.:+-]*$/;
+
+function logString(value: string): string {
+  if (value.length > LOG_STRING_MAX) return '[redacted]';
+  const kind = findSecret(value);
+  if (kind !== undefined) return `[redacted:${kind}]`;
+  return LOGGABLE_STRING.test(value) ? value : '[redacted]';
+}
 
 /**
  * The fields of a log line that may be written. Fields not in `allowed` are dropped and counted
@@ -112,9 +140,7 @@ export function filterLogFields(
     } else if (typeof value === 'number' && Number.isFinite(value)) {
       out[key] = value;
     } else if (typeof value === 'string') {
-      const kind = findSecret(value);
-      out[key] =
-        kind !== undefined ? `[redacted:${kind}]` : LOGGABLE_STRING.test(value) ? value : '[redacted]';
+      out[key] = logString(value);
     } else {
       dropped++;
     }

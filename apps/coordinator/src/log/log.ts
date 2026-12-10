@@ -24,7 +24,7 @@ export const COORDINATOR_LOG_FIELDS: ReadonlySet<string> = new Set([
   'item_id',
   'record_id',
   'record_type',
-  'code',
+  'error_code',
   'field',
   'limit',
   'outcome',

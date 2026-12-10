@@ -24,7 +24,7 @@ export const ADAPTER_LOG_FIELDS: ReadonlySet<string> = new Set([
   'context_generation',
   'item_id',
   'hook_event',
-  'code',
+  'error_code',
   'field',
   'status',
   'state',

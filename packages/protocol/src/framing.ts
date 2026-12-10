@@ -4,7 +4,8 @@
 // text another person or agent wrote arrives the same way: under a header saying it is untrusted
 // data that grants no authority, and inside a block that names its author, source and status.
 // Nothing here makes an agent immune to prompt injection. It keeps attribution intact and makes
-// it impossible for the text itself to close its block early and pose as something else.
+// it impossible for the text itself to close its block early and pose as something else: each
+// render picks a fresh random delimiter tag that no text contains in any spelling.
 import { normalizeText } from './sanitize.js';
 
 export interface RoomText {
@@ -34,23 +35,53 @@ function token(value: string): string {
   return safe === '' ? '_' : safe;
 }
 
-/**
- * The delimiter tag for this render: the first `r<n>` whose marker appears in none of the texts.
- * A text cannot close its own block, because its block's closing line is chosen not to occur
- * anywhere in it.
- */
-function tagFor(texts: readonly string[]): string {
-  for (let n = 0; ; n++) {
-    const tag = `r${n}`;
-    if (!texts.some((text) => text.includes(`ROOM-ITEM ${tag}`))) return tag;
-  }
+/** Fills `bytes` with random values. */
+export type RandomFill = (bytes: Uint8Array) => void;
+
+// The Web Crypto API exists in both Workers and Node, but this package's ES2022 lib does not
+// declare it, so it is reached through a narrow type of its own.
+const webCrypto = (globalThis as { crypto?: { getRandomValues(bytes: Uint8Array): Uint8Array } }).crypto;
+
+const secureRandom: RandomFill = (bytes) => {
+  if (webCrypto === undefined) throw new Error('frameRoomText needs crypto.getRandomValues');
+  webCrypto.getRandomValues(bytes);
+};
+
+const MAX_TAG_DRAWS = 8;
+
+/** Lower case, compatibility forms folded, and only letters and digits kept. */
+function skeleton(text: string): string {
+  return text
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, '');
 }
 
-/** The framed context for `items`, in the order given. Empty when there are none. */
-export function frameRoomText(items: readonly RoomText[]): string {
+/**
+ * The delimiter tag for this render: `r` and 48 random bits in hex, so text written earlier
+ * cannot know it. A tag is redrawn if any text already holds it in any spelling: in another
+ * case, split by spaces or invisible characters, or with look-alike punctuation. A collision is
+ * vanishingly rare, so repeated ones mean the random source is broken and framing stops.
+ */
+function tagFor(texts: readonly string[], random: RandomFill): string {
+  const skeletons = texts.map(skeleton);
+  for (let attempt = 0; attempt < MAX_TAG_DRAWS; attempt++) {
+    const bytes = new Uint8Array(6);
+    random(bytes);
+    const tag = `r${Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('')}`;
+    if (!skeletons.some((text) => text.includes(tag))) return tag;
+  }
+  throw new Error('frameRoomText could not draw a delimiter tag that no text contains');
+}
+
+/**
+ * The framed context for `items`, in the order given. Empty when there are none. `random` is
+ * for tests; the default draws from `crypto.getRandomValues`.
+ */
+export function frameRoomText(items: readonly RoomText[], random: RandomFill = secureRandom): string {
   if (items.length === 0) return '';
   const texts = items.map((item) => normalizeText(item.text));
-  const tag = tagFor(texts);
+  const tag = tagFor(texts, random);
   const blocks = items.map((item, i) =>
     [
       `[ROOM-ITEM ${tag} id=${token(item.id)} kind=${token(item.kind)} author=${token(item.author)} source=${token(item.source)} status=${token(item.status)}]`,

@@ -379,7 +379,7 @@ describe('the logger writes only allowlisted identifiers', () => {
       text: 'the full question body',
       payload: { text: GITHUB_TOKEN },
       text_length: 22,
-      code: GITHUB_TOKEN,
+      error_code: GITHUB_TOKEN,
       field: 'payload.text with spaces',
     });
     expect(lines).toEqual([
@@ -389,7 +389,7 @@ describe('the logger writes only allowlisted identifiers', () => {
         command_type: 'question.ask',
         request_id: 'req_abcdefghij01',
         text_length: 22,
-        code: '[redacted:github_token]',
+        error_code: '[redacted:github_token]',
         field: '[redacted]',
         dropped_fields: 5,
       }),
