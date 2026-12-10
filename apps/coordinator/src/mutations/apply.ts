@@ -4,7 +4,9 @@
 //   0. this object holds the project the command names
 //   1. current membership or credential status, the agent's connection and run binding, and
 //      then the recovery epoch (after membership, so a non-member learns nothing about it)
-//   2. the catalogue: principal kind, minimum role, and a registered handler
+//   2. the catalogue: principal kind, minimum role, and a registered handler; then content
+//      safety (#26): a credential anywhere in the payload refuses the command, and every string
+//      is normalized, so only the sanitized payload reaches later checks and the handler
 //   3. credential scope, for agents and collectors; the command window (#11); then the request
 //      ID: an identical retry returns its retained outcome here and writes nothing, a reused ID
 //      with different content is refused, and a new one needs room for its receipt
@@ -22,6 +24,7 @@ import {
   idKind,
   protocolError,
   roleAtLeast,
+  sanitizePayload,
   type AgentEnvelope,
   type CommandType,
   type ErrorCode,
@@ -153,9 +156,11 @@ function run(
   sql: SqlPort,
   registry: MutationRegistry,
   principal: Principal,
-  command: ValidatedCommand,
+  received: ValidatedCommand,
   options: MutationOptions,
 ): MutationOutcome {
+  // Until content safety has run, only the envelope is read; the payload is not.
+  let command = received;
   const { now } = options;
   const envelope = command.envelope;
 
@@ -177,6 +182,18 @@ function run(
   if (!roleAtLeast(authority.role, entry.minRole)) reject('not_authorized', 'type');
   const handler = registry.handlerFor(command.type);
   if (handler === undefined) reject('command_unavailable', 'type');
+
+  // Content safety (#26). A refusal here comes before the request-ID check, so it writes no
+  // receipt: a credential is never stored, even as part of a retained outcome. It is decided by
+  // the content alone, so a retry gets the same answer. The content hash stays the one computed
+  // from the command as sent, which is what a retry is compared against.
+  const sanitized = sanitizePayload(command.type, command.payload);
+  if (!sanitized.ok) throw new Rejection(sanitized.error);
+  command = {
+    ...command,
+    payload: sanitized.payload,
+    envelope: { ...command.envelope, payload: sanitized.payload },
+  } as ValidatedCommand;
 
   const input: CheckInput<CommandType> = { sql, principal, authority, command, payload: command.payload };
 
