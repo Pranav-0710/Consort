@@ -18,15 +18,24 @@
 // `payload` is exactly the command's protocol payload. A command the daemon sends on a run's
 // behalf also carries `agent: { run_id, context_generation }`, fixed when it is queued, because
 // the generation it was observed under must not change if the run moves on before it is sent.
+//
+// Nothing credential-shaped is written to the outbox (#97, rule H12). The coordinator refuses
+// such a command with `secret_detected` (#26), but an outbox entry is on disk and retried until
+// then, so the daemon runs the same check first and refuses the entry before it is stored. The
+// coordinator's check stays the authoritative one; this one only keeps the value off this disk.
 import {
   canonicalPayloadHash,
   checkSequence,
+  findSecretIn,
   formatId,
   InboxFrameSchema,
   isId,
+  normalizeStrings,
   type CommandPayload,
+  type SecretKind,
 } from '@consort/protocol';
 
+import { createLogger, type Logger } from '../log/log.js';
 import type { LocalStore, NewOutboxEntry } from '../store/store.js';
 
 /** The coordinator side, as #28 will provide it. */
@@ -86,7 +95,21 @@ export type QueueResult =
   | {
       readonly ok: false;
       readonly reason: 'outbox_full' | 'invalid_request' | 'request_id_conflict' | 'recovery_needed';
+    }
+  /**
+   * Text in the payload looks like a credential, so nothing was stored and the request ID is
+   * still free. `field` is the dotted path, rooted at `command` or `report`; nothing here holds
+   * any part of the matched text.
+   */
+  | {
+      readonly ok: false;
+      readonly reason: 'secret_detected';
+      readonly kind: SecretKind;
+      readonly field: string;
     };
+
+/** A field path that is safe to show in `consort status`: dotted identifiers only. */
+const PLAIN_FIELD = /^[A-Za-z0-9_.]{1,128}$/;
 
 /** Receipt reports moved from waiting into the outbox per call, so one pass stays short. */
 const RECEIPT_SWEEP = 50;
@@ -95,13 +118,18 @@ export class Daemon {
   readonly #store: LocalStore;
   readonly #link: CoordinatorLink;
   readonly #now: () => Date;
+  readonly #logger: Logger;
   #health: Health = 'ok';
   #lastError: string | null = null;
 
-  constructor(store: LocalStore, options: { link?: CoordinatorLink; now?: () => Date } = {}) {
+  constructor(
+    store: LocalStore,
+    options: { link?: CoordinatorLink; now?: () => Date; logger?: Logger } = {},
+  ) {
     this.#store = store;
     this.#link = options.link ?? NO_LINK;
     this.#now = options.now ?? (() => new Date());
+    this.#logger = options.logger ?? createLogger();
   }
 
   get health(): Health {
@@ -260,6 +288,12 @@ export class Daemon {
     } catch {
       return { ok: false, reason: 'invalid_request' };
     }
+    // Plain JSON from here on, so the walk below ends.
+    const secret = findCredential(entry);
+    if (secret !== undefined) {
+      this.#refuseSecret(entry, secret);
+      return { ok: false, reason: 'secret_detected', kind: secret.kind, field: secret.field };
+    }
     try {
       const result = this.#store.enqueue(entry, this.#now().toISOString());
       return result.ok
@@ -289,6 +323,24 @@ export class Daemon {
     };
   }
 
+  /** Records a refused credential as its kind and field only. Never throws. */
+  #refuseSecret(entry: NewOutboxEntry, secret: { kind: SecretKind; field: string }): void {
+    const shown = PLAIN_FIELD.test(secret.field) ? ` at ${secret.field}` : '';
+    this.#lastError = `secret_detected (${secret.kind}${shown})`;
+    const type = (entry.payload as { type?: unknown } | null)?.type;
+    try {
+      this.#logger.warn('outbox.secret_refused', {
+        project_id: entry.project_id,
+        request_id: entry.request_id,
+        ...(typeof type === 'string' ? { command_type: type } : {}),
+        error_code: 'secret_detected',
+        field: secret.field,
+      });
+    } catch {
+      // A failing log sink must not turn a refusal into a crash.
+    }
+  }
+
   /** A store failure: stop claiming durable receipt until restart (stress H02). */
   #fail(error: unknown): void {
     this.#health = 'recovery_needed';
@@ -296,6 +348,14 @@ export class Daemon {
     const code = (error as { code?: unknown } | null)?.code;
     this.#lastError = `store_write_failed${typeof code === 'string' ? ` (${code})` : ''}`;
   }
+}
+
+/**
+ * The first credential in an outbox entry's payload, checked as the coordinator checks it (#26):
+ * after normalization, which can join a token split by control characters, and as given.
+ */
+function findCredential(entry: NewOutboxEntry): { kind: SecretKind; field: string } | undefined {
+  return findSecretIn(normalizeStrings(entry.payload), entry.kind) ?? findSecretIn(entry.payload, entry.kind);
 }
 
 const ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
