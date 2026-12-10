@@ -14,6 +14,7 @@ import {
   isId,
   protocolError,
   validateCommandJson,
+  type CommandCommitted,
   type CommandWindow,
   type EventRecord,
   type ProtocolError,
@@ -37,19 +38,32 @@ import type { Authority, MutationRegistry } from '../mutations/registry.js';
 import { DEFAULT_RETRY_CONFIG, issueWindow, windowScope, type RetryConfig } from '../mutations/windows.js';
 import { DEFAULT_OUTBOX_CONFIG, type OutboxConfig } from '../outbox/config.js';
 import { Outbox } from '../outbox/outbox.js';
-import { NO_ALARM, NO_TRANSPORT, type AlarmPort, type RunTransport } from '../outbox/ports.js';
-import type { AckResult, CancelReason, OutboxStatus, ResyncResult } from '../outbox/store.js';
+import { NO_ALARM, type AlarmPort, type RunTransport } from '../outbox/ports.js';
+import type { AckResult, CancelReason, CarriedInbox, OutboxStatus, ResyncResult } from '../outbox/store.js';
+import { viewFor, type View } from '../replay/cursor.js';
+import {
+  DEFAULT_REPLAY_CONFIG,
+  replay,
+  takeSnapshot,
+  type Replay,
+  type ReplayConfig,
+  type Snapshot,
+} from '../replay/replay.js';
+import {
+  isSocketIdentity,
+  NO_SOCKETS,
+  type Socket,
+  type SocketHost,
+  type SubscriptionFilter,
+} from '../ws/sockets.js';
+import { Subscriptions, type ClosingReason, type OpenResult } from '../ws/subscriptions.js';
 
+/**
+ * `POST /commands`. Its shape lives in the protocol (CommandResponseSchema); the refusal keeps
+ * `ProtocolError`, which the schema's `ProtocolErrorSchema` describes.
+ */
 export type ApplyResult =
-  | {
-      readonly ok: true;
-      readonly request_id: string;
-      readonly outcome: 'committed';
-      readonly events: readonly { readonly seq: number; readonly type: string }[];
-      readonly result: Record<string, unknown>;
-      /** True when this is the retained outcome of an earlier identical request. */
-      readonly replayed: boolean;
-    }
+  | (Omit<CommandCommitted, 'events'> & { readonly events: readonly CommandCommitted['events'][number][] })
   | { readonly ok: false; readonly error: ProtocolError; readonly replayed?: true };
 
 export type WindowResult =
@@ -59,6 +73,9 @@ export type WindowResult =
 export type ReceiptResult =
   | { readonly ok: true; readonly receipt: ReceiptStatus }
   | { readonly ok: false; readonly error: ProtocolError };
+
+export type ReadResult<T> =
+  { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: ProtocolError };
 
 export interface InitInput {
   readonly project_id: string;
@@ -79,11 +96,15 @@ export interface CoordinatorOptions {
   /** Window duration, receipt grace period and storage limits. Provisional (#69). */
   readonly retry?: Partial<RetryConfig>;
   /**
-   * Called only after a commit, with the events it wrote, for web subscribers (#13). The event
-   * log already holds them, so a failure here loses nothing (stress C03).
+   * Called only after a commit, with the events it wrote, before web subscribers are brought
+   * up to date. The event log already holds them, so a failure here loses nothing (stress C03).
    */
   readonly broadcast?: (events: readonly EventRecord[]) => void;
-  /** Agent adapter connections (#13). Defaults to none, so nothing is sent. */
+  /** The object's WebSockets (#13). Defaults to none. */
+  readonly sockets?: SocketHost;
+  /** Replay batch limits. Provisional (#69). */
+  readonly replay?: Partial<ReplayConfig>;
+  /** Agent adapter connections. Defaults to the adapter sockets. */
   readonly transport?: RunTransport;
   /** The object's alarm, which drives outbox retries (#12). */
   readonly alarm?: AlarmPort;
@@ -104,17 +125,33 @@ export class CoordinatorCore {
   readonly #storage: StoragePort;
   readonly #options: CoordinatorOptions;
   readonly #retry: RetryConfig;
+  readonly #replay: ReplayConfig;
   readonly #outbox: Outbox;
+  readonly #subscriptions: Subscriptions;
   #state: MigrationState = { status: 'empty' };
 
   constructor(storage: StoragePort, options: CoordinatorOptions) {
     this.#storage = storage;
     this.#options = options;
     this.#retry = { ...DEFAULT_RETRY_CONFIG, ...options.retry };
+    this.#replay = { ...DEFAULT_REPLAY_CONFIG, ...options.replay };
+    this.#subscriptions = new Subscriptions({
+      host: options.sockets ?? NO_SOCKETS,
+      config: this.#replay,
+      now: () => this.#now(),
+      report: (error) => this.#report(error),
+      withStanding: (principal, body) =>
+        this.#withStanding(principal, (sql, _acting, standing) => body(sql, standing)),
+      runs: {
+        connected: (runId) => this.runConnected(runId),
+        acknowledge: (runId, seq) => this.acknowledgeDelivery(runId, seq),
+        resyncCompleted: (runId, boundarySeq, carried) => this.resyncCompleted(runId, boundarySeq, carried),
+      },
+    });
     this.#outbox = new Outbox({
       storage,
       authority: options.registry.authority,
-      transport: options.transport ?? NO_TRANSPORT,
+      transport: options.transport ?? this.#subscriptions.transport,
       alarm: options.alarm ?? NO_ALARM,
       config: { ...DEFAULT_OUTBOX_CONFIG, ...options.outbox },
       now: () => this.#now(),
@@ -167,9 +204,10 @@ export class CoordinatorCore {
   /**
    * The run, marked for a resync when its outbox filled, took a snapshot of project state as of
    * event `boundarySeq` (#13). If the snapshot covers every item it was not sent, its backlog up
-   * to the boundary is settled as superseded and items are queued for it again.
+   * to the boundary is settled and items are queued for it again: what the snapshot carried
+   * (`carried`) as acknowledged, the rest as superseded.
    */
-  resyncCompleted(runId: string, boundarySeq: number): ResyncResult | undefined {
+  resyncCompleted(runId: string, boundarySeq: number, carried?: CarriedInbox): ResyncResult | undefined {
     if (
       this.#state.status !== 'ready' ||
       !isId('run', runId) ||
@@ -178,7 +216,7 @@ export class CoordinatorCore {
     ) {
       return undefined;
     }
-    return this.#outbox.resyncCompleted(runId, boundarySeq);
+    return this.#outbox.resyncCompleted(runId, boundarySeq, carried);
   }
 
   /** The runtime could not write the alarm; the next re-arm writes it again. */
@@ -190,6 +228,47 @@ export class CoordinatorCore {
   deliveryStatus(runId: string): OutboxStatus | undefined {
     if (this.#state.status !== 'ready' || !isId('run', runId)) return undefined;
     return this.#outbox.status(runId);
+  }
+
+  /** The next batch after a cursor, or why the caller needs a snapshot first (#13). */
+  replay(principal: unknown, cursor: unknown): ReadResult<Replay> {
+    const at = typeof cursor === 'string' ? cursor : null;
+    return this.#read(principal, (sql, view) =>
+      replay(sql, view, at, this.#replay, (error) => this.#report(error)),
+    );
+  }
+
+  /** The caller's current view at a recorded event boundary, and the cursor that follows it. */
+  snapshot(principal: unknown): ReadResult<Snapshot> {
+    return this.#read(principal, takeSnapshot);
+  }
+
+  /** Authorizes a new WebSocket. The runtime accepts it with the returned tags and attachment. */
+  openSocket(identity: unknown): OpenResult {
+    if (!isSocketIdentity(identity)) return this.#internalError(new TypeError('malformed socket identity'));
+    const opened = this.#subscriptions.open(identity);
+    // Fencing an older connection may have taken the run offline.
+    if (opened.ok) this.#outbox.rearm();
+    return opened;
+  }
+
+  socketMessage(socket: Socket, data: unknown): void {
+    this.#subscriptions.message(socket, data);
+  }
+
+  socketClosed(socket: Socket): void {
+    this.#subscriptions.gone(socket);
+    if (this.#state.status === 'ready') this.#outbox.rearm();
+  }
+
+  /**
+   * Closes every matching subscription with a `closing` frame and a close code, and returns how
+   * many. For membership changes (#20) and revocation (#22), after their commit.
+   */
+  closeSubscriptions(filter: SubscriptionFilter, reason: ClosingReason): number {
+    const closed = this.#subscriptions.close(filter, reason);
+    if (this.#state.status === 'ready') this.#outbox.rearm();
+    return closed;
   }
 
   get state(): MigrationState {
@@ -375,6 +454,14 @@ export class CoordinatorCore {
     };
   }
 
+  #read<T>(principal: unknown, read: (sql: SqlPort, view: View) => T): ReadResult<T> {
+    return this.#withStanding(principal, (sql, acting, standing) => {
+      const view = viewFor(acting, standing.authority, standing.meta);
+      if (view === undefined) throw new Rejection(protocolError('principal_not_allowed'));
+      return { ok: true as const, value: read(sql, view) };
+    });
+  }
+
   /** Runs a read or window request after the same project and membership checks as a command. */
   #withStanding<T extends { readonly ok: boolean }>(
     principal: unknown,
@@ -483,13 +570,14 @@ export class CoordinatorCore {
   }
 
   #broadcast(events: readonly EventRecord[]): void {
-    if (events.length === 0 || this.#options.broadcast === undefined) return;
+    if (events.length === 0) return;
     try {
-      this.#options.broadcast(events);
+      this.#options.broadcast?.(events);
     } catch (error) {
-      // The event log is the durable record; subscribers catch up from it by cursor (#13).
       console.error('broadcast after commit failed', error instanceof Error ? error.name : 'unknown');
     }
+    // Reads the event log, which is the durable record, so a lost broadcast loses nothing.
+    this.#subscriptions.refresh();
   }
 }
 

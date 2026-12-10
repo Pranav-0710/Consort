@@ -22,6 +22,7 @@ import {
   RUN,
   seedRecord,
   setup,
+  NO_READS,
 } from './support/harness.js';
 import { memoryStorage, snapshot, type TestStorage } from './support/sqlite.js';
 
@@ -69,11 +70,12 @@ function stubOf(fixture: ReturnType<typeof timed>): CoordinatorStub {
     applyCommand: (p, text) => Promise.resolve(fixture.core.applyCommand(p, text)),
     issueCommandWindow: (p) => Promise.resolve(fixture.core.issueCommandWindow(p)),
     readReceipt: (p, request) => Promise.resolve(fixture.core.readReceipt(p, request)),
+    ...NO_READS,
   };
 }
 
 function deps(stub: CoordinatorStub, principal: Principal = alice): RouterDeps {
-  return { authenticate: () => Promise.resolve(principal), coordinatorFor: () => stub };
+  return { authenticate: () => Promise.resolve(principal), coordinatorFor: () => stub, allowedOrigins: [] };
 }
 
 describe('a request is bound to its window', () => {
@@ -336,6 +338,7 @@ describe('routes for windows and receipts', () => {
       applyCommand: () => Promise.reject(new Error('reset')),
       issueCommandWindow: () => Promise.reject(new Error('reset')),
       readReceipt: () => Promise.reject(new Error('reset')),
+      ...NO_READS,
     };
     const fixture = timed();
     const code = async (response: Response) =>

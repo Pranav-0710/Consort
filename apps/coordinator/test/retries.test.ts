@@ -15,6 +15,7 @@ import {
   requestId,
   seedRecord,
   setup,
+  NO_READS,
 } from './support/harness.js';
 import { snapshot, type TestStorage } from './support/sqlite.js';
 
@@ -57,10 +58,12 @@ function feature(epoch: string, request = requestId(), extra: { as?: Principal; 
 function deps(fixture: ReturnType<typeof timed>, principal: Principal): RouterDeps {
   return {
     authenticate: () => Promise.resolve(principal),
+    allowedOrigins: [],
     coordinatorFor: () => ({
       applyCommand: (p, text) => Promise.resolve(fixture.core.applyCommand(p, text)),
       issueCommandWindow: (p) => Promise.resolve(fixture.core.issueCommandWindow(p)),
       readReceipt: (p, request) => Promise.resolve(fixture.core.readReceipt(p, request)),
+      ...NO_READS,
     }),
   };
 }

@@ -17,7 +17,14 @@ type StubMatches = {
     ? true
     : never;
 };
-const stubMatches: StubMatches = { applyCommand: true, issueCommandWindow: true, readReceipt: true };
+const stubMatches: StubMatches = {
+  applyCommand: true,
+  issueCommandWindow: true,
+  readReceipt: true,
+  replay: true,
+  snapshot: true,
+  fetch: true,
+};
 void stubMatches;
 
 interface Env {
@@ -28,6 +35,8 @@ export default {
   fetch(request, env): Promise<Response> {
     return handleRequest(request, {
       authenticate: () => Promise.resolve(null),
+      // No browser is allowed in until sign-in (#19) configures the web app's origin.
+      allowedOrigins: [],
       coordinatorFor: (projectId) =>
         env.PROJECT_COORDINATOR.get(
           env.PROJECT_COORDINATOR.idFromName(projectId),
