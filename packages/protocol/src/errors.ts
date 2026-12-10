@@ -41,6 +41,10 @@ export const ERROR_MESSAGES = {
     'A newer connection for this run exists. This connection can no longer change run state.',
   cross_project_reference: 'The command refers to a record in another project.',
   outcome_unknown: 'The outcome is not known yet. Query the request before retrying any external action.',
+
+  // Raised by the coordinator's content-safety step (#26).
+  secret_detected:
+    'Part of the command looks like a credential, so it was not stored or sent. Remove it, and rotate it if it was real.',
 } as const satisfies Record<string, string>;
 
 export type ErrorCode = keyof typeof ERROR_MESSAGES;
