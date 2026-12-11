@@ -94,6 +94,55 @@ describe('a credential is refused before it reaches the outbox', () => {
     store.close();
   });
 
+  it('a token in an object key split by a control character is refused, with a clean field path', () => {
+    const { store, daemon } = setup();
+    const split = (code: number) => `${GH_SAMPLE.slice(0, 12)}${ch(code)}${GH_SAMPLE.slice(12)}`;
+    for (const [i, code] of [0x01, 0x1b, 0x7f, 0x202e].entries()) {
+      expect(
+        daemon.queueCommand(PROJECT, request(i + 1), {
+          type: 'x',
+          payload: { meta: { [split(code)]: true } },
+        }),
+        code.toString(16),
+      ).toMatchObject({ ok: false, reason: 'secret_detected', field: 'command.payload.meta' });
+    }
+    // Two keys that normalize to the same text cannot hide one another's values.
+    expect(
+      daemon.queueCommand(PROJECT, request(9), { type: 'x', payload: { [`k${ch(1)}`]: split(0), k: 'x' } }),
+    ).toMatchObject({ ok: false, reason: 'secret_detected' });
+    // The path the caller gets back uses normalized keys: no control or bidi characters.
+    expect(
+      daemon.queueCommand(PROJECT, request(10), {
+        type: 'x',
+        payload: { [`no${ch(1)}te${ch(0x202e)}`]: GH_SAMPLE },
+      }),
+    ).toMatchObject({ ok: false, reason: 'secret_detected', field: 'command.payload.note' });
+    expect(store.outbox()).toEqual([]);
+    store.close();
+  });
+
+  it('what is stored is exactly what was checked, whatever getters or toJSON say', () => {
+    const { dir, store, daemon } = setup();
+    // A hidden toJSON would make JSON.stringify write a value the field walk never saw.
+    const hidden = { type: 'x', payload: { text: 'fine' } };
+    Object.defineProperty(hidden, 'toJSON', { value: () => ({ text: GH_SAMPLE }), enumerable: false });
+    expect(daemon.queueCommand(PROJECT, request(1), hidden).ok).toBe(true);
+    // A getter that answers differently on each read is read once.
+    let reads = 0;
+    const shifting = { type: 'x', payload: {} as Record<string, unknown> };
+    Object.defineProperty(shifting.payload, 'text', {
+      enumerable: true,
+      get: () => (reads++ === 0 ? 'safe' : GH_SAMPLE),
+    });
+    expect(daemon.queueCommand(PROJECT, request(2), shifting).ok).toBe(true);
+    expect(store.outbox().map((e) => e.payload)).toEqual([
+      { type: 'x', payload: { text: 'fine' } },
+      { type: 'x', payload: { text: 'safe' } },
+    ]);
+    store.close();
+    expect(bytesOnDisk(dir)).not.toContain(GH_SAMPLE.slice(8));
+  });
+
   it('reports are checked the same way', () => {
     const { store, daemon } = setup();
     expect(daemon.queueReport(PROJECT, { type: 'x', payload: { note: GH_SAMPLE } })).toEqual({
