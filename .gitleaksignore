@@ -6,3 +6,8 @@
 # token-shaped literals and these fingerprints match nothing in later commits.
 1612000bcc867455fc73c0ceaf37c841712a48f0:spike/harness/src/redact.test.ts:jwt:13
 1612000bcc867455fc73c0ceaf37c841712a48f0:spike/harness/src/redact.test.ts:github-pat:10
+#
+# PR #96: synthetic Anthropic-style key sample in the content-safety test's first commit. It is
+# not a credential. The next commit builds the sample with repeat(), so later commits and the net
+# diff contain no high-entropy literal after the keyword.
+a862dcf4378b910190ab6bb23bd48edb5f49943a:packages/protocol/test/content-safety.test.ts:generic-api-key:31
