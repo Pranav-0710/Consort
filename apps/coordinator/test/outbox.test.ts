@@ -596,7 +596,7 @@ describe('run outbox delivery', () => {
     expect(fixture.core.resyncCompleted(RUN, 4)).toEqual({ ok: false, reason: 'snapshot_too_old' });
     expect(fixture.core.deliveryStatus(RUN)).toHaveProperty('resync');
     // After a snapshot as of event 5 (#13), items are queued and sent again, at the next position.
-    expect(fixture.core.resyncCompleted(RUN, 5)).toEqual({ ok: true, superseded: 0 });
+    expect(fixture.core.resyncCompleted(RUN, 5)).toEqual({ ok: true, acked: 0, superseded: 0 });
     expect(fixture.core.resyncCompleted(RUN, 5)).toEqual({ ok: false, reason: 'not_resyncing' });
     expect(fixture.core.resyncCompleted(RUN, -1)).toBeUndefined();
     expect(fixture.core.deliveryStatus(RUN)).not.toHaveProperty('resync');
@@ -619,7 +619,7 @@ describe('run outbox delivery', () => {
     fixture.core.runConnected(RUN);
     expect(rows(w.storage).map((r) => r.state)).toEqual(['sent', 'sent']);
 
-    expect(fixture.core.resyncCompleted(RUN, 4)).toEqual({ ok: true, superseded: 2 });
+    expect(fixture.core.resyncCompleted(RUN, 4)).toEqual({ ok: true, acked: 0, superseded: 2 });
     expect(rows(w.storage).map((r) => [r.state, r.cancel_reason])).toEqual([
       ['cancelled', 'superseded'],
       ['cancelled', 'superseded'],

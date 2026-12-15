@@ -32,7 +32,18 @@ export const ClientHelloFrameSchema = z.strictObject({
   capabilities: DeclaredCapabilitiesSchema.optional(),
 });
 
-/** Client confirms it durably stored everything up to this cursor. */
+/**
+ * Client confirms it durably stored everything up to this cursor.
+ *
+ * Flow control on a web subscription: the coordinator sends at most a fixed number of events
+ * beyond the last one acknowledged (200 for now; the load tests in #69 may change it), then
+ * stops until an acknowledgement arrives. No frame announces the pause, so a client that
+ * never acknowledges sees its stream stop. Acknowledge after storing each batch, and at
+ * least every 100 events. Acknowledging a later cursor covers everything before it.
+ *
+ * On an agent's inbox, an acknowledgement settles every item up to its cursor. Items not
+ * acknowledged are sent again, on this connection after a while or on the next one.
+ */
 export const CursorAckFrameSchema = z.strictObject({
   kind: z.literal('cursor_ack'),
   cursor: CursorSchema,
