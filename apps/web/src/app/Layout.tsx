@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react';
 import { NavLink, Outlet, useLocation } from 'react-router';
 
+import { ScreenErrorBoundary } from '../components/ErrorBoundary';
 import type { DataSource } from '../data/source';
 import { ROUTES } from './routes';
 
@@ -47,7 +48,10 @@ export function Layout({ sourceKind }: { sourceKind: DataSource['kind'] }) {
         </p>
       )}
       <main id="main" ref={mainRef} tabIndex={-1} className="app-main">
-        <Outlet />
+        {/* Keyed by path, so moving to another screen clears an earlier failure. */}
+        <ScreenErrorBoundary key={pathname}>
+          <Outlet />
+        </ScreenErrorBoundary>
       </main>
     </div>
   );

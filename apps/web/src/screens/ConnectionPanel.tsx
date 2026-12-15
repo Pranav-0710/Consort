@@ -1,11 +1,12 @@
 import { CAPABILITY_FLAGS } from '@consort/protocol';
 
 import { usePageTitle } from '../app/Layout';
-import { ResourceView } from '../components/Resource';
+import { ResourceView, Time } from '../components/Resource';
 import { StatusLabel } from '../components/StatusLabel';
-import { useResource } from '../data/context';
+import { useNow, useResource } from '../data/context';
 import type { ConnectionPanel, ConnectionView } from '../data/types';
-import { CAPABILITY_STATE_TEXT, describeConnection } from '../status';
+import { validateConnections } from '../data/validate';
+import { CAPABILITY_STATE_TEXT, describeConnection, nextObservationExpiry } from '../status';
 
 /**
  * What a connection binds and shares, shown before pairing (FIRST_RELEASE_SPEC §3).
@@ -13,7 +14,7 @@ import { CAPABILITY_STATE_TEXT, describeConnection } from '../status';
  */
 export function ConnectionPanelScreen() {
   usePageTitle('Connection and setup');
-  const panel = useResource((s) => s.connections(), 'connections');
+  const panel = useResource((s, listener) => s.connections(listener), 'connections', validateConnections);
 
   return (
     <ResourceView resource={panel}>
@@ -38,13 +39,29 @@ export function ConnectionPanelScreen() {
 
 function ConnectionCard({ connection: c }: { connection: ConnectionView }) {
   const headingId = `${c.status.run_id}-heading`;
+  const now = useNow((n) => nextObservationExpiry([c.status], n));
+  const connection = c.status.connection;
+  const lastObserved = connection.state === 'not_connected' ? undefined : connection.last_observed_at;
   return (
     <article className="card" aria-labelledby={headingId}>
       <h2 id={headingId}>
         {c.agent} <span className="muted">· {c.package_title}</span>
       </h2>
-      <StatusLabel status={describeConnection(c.status)} />
+      <StatusLabel status={describeConnection(c.status, now)} />
+      {connection.state === 'needs_attention' && (
+        <p className="notice">
+          <strong>Observed problem:</strong> {connection.reason}
+        </p>
+      )}
       <dl className="summary-list">
+        {connection.state !== 'connected' && lastObserved !== undefined && (
+          <div>
+            <dt>Last observed</dt>
+            <dd>
+              <Time iso={lastObserved} />
+            </dd>
+          </div>
+        )}
         <div>
           <dt>Person</dt>
           <dd>{c.person.name}</dd>

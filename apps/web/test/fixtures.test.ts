@@ -2,7 +2,7 @@ import { CapabilitiesSchema, isId, RunStatusSchema } from '@consort/protocol';
 import { describe, expect, it } from 'vitest';
 
 import { isConnectionLive } from '../src/status';
-import { walkthrough } from '../src/fixtures/walkthrough';
+import { walkthrough, WALKTHROUGH_AS_OF } from '../src/fixtures/walkthrough';
 
 const { overview, room, connections } = walkthrough;
 const runs = room.packages.flatMap((p) => (p.run ? [p.run] : []));
@@ -11,7 +11,7 @@ describe('walkthrough fixture', () => {
   it('follows the walkthrough: two packages, C1/C2, one disconnected run, B1/B2', () => {
     expect(room.packages).toHaveLength(2);
     expect(room.contracts.flatMap((c) => c.revisions.map((r) => r.label))).toEqual(['C1', 'C2']);
-    expect(runs.filter((r) => !isConnectionLive(r.status))).toHaveLength(1);
+    expect(runs.filter((r) => !isConnectionLive(r.status, Date.parse(WALKTHROUGH_AS_OF)))).toHaveLength(1);
     expect(room.handoffs.map((h) => h.label).sort()).toEqual(['B1', 'B2']);
     expect(room.handoffs.find((h) => h.label === 'B2')?.replaces).toBe('B1');
   });

@@ -2,8 +2,10 @@
 //
 // Each fact is described on its own and never inferred from another: a delivered update is
 // not an acknowledgement, an acknowledgement is not an adoption, a report is not a check.
-// Positive states are only shown when they hold against the displayed versions and a live
-// connection observation (invariants 6 and 8).
+// Positive states are only shown when they hold against the displayed versions and a
+// connection observation that is live *now* (invariants 6 and 8). Every function that can show
+// a positive state takes `now`, so a snapshot that stops updating cannot keep saying
+// "Connected" or "Current task acknowledged".
 import type { RunStatus } from '@consort/protocol';
 
 import type {
@@ -17,9 +19,14 @@ import type {
 } from '../data/types';
 import { EXTRA_LABELS as X, SPEC_LABELS as S, type StatusText } from './copy';
 
-/** The connection plus the six separate facts, in display order. */
+/**
+ * The connection, how current this view is (transport) and which checkout the run is in, then
+ * the six separate facts, in display order.
+ */
 export const FACTS = [
   'connection',
+  'transport',
+  'checkout',
   'delivery',
   'context',
   'acknowledgement',
@@ -31,6 +38,8 @@ export type FactKey = (typeof FACTS)[number];
 
 export const FACT_TITLES: Record<FactKey, string> = {
   connection: 'Connection',
+  transport: 'Updates received',
+  checkout: 'Checkout',
   delivery: 'Delivery',
   context: 'Context supplied',
   acknowledgement: 'Acknowledgement',
@@ -47,6 +56,11 @@ export interface Detail {
 export interface FactRow extends StatusText {
   readonly fact: FactKey;
   readonly title: string;
+  /**
+   * False when updates are missing or still arriving (transport not synchronized): the row
+   * shows the last known state, which may be behind (C07). Always true for the transport row.
+   */
+  readonly current: boolean;
   /** Versions, receipts and IDs. Shown behind a disclosure, never in the label. */
   readonly details: readonly Detail[];
 }
@@ -69,19 +83,38 @@ export function formatBundle(bundle: BundleVersions): string {
 }
 
 /**
- * Whether the connection is observed now. A `connected` state whose observation has expired
- * is shown as disconnected: connected means observed recently, not "no error seen".
+ * Whether the connection is observed now. A `connected` state whose observation has expired,
+ * either when the coordinator assembled the view or by the viewer's clock, is shown as
+ * disconnected: connected means observed recently, not "no error seen".
+ *
+ * @param now milliseconds since the epoch, from the data source's clock.
  */
-export function isConnectionLive(status: RunStatus): boolean {
+export function isConnectionLive(status: RunStatus, now: number): boolean {
   const c = status.connection;
-  return c.state === 'connected' && Date.parse(status.as_of) < Date.parse(c.observation_expires_at);
+  if (c.state !== 'connected') return false;
+  const expires = Date.parse(c.observation_expires_at);
+  return Date.parse(status.as_of) < expires && now < expires;
+}
+
+/**
+ * When the next of these connections stops being observed, so a screen can re-render then.
+ * `undefined` when none is live.
+ */
+export function nextObservationExpiry(statuses: readonly RunStatus[], now: number): number | undefined {
+  let next: number | undefined;
+  for (const status of statuses) {
+    if (!isConnectionLive(status, now) || status.connection.state !== 'connected') continue;
+    const expires = Date.parse(status.connection.observation_expires_at);
+    if (next === undefined || expires < next) next = expires;
+  }
+  return next;
 }
 
 /**
  * The connection label. With the current versions it folds in whether the agent acknowledged
  * them (§4 "Connected; task acknowledgement pending"); without them it says only "Connected".
  */
-export function describeConnection(status: RunStatus, current?: BundleVersions): StatusText {
+export function describeConnection(status: RunStatus, now: number, current?: BundleVersions): StatusText {
   const c = status.connection;
   switch (c.state) {
     case 'not_connected':
@@ -91,7 +124,7 @@ export function describeConnection(status: RunStatus, current?: BundleVersions):
     case 'needs_attention':
       return S.connectionNeedsAttention;
     case 'connected': {
-      if (!isConnectionLive(status)) return S.disconnected;
+      if (!isConnectionLive(status, now)) return S.disconnected;
       if (current === undefined) return X.connected;
       const a = status.acknowledgement;
       return a.state === 'acknowledged' && sameBundle(a, current)
@@ -99,6 +132,41 @@ export function describeConnection(status: RunStatus, current?: BundleVersions):
         : S.connectedAcknowledgementPending;
     }
   }
+}
+
+/** Whether updates up to now have all arrived, so the other rows can be read as current. */
+export function isTransportCurrent(status: RunStatus): boolean {
+  return status.transport.state === 'synchronized';
+}
+
+function transportText(t: RunStatus['transport']): StatusText {
+  switch (t.state) {
+    case 'synchronized':
+      return X.transportUpToDate;
+    case 'catching_up':
+      return X.transportCatchingUp;
+    case 'gap':
+      return X.transportGap;
+    case 'snapshot_required':
+      return X.transportSnapshotRequired;
+    case 'unknown':
+      return X.transportUnknown;
+  }
+}
+
+function checkoutText(c: RunStatus['checkout']): StatusText {
+  switch (c.freshness) {
+    case 'current':
+      return X.checkoutCurrent;
+    case 'changed':
+      return X.checkoutChanged;
+    case 'unknown':
+      return X.checkoutUnknown;
+  }
+}
+
+function checkoutDetails(c: RunStatus['checkout']): Detail[] {
+  return c.checkout_id === undefined ? [] : [{ term: 'Checkout', value: c.checkout_id }];
 }
 
 function connectionDetails(status: RunStatus): Detail[] {
@@ -139,17 +207,21 @@ function deliveryDetails(d: RunStatus['delivery']): Detail[] {
   ];
 }
 
-function acknowledgementText(status: RunStatus, current: BundleVersions): StatusText {
+function acknowledgementText(status: RunStatus, current: BundleVersions, now: number): StatusText {
   const a = status.acknowledgement;
   if (a.state === 'acknowledged' || a.state === 'outdated') {
     if (a.state === 'outdated' || !sameBundle(a, current)) return X.acknowledgedOlderVersion;
     // Never claim a current acknowledgement for a run that cannot be observed now.
-    return isConnectionLive(status) ? S.currentTaskAcknowledged : X.acknowledgedBeforeDisconnect;
+    if (!isConnectionLive(status, now)) return X.acknowledgedBeforeDisconnect;
+    // Nor reuse one blindly after resume, compaction or a checkout change (rule H07).
+    if (status.context.continuity === 'unconfirmed') return X.acknowledgedBeforeContextRefresh;
+    if (status.checkout.freshness !== 'current') return X.acknowledgedBeforeCheckoutChange;
+    return S.currentTaskAcknowledged;
   }
   const d = status.delivery;
   if (d.context_supplied > 0) return S.contextSuppliedResponsePending;
   if (d.queued > 0) return S.waitingForClientCheckpoint;
-  if (isConnectionLive(status)) return S.connectedAcknowledgementPending;
+  if (isConnectionLive(status, now)) return S.connectedAcknowledgementPending;
   return X.notAcknowledged;
 }
 
@@ -160,9 +232,10 @@ function acknowledgementDetails(status: RunStatus, current: BundleVersions): Det
     details.push({ term: 'Acknowledged versions', value: formatBundle(a) });
   }
   details.push({ term: 'Context generation', value: String(status.context.generation) });
-  if (status.context.continuity === 'unconfirmed') {
-    details.push({ term: 'Context continuity', value: 'unconfirmed after resume or compaction' });
-  }
+  details.push({
+    term: 'Context continuity',
+    value: status.context.continuity === 'confirmed' ? 'confirmed' : 'unconfirmed after resume or compaction',
+  });
   return details;
 }
 
@@ -211,12 +284,30 @@ function implementationDetails(f: ImplementationFact): Detail[] {
   ];
 }
 
+/** A pass in the words of where it came from: never upgraded to a stronger source (rule H08). */
+function passedText(f: VerificationFact & { state: 'checked' }): StatusText {
+  switch (f.source) {
+    case 'agent_report':
+      return X.checkedPassedAgentReport;
+    case 'participant_collected':
+      return X.checkedPassedParticipant;
+    case 'human_action':
+      return X.checkedPassedHumanReview;
+  }
+}
+
+const SOURCE_NAMES: Record<(VerificationFact & { state: 'checked' })['source'], string> = {
+  agent_report: 'agent report',
+  participant_collected: 'participant-collected',
+  human_action: 'human review',
+};
+
 export function verificationText(f: VerificationFact): StatusText {
   if (f.state === 'none') return S.evidenceMissingOrOutdated;
   if (f.applies === 'outdated') return X.checkedOlderRevision;
   switch (f.result) {
     case 'passed':
-      return X.checkedPassed;
+      return passedText(f);
     case 'failed':
       return X.checkFailed;
     case 'error':
@@ -232,25 +323,41 @@ function verificationDetails(f: VerificationFact): Detail[] {
     details.push(
       { term: 'Evidence', value: f.evidence_id },
       { term: 'Candidate', value: f.candidate },
-      { term: 'Source', value: f.source.replace('_', '-') },
+      { term: 'Source', value: SOURCE_NAMES[f.source] },
       { term: 'Checked at', value: f.checked_at },
     );
   }
   return details;
 }
 
-function row(fact: FactKey, text: StatusText, details: readonly Detail[]): FactRow {
-  return { fact, title: FACT_TITLES[fact], ...text, details };
-}
-
-/** One row per fact for a run, judged against the versions its package currently targets. */
-export function describeRunFacts(run: RunView, current: BundleVersions): FactRow[] {
+/**
+ * One row per fact for a run, judged against the versions its package currently targets and
+ * the viewer's clock. While updates are missing or still arriving, every row but the transport
+ * row is marked not current.
+ */
+export function describeRunFacts(run: RunView, current: BundleVersions, now: number): FactRow[] {
   const { status } = run;
+  const upToDate = isTransportCurrent(status);
+  const row = (fact: FactKey, text: StatusText, details: readonly Detail[]): FactRow => ({
+    fact,
+    title: FACT_TITLES[fact],
+    ...text,
+    current: fact === 'transport' || upToDate,
+    details,
+  });
   return [
-    row('connection', describeConnection(status, current), connectionDetails(status)),
+    row('connection', describeConnection(status, now, current), connectionDetails(status)),
+    row('transport', transportText(status.transport), [
+      { term: 'Last sequence', value: String(status.transport.last_seq) },
+    ]),
+    row('checkout', checkoutText(status.checkout), checkoutDetails(status.checkout)),
     row('delivery', deliveryText(status.delivery), deliveryDetails(status.delivery)),
     row('context', contextText(status.delivery), deliveryDetails(status.delivery)),
-    row('acknowledgement', acknowledgementText(status, current), acknowledgementDetails(status, current)),
+    row(
+      'acknowledgement',
+      acknowledgementText(status, current, now),
+      acknowledgementDetails(status, current),
+    ),
     row('adoption', adoptionText(run.adoption), adoptionDetails(run.adoption)),
     row(
       'implementation',

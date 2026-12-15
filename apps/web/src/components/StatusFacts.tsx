@@ -1,10 +1,11 @@
-import type { FactRow } from '../status';
+import { EXTRA_LABELS, type FactRow } from '../status';
 import { StatusLabel } from './StatusLabel';
 
 /**
- * One row per fact: connection, delivery, context supplied, acknowledgement, adoption,
- * reported implementation and verification. There is deliberately no summary row.
- * Versions, receipts and IDs sit behind a disclosure on each row.
+ * One row per fact: connection, updates received, checkout, delivery, context supplied,
+ * acknowledgement, adoption, reported implementation and verification. There is deliberately
+ * no summary row. Versions, receipts and IDs sit behind a disclosure on each row. A row whose
+ * value may be behind (updates missing or still arriving) says so next to its label.
  */
 export function StatusFacts({ caption, rows }: { caption: string; rows: readonly FactRow[] }) {
   return (
@@ -20,10 +21,16 @@ export function StatusFacts({ caption, rows }: { caption: string; rows: readonly
       </thead>
       <tbody>
         {rows.map((row) => (
-          <tr key={row.fact} data-fact={row.fact}>
+          <tr key={row.fact} data-fact={row.fact} data-current={row.current}>
             <th scope="row">{row.title}</th>
             <td>
               <StatusLabel status={row} />
+              {!row.current && (
+                <>
+                  {' '}
+                  <StatusLabel status={EXTRA_LABELS.notCurrent} tone="attention" />
+                </>
+              )}
             </td>
             <td>{row.nextAction}</td>
             <td>

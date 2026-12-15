@@ -10,11 +10,14 @@ import {
   describeRunFacts,
   EXTRA_LABELS,
   FACTS,
+  isConnectionLive,
+  nextObservationExpiry,
   SPEC_LABELS,
+  verificationText,
   type FactRow,
   type StatusText,
 } from '../src/status';
-import { AS_OF, bundle, live, runStatus, runView } from './support';
+import { AS_OF, bundle, live, NOW, runStatus, runView } from './support';
 
 const label = (rows: FactRow[], fact: FactRow['fact']) => rows.find((r) => r.fact === fact)?.label;
 const allText = (s: StatusText) => [s.label, s.meaning, s.nextAction].join(' ');
@@ -37,7 +40,7 @@ describe('status language', () => {
     ];
     for (const connection of cases) {
       const status = runStatus({ connection, acknowledgement: { state: 'acknowledged', ...current } });
-      const rows = describeRunFacts(runView(status), current);
+      const rows = describeRunFacts(runView(status), current, NOW);
       const labels = rows.map((r) => r.label);
       expect(labels, connection.state).not.toContain(SPEC_LABELS.currentTaskAcknowledged.label);
       expect(label(rows, 'acknowledgement'), connection.state).toBe('Acknowledged before disconnecting');
@@ -47,6 +50,7 @@ describe('status language', () => {
     const liveRows = describeRunFacts(
       runView(runStatus({ connection: live, acknowledgement: { state: 'acknowledged', ...current } })),
       current,
+      NOW,
     );
     expect(label(liveRows, 'acknowledgement')).toBe('Current task acknowledged');
   });
@@ -57,7 +61,7 @@ describe('status language', () => {
         acknowledgement,
         delivery: { queued: 1, adapter_received: 1, context_supplied: 1 },
       });
-      const rows = describeRunFacts(runView(status), bundle(2));
+      const rows = describeRunFacts(runView(status), bundle(2), NOW);
       expect(label(rows, 'acknowledgement')).toBe('Context supplied; response pending');
       // Delivery and context keep their own rows: neither is turned into an acknowledgement.
       expect(label(rows, 'delivery')).toBe('Received by the adapter');
@@ -67,7 +71,7 @@ describe('status language', () => {
 
   it("queued but not yet supplied renders 'Waiting for client checkpoint'", () => {
     const status = runStatus({ delivery: { queued: 2, adapter_received: 2, context_supplied: 1 } });
-    const rows = describeRunFacts(runView(status), bundle(2));
+    const rows = describeRunFacts(runView(status), bundle(2), NOW);
     expect(label(rows, 'context')).toBe('Waiting for client checkpoint');
     expect(label(rows, 'acknowledgement')).toBe('Context supplied; response pending');
   });
@@ -90,23 +94,25 @@ describe('status language', () => {
 
   it('acknowledgement of v3 while v4 is current renders as outdated', () => {
     const acknowledged = runStatus({ acknowledgement: { state: 'acknowledged', ...bundle(3) } });
-    expect(label(describeRunFacts(runView(acknowledged), bundle(4)), 'acknowledgement')).toBe(
+    expect(label(describeRunFacts(runView(acknowledged), bundle(4), NOW), 'acknowledgement')).toBe(
       'Acknowledged an older version',
     );
 
     // A changed contract pin is also a different bundle.
-    expect(label(describeRunFacts(runView(acknowledged), bundle(3, 3)), 'acknowledgement')).toBe(
+    expect(label(describeRunFacts(runView(acknowledged), bundle(3, 3), NOW), 'acknowledgement')).toBe(
       'Acknowledged an older version',
     );
 
     // The coordinator's own "outdated" state wins even if the versions happen to match.
     const outdated = runStatus({ acknowledgement: { state: 'outdated', ...bundle(4) } });
-    expect(label(describeRunFacts(runView(outdated), bundle(4)), 'acknowledgement')).toBe(
+    expect(label(describeRunFacts(runView(outdated), bundle(4), NOW), 'acknowledgement')).toBe(
       'Acknowledged an older version',
     );
 
     // The connection row does not call the run settled either.
-    expect(describeConnection(acknowledged, bundle(4)).label).toBe('Connected; task acknowledgement pending');
+    expect(describeConnection(acknowledged, NOW, bundle(4)).label).toBe(
+      'Connected; task acknowledgement pending',
+    );
   });
 
   it("no combination of facts renders 'synced', 'done' or 'safe to merge'", () => {
@@ -153,6 +159,7 @@ describe('status language', () => {
     const checked = (
       result: 'passed' | 'failed' | 'error' | 'assembly_conflict',
       applies: 'current' | 'outdated',
+      source: 'agent_report' | 'participant_collected' | 'human_action',
     ) =>
       ({
         state: 'checked',
@@ -160,16 +167,18 @@ describe('status language', () => {
         criterion_id: 'AC1',
         candidate: 'main + B1',
         result,
-        source: 'participant_collected',
+        source,
         checked_at: AS_OF,
         applies,
       }) satisfies VerificationFact;
     const verifications: VerificationFact[] = [
       { state: 'none', criterion_id: 'AC1' },
-      ...(['passed', 'failed', 'error', 'assembly_conflict'] as const).flatMap((r) => [
-        checked(r, 'current'),
-        checked(r, 'outdated'),
-      ]),
+      ...(['passed', 'failed', 'error', 'assembly_conflict'] as const).flatMap((r) =>
+        (['agent_report', 'participant_collected', 'human_action'] as const).flatMap((source) => [
+          checked(r, 'current', source),
+          checked(r, 'outdated', source),
+        ]),
+      ),
     ];
 
     let combinations = 0;
@@ -183,6 +192,7 @@ describe('status language', () => {
                 const rows = describeRunFacts(
                   runView(status, { adoption, implementation, verification }),
                   bundle(4),
+                  NOW,
                 );
                 expect(rows.map((r) => r.fact)).toEqual([...FACTS]);
                 for (const row of rows) {
@@ -191,7 +201,32 @@ describe('status language', () => {
                 }
                 combinations++;
               }
-    expect(combinations).toBe(5 * 5 * 4 * 5 * 3 * 9);
+    expect(combinations).toBe(5 * 5 * 4 * 5 * 3 * 25);
+
+    // Transport, checkout and continuity, across every acknowledgement and connection.
+    const transports = ['synchronized', 'catching_up', 'gap', 'snapshot_required', 'unknown'] as const;
+    const checkouts: RunStatus['checkout'][] = [
+      { freshness: 'current', checkout_id: 'chk_testcheckout01' },
+      { freshness: 'changed', checkout_id: 'chk_testcheckout01' },
+      { freshness: 'unknown' },
+    ];
+    for (const connection of connections)
+      for (const acknowledgement of acknowledgements)
+        for (const state of transports)
+          for (const checkout of checkouts)
+            for (const continuity of ['confirmed', 'unconfirmed'] as const) {
+              const status = runStatus({
+                connection,
+                acknowledgement,
+                checkout,
+                transport: { state, last_seq: 10 },
+                context: { generation: 1, continuity },
+              });
+              for (const row of describeRunFacts(runView(status), bundle(4), NOW)) {
+                expect(allText(row)).not.toMatch(forbidden);
+                expect(row.label).not.toMatch(forbiddenInLabel);
+              }
+            }
 
     // And no entry in the copy tables, whether used above or not.
     for (const s of [
@@ -202,7 +237,7 @@ describe('status language', () => {
       expect(allText(s), s.label).not.toMatch(forbidden);
       expect(s.label).not.toMatch(forbiddenInLabel);
     }
-  });
+  }, 60_000);
 
   it('labels use FIRST_RELEASE_SPEC §4 wording', () => {
     expect(Object.values(SPEC_LABELS).map((s) => s.label)).toEqual([
@@ -225,6 +260,7 @@ describe('status language', () => {
     const rows = describeRunFacts(
       runView(runStatus(), { adoption: { state: 'adopted', handoff: b1, replacement: b2 } }),
       bundle(2),
+      NOW,
     );
     const adoption = rows.find((r) => r.fact === 'adoption');
     expect(adoption?.label).toBe('Replacement available; older handoff still selected');
@@ -249,7 +285,87 @@ describe('status language', () => {
         },
       }),
       bundle(2),
+      NOW,
     );
     expect(label(rows, 'verification')).toBe('Checked against an older revision');
+  });
+
+  it('each evidence source keeps its own wording for a pass', () => {
+    const passed = (source: 'agent_report' | 'participant_collected' | 'human_action'): VerificationFact => ({
+      state: 'checked',
+      evidence_id: 'ev_evidencetest01',
+      criterion_id: 'AC1',
+      candidate: 'main + B1',
+      result: 'passed',
+      source,
+      checked_at: AS_OF,
+      applies: 'current',
+    });
+    expect(verificationText(passed('agent_report')).label).toBe('Agent reports check passed');
+    expect(verificationText(passed('participant_collected')).label).toBe(
+      'Checked (participant-collected): passed',
+    );
+    expect(verificationText(passed('human_action')).label).toBe('Human review: passed');
+
+    // An agent's own report never borrows a teammate's or a reviewer's words (rule H08).
+    const agent = verificationText(passed('agent_report'));
+    expect(agent.label).not.toMatch(/participant-collected|human review|checked/i);
+    expect(agent.meaning).toMatch(/agent’s own report/);
+  });
+
+  it('a connection whose observation expired by the viewer’s clock is not live', () => {
+    const current = bundle(2);
+    const status = runStatus({ connection: live, acknowledgement: { state: 'acknowledged', ...current } });
+    const expires = Date.parse(live.observation_expires_at);
+
+    expect(isConnectionLive(status, expires - 1)).toBe(true);
+    expect(isConnectionLive(status, expires)).toBe(false);
+
+    // The same snapshot, read later: no new data arrived, so nothing positive is claimed.
+    const later = describeRunFacts(runView(status), current, expires + 60_000);
+    expect(label(later, 'connection')).toBe('Disconnected');
+    expect(label(later, 'acknowledgement')).toBe('Acknowledged before disconnecting');
+    expect(describeConnection(status, expires + 60_000).label).toBe('Disconnected');
+
+    expect(nextObservationExpiry([status], NOW)).toBe(expires);
+    expect(nextObservationExpiry([status], expires)).toBeUndefined();
+  });
+
+  it('an acknowledgement is qualified after resume, compaction or a checkout change', () => {
+    const current = bundle(2);
+    const acknowledgement = { state: 'acknowledged', ...current } as const;
+    const ack = (patch: Partial<RunStatus>) =>
+      label(
+        describeRunFacts(runView(runStatus({ acknowledgement, ...patch })), current, NOW),
+        'acknowledgement',
+      );
+
+    expect(ack({ context: { generation: 2, continuity: 'unconfirmed' } })).toBe(
+      'Acknowledged before context refresh; continuity unconfirmed',
+    );
+    expect(ack({ checkout: { freshness: 'changed', checkout_id: 'chk_testcheckout01' } })).toBe(
+      'Acknowledged before the checkout changed',
+    );
+    expect(ack({ checkout: { freshness: 'unknown' } })).toBe('Acknowledged before the checkout changed');
+    // Control: confirmed continuity in the same checkout is current.
+    expect(ack({})).toBe('Current task acknowledged');
+  });
+
+  it('rows are marked not current until every update has arrived', () => {
+    for (const state of ['catching_up', 'gap', 'snapshot_required', 'unknown'] as const) {
+      const rows = describeRunFacts(
+        runView(runStatus({ transport: { state, last_seq: 10 } })),
+        bundle(2),
+        NOW,
+      );
+      expect(
+        rows.filter((r) => r.current).map((r) => r.fact),
+        state,
+      ).toEqual(['transport']);
+    }
+    const synchronized = describeRunFacts(runView(runStatus()), bundle(2), NOW);
+    expect(synchronized.every((r) => r.current)).toBe(true);
+    expect(label(synchronized, 'transport')).toBe('Up to date with the coordinator');
+    expect(label(synchronized, 'checkout')).toBe('Same checkout');
   });
 });

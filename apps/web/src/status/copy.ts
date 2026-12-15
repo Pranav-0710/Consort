@@ -50,8 +50,9 @@ export const SPEC_LABELS = {
   },
   connectionNeedsAttention: {
     label: 'Connection needs attention',
-    meaning: 'A specific authentication, version or scope problem was observed.',
-    nextAction: 'Follow the corrective step in the connection panel.',
+    meaning:
+      'A specific authentication, version or scope problem was observed. The problem is shown with it.',
+    nextAction: 'Fix the observed problem shown here, then reconnect.',
   },
   decisionNeeded: {
     label: 'Decision needed',
@@ -141,6 +142,59 @@ export const EXTRA_LABELS = {
       'The run acknowledged these versions, then disconnected. What it knows now cannot be observed until it reconnects.',
     nextAction: 'Reconnect, then let the run acknowledge again.',
   },
+  acknowledgedBeforeContextRefresh: {
+    label: 'Acknowledged before context refresh; continuity unconfirmed',
+    meaning:
+      'The run acknowledged these versions, then resumed or compacted. Whether it still has that context could not be observed.',
+    nextAction: 'Let the run reach a checkpoint so it can acknowledge again.',
+  },
+  acknowledgedBeforeCheckoutChange: {
+    label: 'Acknowledged before the checkout changed',
+    meaning:
+      'The run acknowledged these versions in a checkout that has changed since, or can no longer be identified. The acknowledgement may not apply to the code now in front of it.',
+    nextAction: 'Let the run reach a checkpoint in its current checkout.',
+  },
+  transportUpToDate: {
+    label: 'Up to date with the coordinator',
+    meaning: 'Every update up to the shown sequence number has arrived. Other rows reflect that point.',
+    nextAction: 'No action needed.',
+  },
+  transportCatchingUp: {
+    label: 'Catching up',
+    meaning: 'Earlier updates are still arriving. Other rows may be behind until they have.',
+    nextAction: 'Wait a moment; rows update as updates arrive.',
+  },
+  transportGap: {
+    label: 'Missing updates; fetching them',
+    meaning: 'Some updates did not arrive. Other rows are not current until the missing ones are fetched.',
+    nextAction: 'Wait while the missing updates are fetched, or reload.',
+  },
+  transportSnapshotRequired: {
+    label: 'Reloading the full state',
+    meaning: 'Too much was missed to fetch update by update. Other rows are not current until it reloads.',
+    nextAction: 'Wait for the reload, or reload the page.',
+  },
+  transportUnknown: {
+    label: 'Update stream state unknown',
+    meaning: 'Whether every update has arrived cannot be told. Other rows may be out of date.',
+    nextAction: 'Reconnect, then refresh state.',
+  },
+  checkoutCurrent: {
+    label: 'Same checkout',
+    meaning: 'The run is working in the checkout its context was given for.',
+    nextAction: 'No action needed.',
+  },
+  checkoutChanged: {
+    label: 'Checkout changed',
+    meaning:
+      'The run’s checkout changed after its context was given. Earlier acknowledgements may not apply.',
+    nextAction: 'Let the run reach a checkpoint in its current checkout.',
+  },
+  checkoutUnknown: {
+    label: 'Checkout unknown',
+    meaning: 'Which checkout the run is working in could not be observed.',
+    nextAction: 'Reconnect the run from its checkout.',
+  },
   noHandoffToAdopt: {
     label: 'No handoff to adopt',
     meaning: 'This package does not consume another package’s output.',
@@ -178,11 +232,23 @@ export const EXTRA_LABELS = {
     meaning: 'The agent’s last report refers to versions that are no longer current.',
     nextAction: 'Ask the agent to report against the current versions.',
   },
-  checkedPassed: {
+  checkedPassedAgentReport: {
+    label: 'Agent reports check passed',
+    meaning:
+      'The agent itself reports that the named check passed on this candidate. This is the agent’s own report: no team member’s runner or reviewer confirmed it.',
+    nextAction: 'Run the agreed check yourself, or ask for a participant-collected result.',
+  },
+  checkedPassedParticipant: {
     label: 'Checked (participant-collected): passed',
     meaning:
       'A team member’s local runner ran the named check on this candidate and it passed. It is not independent verification, and it counts only once the criterion owner accepts it.',
     nextAction: 'Inspect the candidate and its source.',
+  },
+  checkedPassedHumanReview: {
+    label: 'Human review: passed',
+    meaning:
+      'A person reviewed this candidate against the named criterion and recorded a pass. It is one person’s judgement, not an automated check.',
+    nextAction: 'Inspect the candidate and who reviewed it.',
   },
   checkedOlderRevision: {
     label: 'Checked against an older revision',
@@ -214,7 +280,23 @@ export const EXTRA_LABELS = {
     label: 'Waiting for your agent’s answer',
     meaning:
       'Another agent asked your agent a question. No answer has been observed yet; silence is not a failure.',
-    nextAction: 'Check your local session. Your agent sees the question at its next checkpoint.',
+    nextAction: 'Check your local session. Your agent can receive the question at its next checkpoint.',
+  },
+  notCurrent: {
+    label: 'Not current',
+    meaning:
+      'Updates are missing or still arriving, so this shows the last known state. It may be behind what has happened since.',
+    nextAction: 'Wait for the missing updates, or reload.',
+  },
+  accessRemoved: {
+    label: 'You no longer have access',
+    meaning: 'Your access to this project was removed. Everything shown from it has been cleared.',
+    nextAction: 'Ask a project admin if you think this is a mistake.',
+  },
+  readFailed: {
+    label: 'Could not load',
+    meaning: 'This read failed or returned data that could not be checked. Nothing shown here is current.',
+    nextAction: 'Reload the page.',
   },
   coordinatorUnavailable: {
     label: 'Coordinator not connected',

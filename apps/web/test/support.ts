@@ -4,6 +4,8 @@ import type { BundleVersions, RunView } from '../src/data/types';
 
 export const CONTRACT = 'ctr_checkoutapi0001';
 export const AS_OF = '2026-11-12T10:30:00Z';
+/** The viewer's clock in tests: the moment the coordinator assembled the view. */
+export const NOW = Date.parse(AS_OF);
 
 export const bundle = (agreement_version: number, contract = 2): BundleVersions => ({
   agreement_version,

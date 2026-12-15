@@ -4,7 +4,7 @@
 // here as a provisional seam, and move to the protocol when the coordinator area adds them.
 //
 // Each of the six facts keeps its own field. No view model has a combined "status" field.
-import type { Capabilities, Role, RunStatus } from '@consort/protocol';
+import type { Capabilities, checkResult, EVENT_SOURCES, Role, RunStatus } from '@consort/protocol';
 
 type AcknowledgedState = Extract<RunStatus['acknowledgement'], { state: 'acknowledged' }>;
 
@@ -12,7 +12,7 @@ type AcknowledgedState = Extract<RunStatus['acknowledgement'], { state: 'acknowl
 export type BundleVersions = Pick<AcknowledgedState, 'agreement_version' | 'contract_versions'>;
 
 /** Result of a named check, as the protocol defines it. */
-export type CheckResult = 'passed' | 'failed' | 'error' | 'assembly_conflict';
+export type CheckResult = (typeof checkResult.options)[number];
 
 export interface Person {
   readonly user_id: string;
@@ -38,8 +38,15 @@ export type ImplementationFact =
   | { readonly state: 'none' }
   | { readonly state: 'reported'; readonly versions: BundleVersions; readonly reported_at: string };
 
-/** Where a piece of evidence came from. Set by the coordinator from the credential (rule H08). */
-export type EvidenceSource = 'agent_reported' | 'participant_collected' | 'human_review';
+/**
+ * Where a piece of evidence came from, using the protocol's event sources. Set by the coordinator
+ * from the credential (rule H08); each source keeps its own wording, so an agent's own report is
+ * never shown as a teammate's check or a human review.
+ */
+export type EvidenceSource = Extract<
+  (typeof EVENT_SOURCES)[number],
+  'agent_report' | 'participant_collected' | 'human_action'
+>;
 
 /** Fact 6: a named check of an identified candidate against a named criterion. */
 export type VerificationFact =
@@ -75,6 +82,11 @@ export interface PackageView {
   /** The contract versions the task agreement is pinned to. Can lag the shared target. */
   readonly pinned: BundleVersions;
   readonly last_report?: { readonly text: string; readonly at: string };
+  /**
+   * Reconciliation obligations on this package's task. They belong to the task owner, not to a
+   * run, so they show whether or not a run is connected (FIRST_RELEASE_SPEC §6).
+   */
+  readonly open_obligations: number;
   readonly run?: RunView;
 }
 

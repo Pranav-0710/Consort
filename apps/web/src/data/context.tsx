@@ -1,6 +1,6 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from 'react';
 
-import type { DataSource } from './source';
+import type { DataSource, Listener, Snapshot, Unsubscribe } from './source';
 
 const DataSourceContext = createContext<DataSource | null>(null);
 
@@ -14,28 +14,58 @@ export function useDataSource(): DataSource {
   return source;
 }
 
-export type Resource<T> =
-  | { readonly state: 'loading' }
-  | { readonly state: 'ready'; readonly value: T }
-  | { readonly state: 'unavailable'; readonly error: unknown };
+/** What a screen renders for one read. Same as a source snapshot. */
+export type Resource<T> = Snapshot<T>;
 
-/** Loads one read from the data source. A failed read is shown, never replaced by empty data. */
-export function useResource<T>(read: (source: DataSource) => Promise<T>, key: string): Resource<T> {
+/**
+ * Subscribes to one read and follows every snapshot the source pushes. A failed read is shown,
+ * never replaced by empty data. `validate` checks the protocol-defined parts of each value at
+ * the seam; a value that fails is reported as unavailable, never rendered.
+ */
+export function useResource<T>(
+  subscribe: (source: DataSource, listener: Listener<T>) => Unsubscribe,
+  key: string,
+  validate: (value: T) => void = () => undefined,
+): Resource<T> {
   const source = useDataSource();
   const [resource, setResource] = useState<Resource<T>>({ state: 'loading' });
 
   useEffect(() => {
-    let active = true;
     setResource({ state: 'loading' });
-    read(source).then(
-      (value) => active && setResource({ state: 'ready', value }),
-      (error: unknown) => active && setResource({ state: 'unavailable', error }),
-    );
-    return () => {
-      active = false;
-    };
-    // `read` is recreated on every render, so `key` names what it reads instead.
+    return subscribe(source, (snapshot) => {
+      if (snapshot.state === 'ready' || snapshot.state === 'stale') {
+        try {
+          validate(snapshot.value);
+        } catch (error: unknown) {
+          setResource({ state: 'unavailable', error });
+          return;
+        }
+      }
+      setResource(snapshot);
+    });
+    // `subscribe` and `validate` are recreated on every render, so `key` names what is read.
   }, [source, key]);
 
   return resource;
+}
+
+/**
+ * The source's clock, read on every render, plus a re-render when the earliest of the live
+ * observations expires, so a connection flips to Disconnected without waiting for new data.
+ */
+export function useNow(nextExpiry: (now: number) => number | undefined): number {
+  const source = useDataSource();
+  const [, rerender] = useState(0);
+  const now = source.now();
+  const expiry = nextExpiry(now);
+
+  useEffect(() => {
+    if (expiry === undefined) return;
+    // One extra millisecond so the re-read lands strictly after the expiry.
+    const delay = Math.max(0, expiry - source.now()) + 1;
+    const timer = setTimeout(() => rerender((n) => n + 1), delay);
+    return () => clearTimeout(timer);
+  }, [source, expiry]);
+
+  return now;
 }

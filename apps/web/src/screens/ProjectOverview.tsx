@@ -4,14 +4,15 @@ import { usePageTitle } from '../app/Layout';
 import { ROUTES } from '../app/routes';
 import { ResourceView, Time } from '../components/Resource';
 import { StatusLabel } from '../components/StatusLabel';
-import { useResource } from '../data/context';
+import { useNow, useResource } from '../data/context';
 import type { AttentionItem, FeatureSummary, ProjectOverview } from '../data/types';
-import { describeAttention, describeConnection, verificationText } from '../status';
+import { validateOverview } from '../data/validate';
+import { describeAttention, describeConnection, nextObservationExpiry, verificationText } from '../status';
 
 /** Needs your attention first, then active features (FIRST_RELEASE_SPEC §3). */
 export function ProjectOverviewScreen() {
   usePageTitle('Project overview');
-  const overview = useResource((s) => s.overview(), 'overview');
+  const overview = useResource((s, listener) => s.overview(listener), 'overview', validateOverview);
 
   return (
     <ResourceView resource={overview}>
@@ -74,6 +75,12 @@ function AttentionCard({ item, features }: { item: AttentionItem; features: read
 }
 
 function FeatureCard({ feature }: { feature: FeatureSummary }) {
+  const now = useNow((n) =>
+    nextObservationExpiry(
+      feature.agents.map((a) => a.status),
+      n,
+    ),
+  );
   return (
     <li className="card">
       <h3>
@@ -91,7 +98,7 @@ function FeatureCard({ feature }: { feature: FeatureSummary }) {
             <ul className="inline-list">
               {feature.agents.map((a) => (
                 <li key={a.status.run_id}>
-                  {a.agent}: <StatusLabel status={describeConnection(a.status)} />
+                  {a.agent}: <StatusLabel status={describeConnection(a.status, now)} />
                 </li>
               ))}
             </ul>

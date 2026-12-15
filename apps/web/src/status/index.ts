@@ -11,6 +11,8 @@ export {
   FACTS,
   formatBundle,
   isConnectionLive,
+  isTransportCurrent,
+  nextObservationExpiry,
   sameBundle,
   verificationText,
   type Detail,

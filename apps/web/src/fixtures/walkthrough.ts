@@ -8,10 +8,15 @@
 // - A participant-collected combined check passed on B1 + F1, so it no longer applies.
 //
 // These are not observations of a real run. Production builds never include this module
-// (test/production-build.test.ts); `loadDataSource` imports it only when import.meta.env.DEV.
+// (test/production-build.test.ts); `loadDataSource` imports it only in Vite's development mode,
+// and the build fails if it is ever included.
+//
+// The fixture's clock starts at the walkthrough moment and runs at real speed, so Alex's
+// connection is live when the walkthrough opens and shows as Disconnected once its observation
+// expires, as a real one would.
 import type { Capabilities, Capability, RunStatus } from '@consort/protocol';
 
-import type { DataSource } from '../data/source';
+import { once, type DataSource } from '../data/source';
 import type {
   BundleVersions,
   ConnectionPanel,
@@ -113,6 +118,7 @@ const backend: PackageView = {
   owner: alex,
   current: c2Bundle(3),
   pinned: c2Bundle(3),
+  open_obligations: 0,
   last_report: {
     text: 'Published B2: duplicate requests now return the original order.',
     at: '2026-11-12T10:20:00Z',
@@ -133,6 +139,7 @@ const frontend: PackageView = {
   owner: blair,
   current: c2Bundle(2),
   pinned: c2Bundle(2),
+  open_obligations: 0,
   last_report: { text: 'Adopted B1; retry button reuses the request ID.', at: '2026-11-12T09:58:00Z' },
   run: {
     run_id: blairStatus.run_id,
@@ -288,11 +295,23 @@ const connections: ConnectionPanel = {
 
 export const walkthrough = { overview, room, connections } as const;
 
-export function createFixtureSource(): DataSource {
+/**
+ * The walkthrough as a data source.
+ *
+ * @param now the clock; by default it starts at the walkthrough moment and runs at real speed.
+ */
+export function createFixtureSource(now?: () => number): DataSource {
+  const startedAt = Date.now();
+  const clock = now ?? (() => Date.parse(AS_OF) + (Date.now() - startedAt));
   return {
     kind: 'fixture',
-    overview: () => Promise.resolve(overview),
-    featureRoom: (featureId) => Promise.resolve(featureId === room.feature_id ? room : null),
-    connections: () => Promise.resolve(connections),
+    now: clock,
+    overview: once(() => Promise.resolve(overview)),
+    featureRoom: (featureId, listener) =>
+      once(() => Promise.resolve(featureId === room.feature_id ? room : null))(listener),
+    connections: once(() => Promise.resolve(connections)),
   };
 }
+
+/** The walkthrough moment, for tests that pin the fixture clock. */
+export const WALKTHROUGH_AS_OF = AS_OF;

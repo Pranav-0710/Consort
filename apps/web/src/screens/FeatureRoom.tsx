@@ -5,22 +5,30 @@ import { ROUTES } from '../app/routes';
 import { ResourceView, Time } from '../components/Resource';
 import { StatusFacts } from '../components/StatusFacts';
 import { StatusLabel } from '../components/StatusLabel';
-import { useResource } from '../data/context';
+import { useNow, useResource } from '../data/context';
 import type { FeatureRoom, PackageView } from '../data/types';
+import { validateFeatureRoom } from '../data/validate';
 import {
   describeQuestion,
   describeReconciliation,
   describeRunFacts,
   describeUncertainEffects,
   formatBundle,
+  nextObservationExpiry,
   SPEC_LABELS,
 } from '../status';
 
 /** The shared feature room: outcome, work, conversation, decisions, handoffs, evidence (§3). */
 export function FeatureRoomScreen() {
   const { featureId = '' } = useParams();
-  const room = useResource((s) => s.featureRoom(featureId), `room:${featureId}`);
-  usePageTitle(room.state === 'ready' && room.value ? room.value.title : 'Feature room');
+  const room = useResource(
+    (s, listener) => s.featureRoom(featureId, listener),
+    `room:${featureId}`,
+    validateFeatureRoom,
+  );
+  usePageTitle(
+    (room.state === 'ready' || room.state === 'stale') && room.value ? room.value.title : 'Feature room',
+  );
 
   return (
     <ResourceView resource={room}>
@@ -143,7 +151,9 @@ function Room({ room }: { room: FeatureRoom }) {
 }
 
 function PackageSection({ pkg }: { pkg: PackageView }) {
-  const reconciliation = describeReconciliation(pkg.run?.status.reconciliation.open_obligations ?? 0);
+  const now = useNow((n) => (pkg.run ? nextObservationExpiry([pkg.run.status], n) : undefined));
+  // Obligations belong to the task owner, so they show whether or not a run is connected.
+  const reconciliation = describeReconciliation(pkg.open_obligations);
   const uncertain = pkg.run ? describeUncertainEffects(pkg.run.status) : undefined;
   return (
     <article className="card" aria-labelledby={`${pkg.package_id}-heading`}>
@@ -181,7 +191,7 @@ function PackageSection({ pkg }: { pkg: PackageView }) {
       {pkg.run ? (
         <StatusFacts
           caption={`${pkg.run.agent}: what has been observed`}
-          rows={describeRunFacts(pkg.run, pkg.current)}
+          rows={describeRunFacts(pkg.run, pkg.current, now)}
         />
       ) : (
         <StatusLabel status={SPEC_LABELS.notConnected} />
