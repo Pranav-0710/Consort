@@ -45,7 +45,7 @@ D1's main advantage is that an operator can restore it without code we write. Th
 | `socket_closes` | `session_id`, `project_id`, `expires_at`, `attempts`, `next_attempt_at` | Primary key `(session_id, project_id)`. An outbox of socket closures still to deliver, each until its session's `expires_at`. |
 | `epoch_closes` | `epoch`, `next_project_id` | Progress of closing every web socket after an epoch raise. See "Session epoch". |
 | `consumed_oauth_states` | `state_hash`, `expires_at` | States already used. Live states are not stored here. See "OAuth state". |
-| `projects` | `project_id`, `state`, `request_key` (unique), `created_by`, `content_hash`, `superseded_by`, `created_at`, `updated_at` | See "Project states" and "A deleted project ID can never come back". Rows are never removed, and `request_key` is never cleared. |
+| `projects` | `project_id`, `state`, `request_key` (unique), `request_id`, `created_by`, `content_hash`, `creation_payload`, `superseded_by`, `created_at`, `updated_at` | See "Project states" and "A deleted project ID can never come back". Rows are never removed, and `request_key` and `request_id` are never cleared. `creation_payload` is cleared when the row leaves `creating`. |
 | `project_index` | `user_id`, `project_id`, `membership_version` | The listing hint. No role, and no project name. |
 | `account_deletions` | `user_id`, `next_project_id`, `started_at` | Progress of an account deletion. See "User lifecycle". |
 
@@ -63,7 +63,7 @@ An alarm sweeps expired rows from `consumed_oauth_states`, `session_projects` fo
 - GitHub's numeric IDs are never reused. Logins can be renamed and then claimed by someone else, so `login` is display data only. It is refreshed at each sign-in, and the web client tells duplicate logins apart, for example by showing the user ID.
 - A person who signs in again after a Directory restore gets the same `user_id`, so their memberships in project objects still match. Without this, a restore to before someone's first sign-in would give them a new ID, every project would answer `not_a_member`, and a project whose only admin they were could not be repaired.
 - **The key makes the ID one-way.** Project history keeps user IDs as attribution after an account is deleted. A plain derivation from the numeric ID would let anyone map that history back to a GitHub account. With the key, only someone holding it can.
-- **The key is permanent.** `USER_ID_KEY` is set once and never rotated, because a new key gives everyone new IDs, which is the lockout this derivation exists to prevent. Its value is kept outside both stores, with the session epoch record (#72), and losing it is as serious as losing the Directory.
+- **The key is permanent.** `USER_ID_KEY` is set once and never rotated, because a new key gives everyone new IDs, which is the lockout this derivation exists to prevent. Its value is kept outside both stores, beside the record of the highest session epoch. #72's `RESTORE.md` must say where both are stored and who can reach them. Losing the key is as serious as losing the Directory.
 
 ### The project index is a hint
 
@@ -89,7 +89,7 @@ creating → disabled
 ```
 
 - `disabled → active` is an admin's re-enable (#73), allowed until deletion starts, so an accidental disable can be undone. Rule H11 makes reopening an authorized, versioned transition, which this is. `deleted` is final.
-- **A `creating` row always leaves.** Creation's Worker can die before it marks the project `active`, and the client may never retry. The alarm finishes any row still `creating` an hour after `created_at`. It calls `init` itself, as a retry of the same reservation would, and applies the answer as the next section describes. A project that is disabled while still `creating`, because its creator used it before it was marked `active`, moves straight to `disabled`.
+- **A `creating` row always leaves.** Creation's Worker can die before it marks the project `active`, and the client may never retry. The alarm finishes any row still `creating` an hour after `created_at`. It calls `init` itself, as a retry of the same reservation would, with the row's `project_id`, `created_by` and `request_id`, and with `creation_payload` if #20's `init` takes the project's name or remote. It applies the answer as the next section describes. `created_by` is still there, because account deletion waits for a `creating` row to finish (see "User lifecycle"). A project that is disabled while still `creating`, because its creator used it before it was marked `active`, moves straight to `disabled`.
 - `quarantined` marks a project being restored (#71, #72). It refuses ordinary traffic until reopened, to the state it was restored from. A disabled project can be restored too, and goes back to `disabled`.
 - `superseded` is for the restore option that gives a project a new ID (rule H09). `superseded_by` names the new ID, so a late request to the old one can be answered with where the project went, after a membership check in the new project.
 - #71 decides which restore path is used. These states leave room for either.
@@ -100,12 +100,12 @@ Two locks in separate storage cover different paths.
 
 1. **The Directory never reissues an ID. This lock covers creation retries.**
    - Project IDs are random and generated by the server. Creating a project first reserves its ID here. The reservation is found by `request_key`, the SHA-256 of the canonical JSON of `[user_id, request_id]`, which has a unique index and is never cleared. It is not found by `created_by`, which deletion clears. Without that, a late retry after deletion would find no reservation and create a new project.
-   - The reservation stores `content_hash`, which is `canonicalPayloadHash` from `packages/protocol` over the creation request's payload, as invariant 5 requires (`../planning/ROOM_AGENT_CONTRACT.md §2`). It also writes the creator's index row. Then it calls `init`, then marks the project `active`.
+   - The reservation stores `content_hash`, which is `canonicalPayloadHash` from `packages/protocol` over the creation request's payload, as invariant 5 requires (`../planning/ROOM_AGENT_CONTRACT.md §2`). It also keeps `request_id`, which isn't personal data, and the payload itself as `creation_payload` until the row leaves `creating`, so the alarm can finish an abandoned creation. It writes the creator's index row. Then it calls `init`, then marks the project `active`.
    - A retry with the same request ID and the same content hash gets the same reserved ID back.
    - A retry with the same request ID and a different content hash is refused with `request_id_conflict`, and `init` is not called. A client that timed out and then changed the project's name or remote must use a new request ID.
    - If the reserved project is `disabled`, `deleted`, `quarantined` or `superseded`, the retry is refused and `init` is not called. That holds after its creator's account is deleted too, because `request_key` remains.
    - **What `init` answers.** Today `init` answers only `exists` or `unavailable`. #20 extends it:
-     - `exists` echoes the `created_by` and creating `request_id` the object holds, so the Directory checks they match this reservation before treating `exists` as success. This covers an `init` whose receipt has been pruned.
+     - `exists` echoes the `created_by` and creating `request_id` the object holds. The Directory hashes `[created_by, request_id]` from the echo and treats `exists` as success only if that equals the row's `request_key`. The check works even after the row's own `created_by` is cleared. This covers an `init` whose receipt has been pruned.
      - `deleted` is a separate answer for a tombstoned object (#73). The Directory then refuses the retry, and sets the row to `deleted` if it isn't already.
    - **Marking `active` is a compare-and-set** from `creating` only: `UPDATE … SET state = 'active' WHERE project_id = ? AND state = 'creating'`. If a deletion or disable has moved the row on in the meantime, nothing changes, and the retry gets the row's current state. A disable or deletion moves a `creating` row too, so it never waits for "mark active".
 2. **The project's own object is never emptied. This lock covers everything else,** including an offline adapter retrying a command (stress G08), which goes straight to the project's commands route and never reaches the Directory.
@@ -140,7 +140,8 @@ Restoring the Directory brings back sessions that had been logged out. Raising t
 - `SESSION_EPOCH` is a positive integer Worker secret. It only ever increases.
 - Each session row records the epoch it was created in. A session is valid only if its epoch equals the Directory's `max_session_epoch`, it has not expired, and it has no `revoked_at`.
 - Every call from the Worker to the Directory carries the Worker's epoch. Calls from project coordinators to the Directory, such as index updates, do not: they carry no session, and the Directory checks no epoch on them.
-  - If it is higher than `max_session_epoch`, the Directory raises `max_session_epoch` to it in the same transaction, so every older session stops working. In that transaction it also writes an `epoch_closes` row. The alarm then walks every row of `projects` and calls `closeSubscriptions({kind: 'web'})` on each, batched as above, so sockets opened under the old epoch close too instead of lasting until expiry. `next_project_id` records progress.
+  - If it is higher than `max_session_epoch`, the Directory raises `max_session_epoch` to it in the same transaction, so every older session stops working. In that transaction it also writes an `epoch_closes` row. The alarm then walks every row of `projects` and calls `closeSubscriptions({kind: 'web', below_epoch: epoch})` on each, batched as above, so sockets opened under the old epoch close too instead of lasting until expiry. `next_project_id` records progress.
+  - **The project remembers the raise,** as it remembers a revoked session (see "Closing sockets"). Otherwise an upgrade authenticated just before the raise could open after the closure reached that project. `closeSubscriptions` records `min_web_epoch` in the project's own storage, never lowering it. The Worker passes the epoch of the session the Directory accepted with each web upgrade, and `openSocket` refuses an upgrade below `min_web_epoch` as `unauthenticated`. Epochs are compared, not times, so no clocks need to agree.
   - If it is lower, the Directory refuses every request. This catches a rollback to a Worker version that captured an older epoch, which would otherwise revive the restored sessions. Sign-in is then visibly down instead of quietly unsafe.
 - A gradual deployment must not span an epoch change. Deploy such a change at 100%. Otherwise the old version would be refused on every request during the rollout.
 - After a Directory restore, the operator deploys the Worker with an epoch above any value ever used **before** the restored Directory serves traffic, so its first request raises the epoch and closes every web socket. #72's runbook records the highest value used outside both stores.
@@ -151,7 +152,7 @@ Sockets live in project objects, tagged with the session's `session_id` (#13). L
 
 1. **An authoritative list, filled before a socket opens.**
    - Before the Worker forwards a WebSocket upgrade to a project, it asks the Directory to authenticate the session for that project. In one transaction, the Directory checks the session and records `(session_id, project_id)` in `session_projects`. If logout committed first, the check fails and no socket opens. If logout commits afterwards, it finds the row.
-   - Logging out sets `revoked_at` and, in the same transaction, copies the session's `session_projects` rows into `socket_closes`, with the session's `expires_at`. The alarm calls `closeSubscriptions({credential: session_id, until: expires_at})` on each listed project, retrying with backoff until `expires_at`. Past that, the project has closed the socket itself (mechanism 2), so the row is dropped. A row still failing an hour after logout is reported to the operator.
+   - Logging out sets `revoked_at` and, in the same transaction, copies the session's `session_projects` rows into `socket_closes`, with the session's `expires_at`. The alarm calls `closeSubscriptions({credential: session_id, until: expires_at})` on each listed project, retrying with backoff until `expires_at`. Past that, the project has closed the socket itself (mechanism 2), so the row is dropped. A row still failing an hour after logout is reported to the operator: logged at error level with the project ID and attempt count, never the session ID, as one of the signals #69's `PILOT_OPERATIONS.md` says operators watch.
    - **Sign out everywhere** revokes every session of the user in one transaction, and queues closures for all of their `session_projects` rows.
 2. **A bound on how long any socket lasts.** Each socket's attachment records its session's `expires_at`. The project closes a socket past that time at its next refresh, on any message from it, and from an alarm set for the earliest expiry among its sockets. A socket whose closure is never delivered therefore lasts no longer than its session would have. A session lasts at most 7 days from sign-in and is never extended, so that is the worst case.
 3. **A project remembers a revoked session until it expires.** Without this, the closure can arrive between the Directory's check and the socket opening: the Worker has authenticated the upgrade, logout commits and its closure runs while no socket exists yet, and then the socket opens.
@@ -175,7 +176,7 @@ This depends on `closeSubscriptions({credential})` and the `credential` tag that
     - `quarantined`: the step waits until the project reopens, then is handled as its new state.
     - `superseded`: the step is applied to the project named by `superseded_by`, which holds the memberships now.
     - `deleted`: skipped.
-  - **The last admin.** If the user is a project's last admin, removing them is refused under rule H03, so that project's step waits and is reported to the project's other members and to the operator. Each such project needs another admin, or to be disabled and deleted. Signing back in to fix it isn't possible while `deleting`, so the operator's way out is #73's admin recovery.
+  - **The last admin.** If the user is a project's last admin, removing them is refused under rule H03, so that project's step waits and is reported to the project's other members and to the operator, the operator in the same way as a failing closure. Each such project needs another admin, or to be disabled and deleted. Signing back in to fix it isn't possible while `deleting`, so the operator's way out is #73's admin recovery.
   - **It finishes only when every project's step has succeeded or been skipped.** Until then the user stays `deleting`. When it finishes, the user's `project_index` rows are deleted, `created_by` is cleared wherever it names them, and the `users` row is deleted. The deletion is written to the deletion log kept outside both stores (#72).
   - If the person signs in again later, they get the same derived `user_id`, with no memberships.
 
@@ -211,6 +212,7 @@ Both stores restore in place, which would revive logged-out sessions and forget 
 - "a socket closure that fails is retried until the session's expiry, then dropped, and is reported if still failing after an hour"
 - "logging out of a session with more projects than one alarm run allows closes them all over several runs"
 - "raising the session epoch closes every web socket in every project"
+- "a web upgrade authenticated before an epoch raise and opened after its closure ran is refused"
 - "a session older than 7 days returns unauthenticated, however recently it was used"
 - "a user ID not matching the derived form is refused by the Directory"
 - "sign out everywhere closes every session's sockets"
@@ -237,7 +239,8 @@ Both stores restore in place, which would revive logged-out sessions and forget 
 - "retrying a creation after the project and its creator's account were deleted is refused and creates no project"
 - "a creation that stops before marking active and whose project is then deleted stays deleted when retried"
 - "marking a project active after it was disabled or deleted changes nothing"
-- "a project left creating is finished by the alarm without a retry"
+- "a project left creating is finished by the alarm without a retry, using the row's own request ID and payload"
+- "init answering exists after the row's created_by was cleared is still checked against request_key"
 - "retrying the creation of a disabled, deleted, quarantined or superseded project is refused and does not call init"
 - "a command or connection for an unknown project ID creates nothing"
 
@@ -315,7 +318,7 @@ The Directory shares its allowance with every project's coordinator. On Free, a 
 - Account deletion walks every project, so it slows as projects grow.
 - Epoch changes can't use gradual deployments, and each one makes the alarm call every project.
 - `USER_ID_KEY` can never be rotated, and losing it is as bad as losing the Directory.
-- Every project keeps a small `revoked_credentials` table, and every logout writes to each project the session used.
+- Every project keeps a small `revoked_credentials` table and a `min_web_epoch`, and every logout writes to each project the session used.
 
 **Invariants.** None is relaxed. The Worker authenticates, and the coordinator alone decides access (AC01, rule H06). Creation retries now follow invariant 5: the same request ID with different content is rejected.
 
