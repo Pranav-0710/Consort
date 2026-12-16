@@ -1,6 +1,6 @@
 # T4: Delivered context across clear, compaction, resume and relay outages
 
-What was observed and nothing else. A result nobody saw is **Not observed**. The run, its environment and its procedure are in [session-binding.md](session-binding.md); this record covers what happened to the items.
+What was observed and nothing else. A result nobody saw is **Not observed** or **Inconclusive**. The run, its environment and its procedure are in [session-binding.md](session-binding.md); this record covers what happened to the items.
 
 - **Issue:** #5
 - **Tested by:** Pranav-0710 (one tester, own Claude account)
@@ -9,41 +9,45 @@ What was observed and nothing else. A result nobody saw is **Not observed**. The
 
 ## How the harness delivers
 
-The hook asks the relay for participant A's unacknowledged items and supplies any that this **session ID** hasn't been given yet, keyed by item ID and version (`id@vN`). Acknowledged items are never supplied again. Session IDs are shortened to 8 characters.
+The hook asks the relay for participant A's unacknowledged items and supplies any that this **session ID** hasn't been given yet, keyed by item ID and version (`id@vN`). Acknowledged items are never supplied again. Session IDs and item IDs are shortened to their first 8 characters.
+
+The ECC plugin was active too, with its own `SessionStart` hook that can add a previous-session summary to the agent's context. The harness doesn't log what other hooks add, so "the agent mentioned it" below can't be pinned on the harness alone.
 
 ## Items
 
-| Item | Sent (UTC) | What happened to it |
-|---|---|---|
-| Q1 `mxou2xax@v1` | 2026-12-15T15:05:40, before any session | Supplied at `SessionStart` of `5598038e` (15:23:09). Acknowledged through `spike_ack` at 15:25:50. Never supplied again. |
-| Q2 `mxouykjp@v1` | 15:30:16 | Supplied 5 times, never acknowledged. See the next table. |
-| Q3 `mxovwwnn@v1` | 15:56:58, two sessions running | Supplied at `UserPromptSubmit` to both: `15d11925` at 15:57:22 and `18e126c6` at 15:57:34. Both agents mentioned it unprompted. |
-| Q4 `mxq3mv8r@v1` | 2026-12-16T12:20:53, just after the relay restarted | Supplied at `SessionStart` (`resume`) of `9b0fb13d` at 12:20:55, with Q2 and Q3. |
+| Item | Sent (UTC) | Supplied to (hook, time) | Acknowledged |
+|---|---|---|---|
+| Q1 `mxou2xax@v1` | 2026-12-15T15:05:40, before any session | `5598038e` (`SessionStart`, 15:23:09) | 15:25:50, through `spike_ack`. Never supplied again. |
+| Q2 `mxouykjp@v1` | 15:30:16 | 5 sessions; see the next table | Never |
+| Q3 `mxovwwnn@v1` | 15:56:58, two sessions running | `15d11925` (`UserPromptSubmit`, 15:57:22), `18e126c6` (`UserPromptSubmit`, 15:57:34), `9b0fb13d` (`SessionStart`, 2026-12-16T12:20:55), `2bde35d5` (`SessionStart`, 12:21:21) | Never |
+| Q4 `mxq3mv8r@v1` | 2026-12-16T12:20:53, after the relay restarted | `9b0fb13d` (`SessionStart`, 12:20:55), `2bde35d5` (`SessionStart`, 12:21:21) | Never |
 
 ## Q2 through each context
 
-| Time (UTC) | Context | Hook ID | Supplied? | Agent mentioned it? | Source |
-|---|---|---|---|---|---|
-| 15:31:04 | `/clear` | `18e126c6` | Yes, at `SessionStart` (`clear`) | Yes, unprompted, in both answers | hooks.jsonl, screen |
-| 15:33:14 | Compaction's summary session | `3392f5c0` | Yes, at `SessionStart` (`startup`) | The summary it wrote doesn't mention Q2 or any pending item | hooks.jsonl (`Stop`, `last_assistant_message`) |
-| 15:33:37 | `/compact`, main session | `18e126c6` | **No**: already supplied to this ID | No | hooks.jsonl, screen |
-| 15:36:39 | `claude --continue` | `18e126c6` | **No**: same ID | No | hooks.jsonl, screen |
-| 15:48:54 | `claude --resume` | `18e126c6` | **No**: same ID | No | hooks.jsonl, screen |
-| 15:51:13 | Second session | `15d11925` | Yes, at `SessionStart` (`startup`) | Yes, unprompted | hooks.jsonl, screen |
-| 12:20:10 | Headless, relay down | `9b0fb13d` | No: relay unreachable | — | errors.jsonl |
-| 12:20:55 | Headless `--continue`, relay back | `9b0fb13d` | Yes, at `SessionStart` (`resume`) | Yes. The agent tried to acknowledge Q2–Q4, but the tools weren't allowed in headless mode. | hooks.jsonl, `-p` result |
-| 12:21:21 | Headless `-p` | `2bde35d5` | Yes, at `SessionStart` (`startup`) | Not asked | hooks.jsonl |
+"Agent mentioned it" comes from the screen and from each `Stop` payload's `last_assistant_message`.
+
+| Time (UTC) | Context | Hook ID | Supplied? | Agent mentioned it? |
+|---|---|---|---|---|
+| 15:31:04 | `/clear` | `18e126c6` | Yes, at `SessionStart` (`clear`) | Yes, unprompted, in both answers |
+| 15:33:14 | A `claude -p` that ECC's `PreCompact` hook started | `3392f5c0` | Yes, at `SessionStart` (`startup`) | Its summary lists Q2 as an open question and says to acknowledge and answer it |
+| 15:33:37 | `/compact`, main session | `18e126c6` | **No**: already supplied to this ID | No |
+| 15:36:39 | `claude --continue` | `18e126c6` | **No**: same ID | No |
+| 15:48:54 | `claude --resume` | `18e126c6` | **No**: same ID | No |
+| 15:51:13 | Second session | `15d11925` | Yes, at `SessionStart` (`startup`) | Yes, unprompted |
+| 2026-12-16T12:20:10 | Headless, relay down | `9b0fb13d` | No: relay unreachable | — |
+| 12:20:55 | Headless `--continue`, relay back up | `9b0fb13d` | Yes, at `SessionStart` (`resume`), with Q3 and Q4 | Yes. It tried to acknowledge Q2–Q4, but the tools weren't allowed in that headless run. |
+| 12:21:21 | Headless `-p` | `2bde35d5` | Yes, at `SessionStart` (`startup`), with Q3 and Q4 | Yes, unprompted. It tried to acknowledge all three, with the same result. |
 
 ### Excerpts
 
-The summary session's prompt and model, from its hook payloads:
+The `PreCompact` child's summary, from its `Stop` payload (15:33:23):
 
 ```
-"source":"startup"  …  "prompt":"Below is a conversation log from a Claude Code coding session.\nCreate a summary …"
-"model":"claude-haiku-5-5"
+"model":"claude-haiku-5-5" … "last_assistant_message":"… **Q2 from B is probably not closed.** …
+call `spike_ack` (item_id `mxouykjp-a8dd9a`, version 1) …"
 ```
 
-The relay outage. Each hook failed about 65 ms after it started, and nothing stalled; the headless run finished its edit in 21 s.
+The relay outage. Each hook logged an error 51–80 ms after logging its payload, and nothing stalled.
 
 ```
 {"at":"2026-12-16T12:20:10.735Z","where":"hook","event":"SessionStart","delivered":false,"message":"fetch failed"}
@@ -56,40 +60,41 @@ The relay outage. Each hook failed about 65 ms after it started, and nothing sta
 |---|---|---|
 | Is a pending item supplied after `/clear`? | Observed: yes, at `SessionStart` with `source=clear`, because the session ID changes | Q2 at 15:31:04 |
 | Does an acknowledged item reappear after `/clear`? | Observed: no. Q1 was never supplied again, in any context. | Items table |
-| Is a pending item supplied again after `/compact`? | Observed: **no**. The session ID doesn't change, so the hook treats it as already delivered. The summary had dropped it, so the agent lost it. | Q2 at 15:33:37 |
-| After `--continue` and `--resume`? | Observed: no, for the same reason. The interactive session ID was `18e126c6` both times. | Q2 at 15:36:39 and 15:48:54 |
-| Does a pending item reach a new session? | Observed: yes, every new session ID gets every unacknowledged item | Q2 at 15:51:13, 12:21:21 |
+| Is a pending item supplied again after `/compact`? | Observed: **no**. The session ID doesn't change, so the hook treats the item as already delivered. | Q2 at 15:33:37 |
+| Does the agent's context keep a pending item through `/compact`? | **Inconclusive.** The agent mentioned Q2 before `/compact` and not after, but not mentioning an item doesn't prove it was lost, and Claude Code's own summary isn't in any log. | Q2 at 15:31:04 and 15:33:37 |
+| After `--continue` and `--resume`? | Observed: not supplied again, for the same reason. The interactive session ID was `18e126c6` both times. | Q2 at 15:36:39 and 15:48:54 |
+| Does a pending item reach a new session? | Observed: yes, every new session ID gets every unacknowledged item | Items table |
 | Two concurrent sessions | Observed: a new item reaches both, at their next prompt | Q3 |
-| Does compaction's summary session receive items? | Observed: yes, and the relay records that as `context_supplied` | Q2 at 15:33:14 |
-| Relay down during work | Observed: hooks fail open in about 65 ms, with an error logged and nothing supplied. No stall and no visible error in headless mode. | Excerpt |
-| Relay back up | Observed: the next `SessionStart` supplies everything that's pending, including the item sent while the client was idle | Q4 at 12:20:55 |
-| Deduplication by item ID and version | Observed: no item was supplied twice to one session ID across 82 hook calls | hooks.jsonl |
+| Does a `claude -p` that another tool starts receive items? | Observed: yes, and the relay records it as `context_supplied` | Q2 at 15:33:14 |
+| Relay down while a session works | Observed headless only: each hook fails open within 51–80 ms of logging its payload, with an error logged and nothing supplied. The run finished; its `SessionStart` to `Stop` took 16 s. | Excerpt |
+| Relay back up during a running session | **Not observed.** The relay was down for the whole of one headless process and up for the whole of the next. | — |
+| An item sent while the relay is down | **Not observed.** Q4 was sent after the restart. | Items table |
+| Deduplication by item ID | Observed: no item was supplied twice to one session ID, across 82 hook calls | hooks.jsonl |
+| Deduplication by version | **Not observed.** Every item stayed at version 1. | — |
 | Automatic compaction | Not observed | — |
-| Relay outage in an interactive session | Not observed. It was run headless only, so whether the terminal shows a hook error is unknown. | — |
 
 ## Limitations
 
 - One OS, one client version, one tester.
-- The relay outage and step 7 were headless. Headless mode doesn't show hook errors on screen, so the interactive experience of an outage wasn't seen.
-- Only one manual `/compact`. Whether a summary ever keeps a pending item wasn't tested; one sample dropped it.
-- The agents' "mentioned it unprompted" column is from the screen, with no count of how often an agent ignores a supplied item.
+- **ECC's hooks were active,** and what they added to the agent's context isn't logged.
+- **The relay steps were two separate headless processes** on the next day, not an outage in the middle of a live session as the runbook planned. Headless mode also doesn't show hook errors on screen.
+- There was only one manual `/compact`, and what Claude Code's summary kept wasn't captured.
+- "Agent mentioned it" counts what the agent said, not whether it would have acted on the item.
 
 ## Consequence for the product
 
-**The session ID can't be the deduplication key.** Compaction, `--continue` and `--resume` keep the session ID while the agent's context changes, and in this run compaction dropped a pending item that was never supplied again. That is stress D04 happening, not a tabletop case.
+**The session ID can't be the deduplication key.** After `/compact`, `--continue` and `--resume`, the session ID stays the same, so the hook never supplies anything again. But the hook can't see whether the agent's context still holds what it was given. Q2 is the example: the agent spoke of it before `/compact` and not after, and nothing in the harness could tell whether it was lost. Rule H07 covers this case: "If restoration cannot be observed reliably, show context continuity as unconfirmed."
 
-**Proposal: these events start a new context generation (rule H07).**
-
-1. Every `SessionStart`, whatever its `source`: `startup`, `clear`, `compact` and `resume`. Each is a point where the agent's context may differ from what it was given, and the hook sees all four.
-2. A relay or adapter reconnect, for every run on that adapter. An item sent during the outage reached the run only at the next `SessionStart`.
+**Proposal: every `SessionStart` starts a new context generation (rule H07),** whatever its `source`: `startup`, `clear`, `compact` and `resume`. `/clear` empties the context by design, and for the other three the hook can't observe what was kept. The hook sees all four.
 
 **In each new generation:**
 
-- **The current snapshot is supplied again,** including items already acknowledged, because `/clear` and compaction remove them from the agent's context. In this run Q1 was gone from the agent's view after `/clear` and was never supplied again.
+- **The current snapshot is supplied again,** including items already acknowledged. In this run Q1 was never supplied again after `/clear`, so the agent had no way to know about it.
 - **Acknowledgements are recorded per generation.** An acknowledgement from an earlier generation shows as "Context supplied; response pending" (FIRST_RELEASE_SPEC §4) until the agent acknowledges again, never as "Current task acknowledged".
-- **Delivery is deduplicated by run, context generation, item and version,** not by session ID.
+- **Delivery is deduplicated by run, context generation, item and version,** not by session ID. The version part still needs testing.
 
-**Two more things for #16 to decide:**
+**Open questions for #16:**
 
-- **Compaction's summary session must not count as a delivery.** It fires the same hooks as a real start, `source=startup` included, and nothing in its `SessionStart` payload tells it apart. Its `UserPromptSubmit` carries the summary prompt and a different model. Until there's a reliable signal, the adapter should not mark an item supplied to a run on the strength of a session that never shows a human prompt.
-- **Where restoration can't be confirmed, say so.** After a compaction, the product can see that a new generation started but not whether the summary kept the context. Rule H07's "context continuity unconfirmed" applies until the agent acknowledges in the new generation.
+- **A `claude -p` started by another tool is indistinguishable at `SessionStart`.** ECC's child arrived with `source=startup`, like a person's new session, and was supplied Q2. Its own tells were its MCP server's `CLAUDE_PLUGIN_*` environment and Haiku in its `Stop` payload, which are specific to that plugin. The adapter needs a way to decide which sessions belong to the person's run before it counts a delivery to one. Treating every session in the checkout as the run would count deliveries nobody saw.
+- **Does a relay or adapter reconnect start a new generation?** This run gives no evidence either way. It needs an outage in the middle of a live interactive session, with an item sent while the relay is down.
+- **Stress D04, compaction after an acknowledgement, wasn't cleanly exercised.** Q1 was acknowledged before `/compact`, but two `/clear`s came between, so its context was already gone.
