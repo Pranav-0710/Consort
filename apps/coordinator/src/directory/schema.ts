@@ -115,6 +115,8 @@ export const DIRECTORY_MIGRATIONS: readonly Migration[] = [
         created_at INTEGER NOT NULL
       )`,
       'CREATE INDEX project_epoch_closes_by_due ON project_epoch_closes (next_attempt_at)',
+      // The walk pages through this table by project.
+      'CREATE INDEX session_projects_by_project ON session_projects (project_id)',
       // When the epoch was raised, which bounds how long its closures matter.
       'ALTER TABLE epoch_closes ADD COLUMN raised_at INTEGER NOT NULL DEFAULT 0',
     ],

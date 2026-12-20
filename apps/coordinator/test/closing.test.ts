@@ -100,7 +100,6 @@ function world() {
       login: `user${githubId}`,
       session_hash: session.hash,
       session_id: session.session_id,
-      expires_at: time.now() + SESSION_LIFETIME_MS,
     });
     expect(signed.ok).toBe(true);
     const principal = { kind: 'human', user_id } as const;
@@ -376,6 +375,38 @@ describe('raising the session epoch', () => {
     const socket = await w.open(await w.signIn(), w.project(999));
     await w.runAlarms();
     expect(socket.closed).toBeUndefined();
+  });
+
+  it('closes them without any project being in the `projects` table, over several runs', async () => {
+    const w = world();
+    const [alice, blair] = [await w.signIn(), await w.signIn(2002)];
+    const sockets = [];
+    for (let n = 0; n < MAX_CALLS + 5; n += 1) {
+      const project = w.project(n, { listed: false });
+      sockets.push(await w.open(alice, project), await w.open(blair, project));
+    }
+    expect(w.count('projects')).toBe(0);
+    await w.raiseEpoch(2);
+    expect(await w.runAlarms()).toBeGreaterThan(1);
+    expect(sockets.every((s) => s.closed?.code === CLOSE_CODES.revoked)).toBe(true);
+    // Once per project, however many sessions used it.
+    expect(w.calls).toHaveLength(MAX_CALLS + 5);
+    expect([w.count('epoch_closes'), w.count('project_epoch_closes')]).toEqual([0, 0]);
+  });
+
+  it('closes them in a project whose session record is missing, as after a restore', async () => {
+    const w = world();
+    const person = await w.signIn();
+    const recorded = await w.open(person, w.project(1, { listed: false }));
+    const lost = w.project(2);
+    const unrecorded = await w.open(person, lost);
+    w.dir.storage.db.prepare('DELETE FROM session_projects WHERE project_id = ?').run(lost.id);
+    await w.raiseEpoch(2);
+    await w.runAlarms();
+    expect([recorded, unrecorded].map((s) => s.closed?.code)).toEqual([
+      CLOSE_CODES.revoked,
+      CLOSE_CODES.revoked,
+    ]);
   });
 
   it('a web upgrade authenticated before an epoch raise and opened after its closure ran is refused', async () => {

@@ -122,7 +122,7 @@ The decision behind this is [ADR 0002](../../docs/decisions/0002-pre-project-ide
 - **The session epoch.** Every Worker call to the Directory carries `SESSION_EPOCH`. A higher one ends every older session; a lower one is refused with 503 `sign_in_unavailable` and logged at error level, so a rollback past an epoch raise is visible.
 - **A socket upgrade** has the Directory record `(session_id, project_id)` before it opens, at most 200 projects per session.
 - **Logging out closes the session's sockets.** The revocation and a `socket_closes` row per recorded project are one transaction. The Directory's alarm then calls each project's `closeSubscriptions`, 6 at a time and 60 a run, and retries failures with a growing delay until the session would have expired. One still failing after an hour is logged at error level as `directory.socket_close_failing`.
-- **Raising the epoch closes every web socket.** The alarm walks the Directory's `projects` table. A project that fails is set aside in `project_epoch_closes` and retried, so it doesn't hold up the rest.
+- **Raising the epoch closes every web socket.** The alarm walks every project in the Directory's `session_projects` and `projects` tables, so it doesn't depend on #20 filling `projects`. A project that fails is set aside in `project_epoch_closes` and retried, so it doesn't hold up the rest.
 - **A project remembers what ended.** `closeSubscriptions` records the session (`revoked_credentials`) or the epoch (`min_web_epoch`) before closing sockets, so an upgrade the Worker authenticated just before is refused as `unauthenticated`.
 - **No socket outlives its session.** Each web socket carries its session's expiry, and the project closes it then, from its alarm if nothing else happens first.
 

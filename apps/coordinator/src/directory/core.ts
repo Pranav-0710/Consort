@@ -448,7 +448,13 @@ export class DirectoryCore {
     if (walk === undefined) return;
     const page = sql
       .exec<{ project_id: string }>(
-        'SELECT project_id FROM projects WHERE project_id > ? ORDER BY project_id LIMIT ?',
+        // `session_projects` has every project a live session opened a socket on. `projects` adds
+        // those whose records are missing, as they may be after a restore.
+        `SELECT project_id FROM projects WHERE project_id > ?
+         UNION
+         SELECT project_id FROM session_projects WHERE project_id > ?
+         ORDER BY project_id LIMIT ?`,
+        walk.next_project_id,
         walk.next_project_id,
         limit,
       )
