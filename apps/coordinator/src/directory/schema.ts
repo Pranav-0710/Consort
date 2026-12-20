@@ -53,7 +53,7 @@ export const DIRECTORY_MIGRATIONS: readonly Migration[] = [
         created_at INTEGER NOT NULL,
         PRIMARY KEY (session_id, project_id)
       )`,
-      // Socket closures still to deliver, each until its session expires (#19 part 2).
+      // Socket closures still to deliver, each until its session expires (src/directory/closer.ts).
       `CREATE TABLE socket_closes (
         session_id TEXT NOT NULL,
         project_id TEXT NOT NULL,
@@ -64,7 +64,7 @@ export const DIRECTORY_MIGRATIONS: readonly Migration[] = [
         PRIMARY KEY (session_id, project_id)
       )`,
       'CREATE INDEX socket_closes_by_due ON socket_closes (next_attempt_at)',
-      // Progress of closing every web socket after an epoch raise (#19 part 2).
+      // Progress of closing every web socket after an epoch raise.
       `CREATE TABLE epoch_closes (
         epoch INTEGER PRIMARY KEY,
         next_project_id TEXT NOT NULL DEFAULT ''
@@ -97,6 +97,28 @@ export const DIRECTORY_MIGRATIONS: readonly Migration[] = [
         membership_version INTEGER NOT NULL CHECK (membership_version >= 0),
         PRIMARY KEY (user_id, project_id)
       )`,
+    ],
+  },
+  {
+    version: 2,
+    name: 'project_epoch_closes',
+    statements: [
+      // Projects the epoch walk has reached whose web sockets are not confirmed closed. The walk
+      // moves past a project once its row is here, so one that keeps failing holds up no other.
+      // `expires_at` is when the last session from an older epoch runs out.
+      `CREATE TABLE project_epoch_closes (
+        project_id TEXT PRIMARY KEY,
+        epoch INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+        next_attempt_at INTEGER NOT NULL,
+        created_at INTEGER NOT NULL
+      )`,
+      'CREATE INDEX project_epoch_closes_by_due ON project_epoch_closes (next_attempt_at)',
+      // The walk pages through this table by project.
+      'CREATE INDEX session_projects_by_project ON session_projects (project_id)',
+      // When the epoch was raised, which bounds how long its closures matter.
+      'ALTER TABLE epoch_closes ADD COLUMN raised_at INTEGER NOT NULL DEFAULT 0',
     ],
   },
 ];

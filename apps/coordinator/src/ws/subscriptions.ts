@@ -45,8 +45,10 @@ import {
   type ReplayConfig,
 } from '../replay/replay.js';
 
+import { hasEnded } from './sessions.js';
 import {
   attachmentOf,
+  isExpired,
   matches,
   runTag,
   tagFor,
@@ -112,6 +114,10 @@ export class Subscriptions {
    */
   open(identity: SocketIdentity): OpenResult {
     const opened = this.#view(identity.principal, (sql, view) => {
+      // The session was live when the Worker checked it, but may have ended since (ADR 0002).
+      if (hasEnded(sql, identity, this.#o.now().getTime())) {
+        throw new Rejection(protocolError('unauthenticated'));
+      }
       const run_id = view.kind === 'adapter' ? view.principal.id : null;
       return { ok: true as const, run_id, generation: run_id === null ? 0 : nextGeneration(sql, run_id) };
     });
@@ -125,6 +131,7 @@ export class Subscriptions {
     const attachment: Attachment = {
       principal: identity.principal,
       credential: identity.credential,
+      ...(identity.session === undefined ? {} : { session: identity.session }),
       state: 'new',
       run_id,
       generation,
@@ -140,7 +147,7 @@ export class Subscriptions {
   message(socket: Socket, data: unknown): void {
     this.#guard(socket, () => {
       const attachment = attachmentOf(socket);
-      if (attachment === undefined) return;
+      if (attachment === undefined || this.#closeIfExpired(socket, attachment)) return;
       const raw = typeof data === 'string' && data.length <= MAX_FRAME_CHARS ? parse(data) : undefined;
       // Before the frame's shape is judged: a newer client's hello may carry fields unknown here.
       if (speaksUnsupported(raw)) {
@@ -181,7 +188,7 @@ export class Subscriptions {
     const byPrincipal = new Map<string, { principal: Principal; sockets: Socket[] }>();
     for (const socket of sockets) {
       const attachment = attachmentOf(socket);
-      if (attachment === undefined) continue;
+      if (attachment === undefined || this.#closeIfExpired(socket, attachment)) continue;
       const key = principalKey(attachment.principal);
       const group = byPrincipal.get(key) ?? { principal: attachment.principal, sockets: [] };
       group.sockets.push(socket);
@@ -225,6 +232,30 @@ export class Subscriptions {
       closed += 1;
     }
     return closed;
+  }
+
+  /** Closes every socket whose session has expired. Never throws. */
+  closeExpired(): void {
+    for (const { socket, attachment } of this.#open()) this.#closeIfExpired(socket, attachment);
+  }
+
+  /** When the next open socket's session expires, or undefined when none will. */
+  earliestExpiry(): number | undefined {
+    const times = this.#open().flatMap(({ attachment }) => attachment.session?.expires_at ?? []);
+    return times.length === 0 ? undefined : Math.min(...times);
+  }
+
+  #open(): Array<{ socket: Socket; attachment: Attachment }> {
+    return this.#o.host.sockets().flatMap((socket) => {
+      const attachment = attachmentOf(socket);
+      return attachment === undefined ? [] : [{ socket, attachment }];
+    });
+  }
+
+  #closeIfExpired(socket: Socket, attachment: Attachment): boolean {
+    if (!isExpired(attachment, this.#o.now().getTime())) return false;
+    this.#close(socket, 'expired', 'unauthenticated');
+    return true;
   }
 
   /** The run outbox's way to its adapters (src/outbox/ports.ts). */

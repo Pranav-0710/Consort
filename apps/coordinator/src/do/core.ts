@@ -56,7 +56,16 @@ import {
   type SocketHost,
   type SubscriptionFilter,
 } from '../ws/sockets.js';
+import {
+  earliestRevokedExpiry,
+  isWebClosure,
+  pruneRevoked,
+  recordClosure,
+  type WebClosureResult,
+} from '../ws/sessions.js';
 import { Subscriptions, type ClosingReason, type OpenResult } from '../ws/subscriptions.js';
+
+import { SharedAlarm } from './alarms.js';
 
 /**
  * `POST /commands`. Its shape lives in the protocol (CommandResponseSchema); the refusal keeps
@@ -106,7 +115,7 @@ export interface CoordinatorOptions {
   readonly replay?: Partial<ReplayConfig>;
   /** Agent adapter connections. Defaults to the adapter sockets. */
   readonly transport?: RunTransport;
-  /** The object's alarm, which drives outbox retries (#12). */
+  /** The object's alarm, which drives outbox retries (#12) and session expiry (#19). */
   readonly alarm?: AlarmPort;
   /** Outbox retry timing and limits. Provisional (#69). */
   readonly outbox?: Partial<OutboxConfig>;
@@ -126,8 +135,13 @@ export class CoordinatorCore {
   readonly #options: CoordinatorOptions;
   readonly #retry: RetryConfig;
   readonly #replay: ReplayConfig;
+  readonly #outboxConfig: OutboxConfig;
   readonly #outbox: Outbox;
   readonly #subscriptions: Subscriptions;
+  readonly #alarm: SharedAlarm;
+  readonly #sessionAlarm: AlarmPort;
+  /** The session alarm's current time, so opening a socket only ever brings it forward. */
+  #sessionAlarmAt: number | undefined;
   #state: MigrationState = { status: 'empty' };
 
   constructor(storage: StoragePort, options: CoordinatorOptions) {
@@ -148,12 +162,15 @@ export class CoordinatorCore {
         resyncCompleted: (runId, boundarySeq, carried) => this.resyncCompleted(runId, boundarySeq, carried),
       },
     });
+    this.#alarm = new SharedAlarm(options.alarm ?? NO_ALARM);
+    this.#sessionAlarm = this.#alarm.slot('sessions');
+    this.#outboxConfig = { ...DEFAULT_OUTBOX_CONFIG, ...options.outbox };
     this.#outbox = new Outbox({
       storage,
       authority: options.registry.authority,
       transport: options.transport ?? this.#subscriptions.transport,
-      alarm: options.alarm ?? NO_ALARM,
-      config: { ...DEFAULT_OUTBOX_CONFIG, ...options.outbox },
+      alarm: this.#alarm.slot('outbox'),
+      config: this.#outboxConfig,
       now: () => this.#now(),
       random: options.random ?? Math.random,
       published: (events) => this.#broadcast(events),
@@ -163,19 +180,61 @@ export class CoordinatorCore {
 
   /**
    * Runs once per object start, inside blockConcurrencyWhile. Writes nothing to a fresh object.
-   * Re-arms the delivery alarm from the outbox, since no timer survives a restart (rule H10).
+   * Re-arms the alarm from the outbox and the open sockets, since no timer survives a restart
+   * (rule H10).
    */
   start(): MigrationState {
     this.#state = tableExists(this.#storage.sql, 'schema_migrations')
       ? applyMigrations(this.#storage, this.#migrations, () => this.#nowIso())
       : { status: 'empty' };
-    if (this.#state.status === 'ready') this.#outbox.rearm();
+    if (this.#state.status === 'ready') {
+      this.#alarm.batch(() => {
+        this.#outbox.rearm();
+        this.#rearmSessions();
+      });
+    }
     return this.#state;
   }
 
-  /** The alarm handler: sends every due outbox row to its connected run, then re-arms. */
+  /**
+   * The alarm handler: closes sockets whose session expired, forgets revoked sessions that have
+   * expired, sends every due outbox row to its connected run, then re-arms. Never throws.
+   */
   deliver(): void {
-    if (this.#state.status === 'ready') this.#outbox.onAlarm();
+    this.#alarm.fired();
+    if (this.#state.status !== 'ready') return;
+    this.#alarm.batch(() => {
+      try {
+        this.#subscriptions.closeExpired();
+        this.#storage.transactionSync(() => pruneRevoked(this.#storage.sql, this.#now().getTime()));
+      } catch (error) {
+        this.#report(error);
+      }
+      this.#outbox.onAlarm();
+      this.#rearmSessions();
+    });
+  }
+
+  /** Sets the session alarm for the next socket expiry or revoked session to forget. */
+  #rearmSessions(): void {
+    try {
+      const times = [this.#subscriptions.earliestExpiry(), earliestRevokedExpiry(this.#storage.sql)].filter(
+        (at) => at !== undefined,
+      );
+      this.#sessionAlarmAt = undefined;
+      if (times.length === 0) this.#sessionAlarm.clear();
+      else this.#wakeSessionsBy(Math.min(...times));
+    } catch (error) {
+      this.#report(error);
+    }
+  }
+
+  #wakeSessionsBy(atMs: number): void {
+    // Never sooner than the minimum delay, so a socket that will not close can't make it spin.
+    const at = Math.max(atMs, this.#now().getTime() + this.#outboxConfig.minAlarmDelayMs);
+    if (this.#sessionAlarmAt !== undefined && this.#sessionAlarmAt <= at) return;
+    this.#sessionAlarmAt = at;
+    this.#sessionAlarm.set(at);
   }
 
   /** A run's adapter connected (#13): it is sent everything it has not acknowledged. */
@@ -221,6 +280,7 @@ export class CoordinatorCore {
 
   /** The runtime could not write the alarm; the next re-arm writes it again. */
   alarmWriteFailed(): void {
+    this.#alarm.forget();
     this.#outbox.forgetAlarm();
   }
 
@@ -248,7 +308,12 @@ export class CoordinatorCore {
     if (!isSocketIdentity(identity)) return this.#internalError(new TypeError('malformed socket identity'));
     const opened = this.#subscriptions.open(identity);
     // Fencing an older connection may have taken the run offline.
-    if (opened.ok) this.#outbox.rearm();
+    if (opened.ok) {
+      this.#outbox.rearm();
+      // The runtime lists the socket only once it is accepted, so its expiry is taken from here.
+      const expiresAt = opened.attachment.session?.expires_at;
+      if (expiresAt !== undefined) this.#wakeSessionsBy(expiresAt);
+    }
     return opened;
   }
 
@@ -269,6 +334,28 @@ export class CoordinatorCore {
     const closed = this.#subscriptions.close(filter, reason);
     if (this.#state.status === 'ready') this.#outbox.rearm();
     return closed;
+  }
+
+  /**
+   * Ends web sessions here, for the Directory (#19): records the closure, so an upgrade already
+   * on its way is refused, then closes the matching sockets. Repeating it is harmless. An object
+   * that holds no project has no sockets, and stays empty (rule H11). Never throws.
+   */
+  endWebSessions(closure: unknown): WebClosureResult {
+    if (this.#state.status === 'failed') return { ok: false };
+    if (this.#state.status === 'empty') return { ok: true, closed: 0 };
+    try {
+      if (!isWebClosure(closure)) throw new TypeError('malformed web closure');
+      this.#storage.transactionSync(() => recordClosure(this.#storage.sql, closure, this.#now().getTime()));
+      const filter =
+        'kind' in closure ? { below_epoch: closure.below_epoch } : { credential: closure.credential };
+      const closed = this.#subscriptions.close(filter, 'revoked', 'unauthenticated');
+      if (!('kind' in closure)) this.#wakeSessionsBy(closure.until);
+      return { ok: true, closed };
+    } catch (error) {
+      this.#report(error);
+      return { ok: false };
+    }
   }
 
   get state(): MigrationState {

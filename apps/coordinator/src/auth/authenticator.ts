@@ -16,7 +16,7 @@ import { protocolError } from '@consort/protocol';
 import type { Logger } from '../log/log.js';
 import type { DirectoryRefusal } from '../directory/core.js';
 import type { Principal } from '../mutations/principal.js';
-import type { RouterDeps } from '../worker/router.js';
+import type { RouterDeps, SocketCredential } from '../worker/router.js';
 
 import { readCookie, SESSION_COOKIE } from './cookies.js';
 import { sha256Hex } from './crypto.js';
@@ -50,8 +50,8 @@ export function sessionAuthenticator(deps: {
   readonly directory: DirectoryStub;
   readonly log: Logger;
 }): Pick<RouterDeps, 'authenticate' | 'credentialOf'> {
-  // The session behind each authenticated request, for the socket's credential tag.
-  const sessions = new WeakMap<Request, string>();
+  // The session behind each authenticated request, for the socket's tag, expiry and epoch.
+  const sessions = new WeakMap<Request, SocketCredential>();
   return {
     authenticate: async (request, target) => {
       const token = sessionToken(request);
@@ -71,7 +71,8 @@ export function sessionAuthenticator(deps: {
         return { refused: protocolError('sign_in_unavailable') };
       }
       if (!result.ok) return refusal(result.code, deps.log);
-      sessions.set(request, result.session.session_id);
+      const { session_id, expires_at, epoch } = result.session;
+      sessions.set(request, { credential: session_id, session: { expires_at, epoch } });
       const principal: Principal = { kind: 'human', user_id: result.session.user_id };
       return principal;
     },

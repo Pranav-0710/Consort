@@ -5,8 +5,10 @@
 // and holds no sockets, so it can hibernate between requests (ADR 0002, "Plan terms").
 import { DurableObject } from 'cloudflare:workers';
 
-import { alarmPort, storagePort } from '../do/project-coordinator.js';
+import { alarmPort, storagePort, type ProjectCoordinator } from '../do/project-coordinator.js';
+import { createLogger } from '../log/log.js';
 
+import { runDirectoryAlarm } from './closer.js';
 import {
   DirectoryCore,
   type DirectoryResult,
@@ -19,10 +21,15 @@ import {
 /** The only instance's name. */
 export const DIRECTORY_NAME = 'directory';
 
-export class Directory extends DurableObject {
+/** The Directory reaches projects only to end web sessions in them. */
+export interface DirectoryEnv {
+  readonly PROJECT_COORDINATOR: DurableObjectNamespace<ProjectCoordinator>;
+}
+
+export class Directory extends DurableObject<DirectoryEnv> {
   readonly #core: DirectoryCore;
 
-  constructor(ctx: DurableObjectState, env: Cloudflare.Env) {
+  constructor(ctx: DurableObjectState, env: DirectoryEnv) {
     super(ctx, env);
     this.#core = new DirectoryCore(storagePort(ctx.storage), {
       alarm: alarmPort(ctx.storage, () => this.#core.alarmWriteFailed()),
@@ -33,9 +40,14 @@ export class Directory extends DurableObject {
     });
   }
 
-  /** Forgets used OAuth states and socket records once they can no longer matter. */
-  override alarm(): void {
-    this.#core.sweep();
+  /** Forgets what can no longer matter, then ends revoked sessions in the projects they used. */
+  override async alarm(): Promise<void> {
+    const projects = this.env.PROJECT_COORDINATOR;
+    await runDirectoryAlarm(
+      this.#core,
+      async (projectId, closure) => projects.get(projects.idFromName(projectId)).closeSubscriptions(closure),
+      createLogger(),
+    );
   }
 
   consumeOAuthState(input: { epoch: number; state_hash: string }): DirectoryResult {

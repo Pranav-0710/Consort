@@ -13,6 +13,7 @@ import type { AlarmPort } from '../outbox/ports.js';
 import type { Replay, Snapshot } from '../replay/replay.js';
 import { errorResponse } from '../worker/routes/commands.js';
 import { IDENTITY_HEADER, isUpgrade } from '../worker/routes/ws.js';
+import type { WebClosure, WebClosureResult } from '../ws/sessions.js';
 
 import {
   CoordinatorCore,
@@ -61,7 +62,7 @@ export class ProjectCoordinator extends DurableObject {
     });
   }
 
-  /** Outbox retries (#12). Delivery never throws, so the runtime never retries this handler. */
+  /** Outbox retries (#12) and session expiry (#19). Never throws, so the runtime never retries it. */
   override alarm(): void {
     this.#core.deliver();
   }
@@ -99,6 +100,11 @@ export class ProjectCoordinator extends DurableObject {
   /** The principal's current view (#13). */
   snapshot(principal: Principal): ReadResult<Snapshot> {
     return this.#core.snapshot(principal);
+  }
+
+  /** Ends web sessions here. Called only by the Directory (#19, ADR 0002 "Closing sockets"). */
+  closeSubscriptions(closure: WebClosure): WebClosureResult {
+    return this.#core.endWebSessions(closure);
   }
 
   /** WebSocket upgrades from the Worker (worker/routes/ws.ts), and nothing else. */

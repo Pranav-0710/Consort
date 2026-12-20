@@ -1,6 +1,5 @@
 // Coordinator Worker, its per-project Durable Object (issue #10) and the Directory (ADR 0002, #19).
-// No routes or custom domains are configured: nothing is deployed until sign-in's socket closing
-// (#19, part 2) lands, because ADR 0002 requires the two to ship together.
+// No routes or custom domains are configured: the deploy workflow (#18) adds them.
 //
 // Secrets, set with `wrangler secret put`, never committed. The Worker refuses to authenticate
 // anyone if one is missing or malformed:

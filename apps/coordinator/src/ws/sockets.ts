@@ -26,6 +26,15 @@ export interface SocketIdentity {
   readonly principal: Principal;
   /** The session or credential it signed in with, so revoking that one closes its sockets. */
   readonly credential: string;
+  /** The web session behind a person's socket (#19). Always set for a person, never otherwise. */
+  readonly session?: WebSession;
+}
+
+export interface WebSession {
+  /** When it expires, in milliseconds since the epoch. Its sockets last no longer. */
+  readonly expires_at: number;
+  /** The session epoch it was created in (ADR 0002). */
+  readonly epoch: number;
 }
 
 const CREDENTIAL = /^[A-Za-z0-9_-]{1,128}$/;
@@ -34,7 +43,22 @@ export function isSocketIdentity(value: unknown): value is SocketIdentity {
   if (value === null || typeof value !== 'object') return false;
   const identity = value as Record<string, unknown>;
   const credential = identity['credential'];
-  return isPrincipal(identity['principal']) && typeof credential === 'string' && CREDENTIAL.test(credential);
+  if (typeof credential !== 'string' || !CREDENTIAL.test(credential)) return false;
+  const { principal, session } = identity;
+  if (!isPrincipal(principal)) return false;
+  // Without its session, a person's socket would have no expiry and no epoch to check.
+  return principal.kind === 'human' ? isWebSession(session) : session === undefined;
+}
+
+function isWebSession(value: unknown): value is WebSession {
+  if (value === null || typeof value !== 'object') return false;
+  const { expires_at: expiresAt, epoch } = value as Record<string, unknown>;
+  return [expiresAt, epoch].every((n) => Number.isSafeInteger(n) && (n as number) >= 1);
+}
+
+/** The socket's session has run out. Sessions are never extended, so it stays that way. */
+export function isExpired(attachment: Attachment, now: number): boolean {
+  return attachment.session !== undefined && attachment.session.expires_at <= now;
 }
 
 /**
@@ -94,6 +118,8 @@ export interface SubscriptionFilter {
   readonly run_id?: string;
   /** Only connections of this generation or older. Requires `run_id`. */
   readonly max_generation?: number;
+  /** Only web sockets whose session is from an older epoch than this. */
+  readonly below_epoch?: number;
 }
 
 export function matches(attachment: Attachment, filter: SubscriptionFilter): boolean {
@@ -104,7 +130,9 @@ export function matches(attachment: Attachment, filter: SubscriptionFilter): boo
     (filter.principal === undefined || principalKey(filter.principal) === principalKey(principal)) &&
     (filter.credential === undefined || filter.credential === attachment.credential) &&
     (filter.run_id === undefined || filter.run_id === attachment.run_id) &&
-    (filter.max_generation === undefined || attachment.generation <= filter.max_generation)
+    (filter.max_generation === undefined || attachment.generation <= filter.max_generation) &&
+    (filter.below_epoch === undefined ||
+      (attachment.session !== undefined && attachment.session.epoch < filter.below_epoch))
   );
 }
 

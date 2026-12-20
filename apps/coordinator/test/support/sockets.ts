@@ -10,7 +10,8 @@ import {
 
 import type { CoordinatorCore } from '../../src/do/core.js';
 import type { Principal } from '../../src/mutations/principal.js';
-import type { Socket, SocketHost } from '../../src/ws/sockets.js';
+import type { Socket, SocketHost, SocketIdentity, WebSession } from '../../src/ws/sockets.js';
+import type { OpenResult } from '../../src/ws/subscriptions.js';
 
 type EventFrame = Extract<ServerFrame, { kind: 'event' }>;
 type InboxFrame = Extract<ServerFrame, { kind: 'inbox' }>;
@@ -37,15 +38,33 @@ export function testHost(): SocketHost & { list: TestSocket[] } {
   return host;
 }
 
+/** A web session far from expiry, for tests that are not about sessions. */
+export const SESSION: WebSession = { expires_at: Date.parse('2100-01-01T00:00:00Z'), epoch: 1 };
+
+/** What the Worker tells the object about a connection: a person's always names their session. */
+export function identityOf(principal: Principal, credential: string, session = SESSION): SocketIdentity {
+  return { principal, credential, ...(principal.kind === 'human' ? { session } : {}) };
+}
+
 /** Opens a socket the way the Durable Object does. */
 export function connect(
   core: CoordinatorCore,
   host: ReturnType<typeof testHost>,
   principal: Principal,
   credential = 'session-1',
+  session = SESSION,
 ): TestSocket {
-  const opened = core.openSocket({ principal, credential });
+  const opened = core.openSocket(identityOf(principal, credential, session));
   if (!opened.ok) throw new Error(`refused: ${opened.error.code}`);
+  return accept(host, opened, principal);
+}
+
+/** Accepts an authorized connection, as the runtime does once `openSocket` allows it. */
+export function accept(
+  host: ReturnType<typeof testHost>,
+  opened: Extract<OpenResult, { ok: true }>,
+  principal: Principal,
+): TestSocket {
   const schema = principal.kind === 'agent_run' ? AgentServerFrameSchema : ServerFrameSchema;
   let attachment: unknown = structuredClone(opened.attachment);
   let closed: { code: number; reason: string } | undefined;

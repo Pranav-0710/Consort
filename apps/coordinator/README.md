@@ -12,13 +12,13 @@ Cloudflare Worker ingress plus one SQLite-backed Durable Object per project: aut
 | --- | --- |
 | `src/index.ts` | Worker entry. Exports `ProjectCoordinator` and `Directory`. Browsers authenticate with the session cookie; adapters can't authenticate until pairing (#21). If a sign-in secret is missing or malformed, nobody is authenticated. |
 | `src/auth/` | Sign-in (#19): `routes.ts` serves the OAuth, logout and `/v1/me` routes; `authenticator.ts` turns the session cookie into a principal for project routes; `cookies.ts`, `crypto.ts` and `github.ts` are the cookie, hashing and GitHub pieces; `session.ts` reads the Worker's secrets. |
-| `src/directory/` | The Directory: `directory.ts` is the thin Durable Object, `core.ts` its logic, `schema.ts` its own additive migrations. |
+| `src/directory/` | The Directory: `directory.ts` is the thin Durable Object, `core.ts` its logic, `schema.ts` its own additive migrations, `closer.ts` its alarm, which ends revoked sessions in the projects they used. |
 | `src/worker/` | `router.ts` routes and authenticates; `routes/commands.ts` handles `POST .../commands` (bounded body read, `validateAtIngress`, RPC), `POST .../command-windows` and `GET .../commands/:requestId`; `routes/events.ts`, `routes/snapshot.ts` and `routes/ws.ts` serve catching up (#13). |
-| `src/do/` | `project-coordinator.ts` is the thin Durable Object; `core.ts` is its logic (startup migrations, `init`, `applyCommand`, outbox delivery). The object's `alarm()` runs outbox retries. |
+| `src/do/` | `project-coordinator.ts` is the thin Durable Object; `core.ts` is its logic (startup migrations, `init`, `applyCommand`, outbox delivery). The object's `alarm()` runs outbox retries and session expiry, which share it through `alarms.ts`. |
 | `src/db/` | `sql.ts` is the storage port (the subset of the Durable Object SQL API used); `migrations.ts` holds the ordered migrations. |
 | `src/outbox/` | `store.ts` queues inbox items for runs and keeps their delivery state; `outbox.ts` delivers them after commit, on the alarm and when a run connects; `ports.ts` is the transport and alarm boundary; `config.ts` holds the provisional retry timing. |
 | `src/replay/` | `cursor.ts` signs and checks cursors; `replay.ts` reads replay batches and takes snapshots. |
-| `src/ws/` | `subscriptions.ts` runs live subscriptions and is the outbox's transport; `sockets.ts` is the WebSocket boundary: attachments, tags and close filters. |
+| `src/ws/` | `subscriptions.ts` runs live subscriptions and is the outbox's transport; `sockets.ts` is the WebSocket boundary: attachments, tags and close filters; `sessions.ts` remembers which web sessions ended. |
 | `src/mutations/` | `apply.ts` is the single mutation path; `windows.ts` issues and checks command windows; `receipts.ts` keeps and reads retained outcomes; `registry.ts` defines what a handler declares; `production.ts` is the deployed registry (empty for now). |
 | `wrangler.jsonc` | Worker, both Durable Object bindings, the sign-in rate limiter, and the names of the secrets sign-in needs. No routes are configured. |
 
@@ -101,7 +101,7 @@ A run's snapshot holds its own run, the packages its credential names and, if it
 
 No socket opens without an `authenticate` and a `credentialOf` that names the session or credential behind a request. Browsers send cookies on cross-site requests, WebSocket upgrades included, so the router refuses any request whose `Origin` is not in `allowedOrigins`, and any web socket upgrade without one, before authenticating. Adapters send no `Origin`, so the router can't refuse a cookie request that lacks one: the session authenticator does (see "Sign-in").
 
-Standing is resolved per principal, not per session. A revoked session whose user is still a member keeps its sockets until #19 or #22 calls `closeSubscriptions({ credential })`, so those issues must do so when they revoke.
+Standing is resolved per principal, not per session. So revoking a credential must also close its sockets: the Directory does it for web sessions (see "Sign-in"), and #22 must for adapter credentials.
 
 ## Sign-in (#19)
 
@@ -121,7 +121,10 @@ The decision behind this is [ADR 0002](../../docs/decisions/0002-pre-project-ide
 - **Cookie requests that change state** need `Origin` set to `WEB_ORIGIN` and the header `X-Consort-Client: web`; a socket upgrade needs the `Origin`. Reads may omit `Origin`. A refusal is 403 `origin_refused`.
 - **The session epoch.** Every Worker call to the Directory carries `SESSION_EPOCH`. A higher one ends every older session; a lower one is refused with 503 `sign_in_unavailable` and logged at error level, so a rollback past an epoch raise is visible.
 - **A socket upgrade** has the Directory record `(session_id, project_id)` before it opens, at most 200 projects per session.
-- **Still to come in #19's second part:** closing a revoked session's sockets in every project it used, closing sockets at their session's expiry, and closing every web socket after an epoch raise. ADR 0002 requires these to ship with sign-in, so nothing is deployed until they land.
+- **Logging out closes the session's sockets.** The revocation and a `socket_closes` row per recorded project are one transaction. The Directory's alarm then calls each project's `closeSubscriptions`, 6 at a time and 60 a run, and retries failures with a growing delay until the session would have expired. One still failing after an hour is logged at error level as `directory.socket_close_failing`.
+- **Raising the epoch closes every web socket.** The alarm walks every project in the Directory's `session_projects` and `projects` tables, so it doesn't depend on #20 filling `projects`. A project that fails is set aside in `project_epoch_closes` and retried, so it doesn't hold up the rest.
+- **A project remembers what ended.** `closeSubscriptions` records the session (`revoked_credentials`) or the epoch (`min_web_epoch`) before closing sockets, so an upgrade the Worker authenticated just before is refused as `unauthenticated`.
+- **No socket outlives its session.** Each web socket carries its session's expiry, and the project closes it then, from its alarm if nothing else happens first.
 
 ## Adding to it
 
