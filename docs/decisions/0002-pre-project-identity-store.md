@@ -1,8 +1,8 @@
 # 0002: Keep pre-project identity in a Directory Durable Object
 
-- **Status:** Proposed
-- **Date:** 2026-12-08, revised 2026-12-09 and 2026-12-14 after review
-- **Deciders:** pending team review
+- **Status:** Accepted
+- **Date:** 2026-12-08, revised 2026-12-09 and 2026-12-14 after review, accepted 2026-12-18
+- **Deciders:** GoutamAdityan, Pranav-0710 (approved in review of #94)
 - **Issue:** #17
 
 ## Context

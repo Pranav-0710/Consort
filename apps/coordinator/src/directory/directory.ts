@@ -1,0 +1,68 @@
+// The Directory Durable Object (ADR 0002, issue #19): one instance, named `directory`.
+//
+// A thin wrapper, like ProjectCoordinator: all logic is in DirectoryCore. Migrations run in
+// blockConcurrencyWhile, so nothing is served before the schema is current. It sets no timers
+// and holds no sockets, so it can hibernate between requests (ADR 0002, "Plan terms").
+import { DurableObject } from 'cloudflare:workers';
+
+import { alarmPort, storagePort } from '../do/project-coordinator.js';
+
+import {
+  DirectoryCore,
+  type DirectoryResult,
+  type DirectoryUser,
+  type SessionInfo,
+  type SessionInput,
+  type SignInInput,
+} from './core.js';
+
+/** The only instance's name. */
+export const DIRECTORY_NAME = 'directory';
+
+export class Directory extends DurableObject {
+  readonly #core: DirectoryCore;
+
+  constructor(ctx: DurableObjectState, env: Cloudflare.Env) {
+    super(ctx, env);
+    this.#core = new DirectoryCore(storagePort(ctx.storage), {
+      alarm: alarmPort(ctx.storage, () => this.#core.alarmWriteFailed()),
+    });
+    void ctx.blockConcurrencyWhile(async () => {
+      const state = this.#core.start();
+      if (state.status === 'failed') console.error('directory schema failed', state.version);
+    });
+  }
+
+  /** Forgets used OAuth states and socket records once they can no longer matter. */
+  override alarm(): void {
+    this.#core.sweep();
+  }
+
+  consumeOAuthState(input: { epoch: number; state_hash: string }): DirectoryResult {
+    return this.#core.consumeOAuthState(input);
+  }
+
+  signIn(input: SignInInput): DirectoryResult<{ user: DirectoryUser }> {
+    return this.#core.signIn(input);
+  }
+
+  authenticate(input: SessionInput & { project_id?: string }): DirectoryResult<{ session: SessionInfo }> {
+    return this.#core.authenticate(input);
+  }
+
+  logout(input: SessionInput): DirectoryResult<{ revoked: boolean }> {
+    return this.#core.logout(input);
+  }
+
+  signOutEverywhere(input: SessionInput): DirectoryResult<{ revoked: number }> {
+    return this.#core.signOutEverywhere(input);
+  }
+
+  me(input: SessionInput): DirectoryResult<{
+    user: DirectoryUser;
+    session: SessionInfo;
+    projects: readonly { readonly project_id: string }[];
+  }> {
+    return this.#core.me(input);
+  }
+}

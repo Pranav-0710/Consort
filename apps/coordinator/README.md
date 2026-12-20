@@ -2,7 +2,7 @@
 
 **Area:** Coordinator and protocol (`coordinator`). Reviewers are listed in [CODEOWNERS](../../.github/CODEOWNERS).
 
-Cloudflare Worker ingress plus one SQLite-backed Durable Object per project: authorization, transactional mutations, command receipts, the event log and the run outbox.
+Cloudflare Worker ingress plus one SQLite-backed Durable Object per project: authorization, transactional mutations, command receipts, the event log and the run outbox. One more Durable Object, the Directory, holds GitHub users, web sessions and each person's project list (ADR 0002).
 
 **May import:** `@consort/protocol`. ESLint enforces this (`eslint.config.mjs`).
 
@@ -10,7 +10,9 @@ Cloudflare Worker ingress plus one SQLite-backed Durable Object per project: aut
 
 | Path | What it holds |
 | --- | --- |
-| `src/index.ts` | Worker entry. Exports `ProjectCoordinator`. Its authenticator accepts nobody until sign-in (#19) and pairing (#21) exist. |
+| `src/index.ts` | Worker entry. Exports `ProjectCoordinator` and `Directory`. Browsers authenticate with the session cookie; adapters can't authenticate until pairing (#21). If a sign-in secret is missing or malformed, nobody is authenticated. |
+| `src/auth/` | Sign-in (#19): `routes.ts` serves the OAuth, logout and `/v1/me` routes; `authenticator.ts` turns the session cookie into a principal for project routes; `cookies.ts`, `crypto.ts` and `github.ts` are the cookie, hashing and GitHub pieces; `session.ts` reads the Worker's secrets. |
+| `src/directory/` | The Directory: `directory.ts` is the thin Durable Object, `core.ts` its logic, `schema.ts` its own additive migrations. |
 | `src/worker/` | `router.ts` routes and authenticates; `routes/commands.ts` handles `POST .../commands` (bounded body read, `validateAtIngress`, RPC), `POST .../command-windows` and `GET .../commands/:requestId`; `routes/events.ts`, `routes/snapshot.ts` and `routes/ws.ts` serve catching up (#13). |
 | `src/do/` | `project-coordinator.ts` is the thin Durable Object; `core.ts` is its logic (startup migrations, `init`, `applyCommand`, outbox delivery). The object's `alarm()` runs outbox retries. |
 | `src/db/` | `sql.ts` is the storage port (the subset of the Durable Object SQL API used); `migrations.ts` holds the ordered migrations. |
@@ -18,7 +20,7 @@ Cloudflare Worker ingress plus one SQLite-backed Durable Object per project: aut
 | `src/replay/` | `cursor.ts` signs and checks cursors; `replay.ts` reads replay batches and takes snapshots. |
 | `src/ws/` | `subscriptions.ts` runs live subscriptions and is the outbox's transport; `sockets.ts` is the WebSocket boundary: attachments, tags and close filters. |
 | `src/mutations/` | `apply.ts` is the single mutation path; `windows.ts` issues and checks command windows; `receipts.ts` keeps and reads retained outcomes; `registry.ts` defines what a handler declares; `production.ts` is the deployed registry (empty for now). |
-| `wrangler.jsonc` | Worker and Durable Object binding. No routes are configured. |
+| `wrangler.jsonc` | Worker, both Durable Object bindings, the sign-in rate limiter, and the names of the secrets sign-in needs. No routes are configured. |
 
 ## The mutation path
 
@@ -97,13 +99,34 @@ What the coordinator guarantees:
 
 A run's snapshot holds its own run, the packages its credential names and, if its outbox filled, the unsettled items its cursor moves past. Presenting that snapshot's cursor settles those items as acknowledged, because the run now holds them. Issues that own a record type add its contents to `takeSnapshot`. `compactEvents` raises the retention floor; nothing calls it until the retention policy (#73).
 
-No socket opens until the Worker has an `authenticate` (#19, #21) and a `credentialOf` that names the session or credential behind a request. Browsers send cookies on cross-site requests, WebSocket upgrades included, so the router refuses any request whose `Origin` is not in `allowedOrigins`, and any web socket upgrade without one, before authenticating. Adapters send no `Origin`, so the router can't refuse a cookie request that lacks one: #19's authenticator must.
+No socket opens without an `authenticate` and a `credentialOf` that names the session or credential behind a request. Browsers send cookies on cross-site requests, WebSocket upgrades included, so the router refuses any request whose `Origin` is not in `allowedOrigins`, and any web socket upgrade without one, before authenticating. Adapters send no `Origin`, so the router can't refuse a cookie request that lacks one: the session authenticator does (see "Sign-in").
 
 Standing is resolved per principal, not per session. A revoked session whose user is still a member keeps its sockets until #19 or #22 calls `closeSubscriptions({ credential })`, so those issues must do so when they revoke.
+
+## Sign-in (#19)
+
+The decision behind this is [ADR 0002](../../docs/decisions/0002-pre-project-identity-store.md).
+
+| Route | What it does |
+| --- | --- |
+| `GET /auth/github/start` | Sets a signed state cookie (state, PKCE verifier, time; 10 minutes, path `/auth/github`) and redirects to GitHub. Stores nothing. |
+| `GET /auth/github/callback` | Checks the cookie's signature, age and state, has the Directory mark the state used, exchanges the code, derives the user ID, starts a session and redirects to the web app. |
+| `POST /auth/logout` | Revokes this session and clears the cookie. Succeeds without a session too. |
+| `POST /auth/sign-out-everywhere` | Revokes every session of this user. |
+| `GET /v1/me` | The user and their project index: project IDs only, a hint for listing, never consulted for access. |
+
+- **Users** are keyed by GitHub's numeric ID. `user_id` is `usr_` and 32 hex characters of HMAC-SHA-256 over it, keyed by `USER_ID_KEY`, so it survives a Directory restore. The login is display data.
+- **Sessions** last 7 days from sign-in and are never extended. The cookie is `__Host-consort_session`, `HttpOnly`, `Secure`, `SameSite=Lax`, and its value is `consort_web_` and 32 random bytes, which the secret scanner recognises. The Directory stores only its SHA-256 hash, plus a random `session_id` that tags the session's sockets.
+- **The GitHub token** stays inside `github.ts`: it reads the profile once and is dropped.
+- **Cookie requests that change state** need `Origin` set to `WEB_ORIGIN` and the header `X-Consort-Client: web`; a socket upgrade needs the `Origin`. Reads may omit `Origin`. A refusal is 403 `origin_refused`.
+- **The session epoch.** Every Worker call to the Directory carries `SESSION_EPOCH`. A higher one ends every older session; a lower one is refused with 503 `sign_in_unavailable` and logged at error level, so a rollback past an epoch raise is visible.
+- **A socket upgrade** has the Directory record `(session_id, project_id)` before it opens, at most 200 projects per session.
+- **Still to come in #19's second part:** closing a revoked session's sockets in every project it used, closing sockets at their session's expiry, and closing every web socket after an epoch raise. ADR 0002 requires these to ship with sign-in, so nothing is deployed until they land.
 
 ## Adding to it
 
 - Add a numbered migration to the end of `MIGRATIONS`. Never edit a released one.
+- Directory migrations go at the end of `DIRECTORY_MIGRATIONS` and must be additive. One that can't be must raise `meta.min_reader_version`, and its pull request must say that rolling back past it disables sign-in.
 - Register handlers in `src/mutations/production.ts`. `createRegistry` refuses a handler for a command with an ownership rule but no `authorize`, one that non-human principals may send but that declares no `scope`, and one that cannot check a version its command requires.
 
 ## Tests

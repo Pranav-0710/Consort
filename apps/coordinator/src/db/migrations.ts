@@ -195,28 +195,34 @@ export function schemaVersion(sql: SqlPort): number {
  * Applies every pending migration in order. Returns `failed` instead of throwing, with the
  * schema left at the last migration that committed.
  */
+export interface MigrationOptions {
+  /**
+   * Whether this build can still serve a schema newer than it knows. Projects never can. The
+   * Directory can when its stored `min_reader_version` is at most this build's version, because
+   * its migrations are additive (ADR 0002, "Migrations").
+   */
+  readonly readsNewer?: (sql: SqlPort, known: number) => boolean;
+}
+
 export function applyMigrations(
   storage: StoragePort,
   migrations: readonly Migration[] = MIGRATIONS,
   now: () => string = () => new Date().toISOString(),
+  options: MigrationOptions = {},
 ): MigrationState {
   const problem = checkList(migrations);
   if (problem !== undefined)
     return { status: 'failed', version: schemaVersion(storage.sql), reason: problem };
   const known = migrations.length;
   let version = schemaVersion(storage.sql);
-  if (version > known) {
-    return {
-      status: 'failed',
-      version,
-      reason: `storage is at schema ${version}, this build knows ${known}`,
-    };
-  }
   // A released migration that was renamed or reordered means this build and the stored schema
   // disagree about history: refuse rather than guess.
   if (version > 0) {
     const stored = storage.sql
-      .exec<{ version: number; name: string }>('SELECT version, name FROM schema_migrations ORDER BY version')
+      .exec<{ version: number; name: string }>(
+        'SELECT version, name FROM schema_migrations WHERE version <= ? ORDER BY version',
+        known,
+      )
       .toArray();
     const mismatch = stored.find((row) => migrations[row.version - 1]?.name !== row.name);
     if (mismatch !== undefined) {
@@ -226,6 +232,14 @@ export function applyMigrations(
         reason: `stored migration ${mismatch.version} does not match this build`,
       };
     }
+  }
+  if (version > known) {
+    if (options.readsNewer?.(storage.sql, known) === true) return { status: 'ready', version, applied: [] };
+    return {
+      status: 'failed',
+      version,
+      reason: `storage is at schema ${version}, this build knows ${known}`,
+    };
   }
   const applied: number[] = [];
   for (const migration of migrations) {

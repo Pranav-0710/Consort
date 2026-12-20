@@ -24,6 +24,18 @@ export type SecretKind =
  */
 export const PLATFORM_CREDENTIAL_PREFIX = 'consort_';
 
+/** Kinds of platform credential issued so far. `web` is a browser session's cookie (#19). */
+export type PlatformCredentialKind = 'web';
+
+/**
+ * A platform credential: the prefix, its kind, then the secret, which must be at least 20
+ * base64url characters so the `platform_credential` pattern below recognises it.
+ */
+export function platformCredential(kind: PlatformCredentialKind, secret: string): string {
+  if (!/^[A-Za-z0-9_-]{20,}$/.test(secret)) throw new TypeError('platform credential secret is too short');
+  return `${PLATFORM_CREDENTIAL_PREFIX}${kind}_${secret}`;
+}
+
 // Each pattern starts with a distinctive prefix and needs a minimum length, to keep ordinary
 // prose (`sk-learn`, `ghp` in a word) from matching. Prefixes distinctive enough on their own
 // match anywhere, so `TOKEN_ghp_…` and `xghp_…` are found; the short `sk-` and `AKIA` prefixes

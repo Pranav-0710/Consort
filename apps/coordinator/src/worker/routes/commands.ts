@@ -80,6 +80,10 @@ async function call<T>(
 }
 
 const STATUS: Partial<Record<ErrorCode, number>> = {
+  unauthenticated: 401,
+  origin_refused: 403,
+  sign_in_unavailable: 503,
+  account_deleting: 403,
   payload_too_large: 413,
   project_not_found: 404,
   project_unavailable: 503,

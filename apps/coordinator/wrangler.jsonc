@@ -1,12 +1,33 @@
-// Coordinator Worker and its per-project Durable Object (issue #10).
-// No routes or custom domains are configured: nothing is deployed until sign-in (#19) exists.
+// Coordinator Worker, its per-project Durable Object (issue #10) and the Directory (ADR 0002, #19).
+// No routes or custom domains are configured: nothing is deployed until sign-in's socket closing
+// (#19, part 2) lands, because ADR 0002 requires the two to ship together.
+//
+// Secrets, set with `wrangler secret put`, never committed. The Worker refuses to authenticate
+// anyone if one is missing or malformed:
+//   SESSION_EPOCH         positive integer, only ever raised (ADR 0002, "Session epoch")
+//   USER_ID_KEY           32+ characters, set once and never rotated (ADR 0002, "User IDs")
+//   OAUTH_STATE_KEY       32+ characters, signs the OAuth state cookie
+//   GITHUB_CLIENT_ID      the GitHub OAuth app's client ID
+//   GITHUB_CLIENT_SECRET  the GitHub OAuth app's client secret
+// Variable: WEB_ORIGIN, the web app's https origin, set per environment by the deploy (#18).
 {
   "name": "consort-coordinator",
   "main": "src/index.ts",
   "compatibility_date": "2026-07-01",
   "workers_dev": false,
   "durable_objects": {
-    "bindings": [{ "name": "PROJECT_COORDINATOR", "class_name": "ProjectCoordinator" }],
+    "bindings": [
+      { "name": "PROJECT_COORDINATOR", "class_name": "ProjectCoordinator" },
+      { "name": "DIRECTORY", "class_name": "Directory" },
+    ],
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["ProjectCoordinator"] }],
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["ProjectCoordinator"] },
+    { "tag": "v2", "new_sqlite_classes": ["Directory"] },
+  ],
+  // Per client, on both OAuth routes, before they reach the Directory (ADR 0002, "OAuth state").
+  // Provisional: #69's load tests set the real figure. The namespace ID is unique per account.
+  "ratelimits": [
+    { "name": "AUTH_RATE_LIMITER", "namespace_id": "1901", "simple": { "limit": 20, "period": 60 } },
+  ],
 }
