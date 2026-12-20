@@ -2,6 +2,13 @@
 // and show the default message, or their own, to people. Messages never echo submitted content.
 
 export const ERROR_MESSAGES = {
+  // Raised by the Worker before anything reaches a project (#19).
+  unauthenticated: 'You are not signed in, or your session has ended. Sign in again.',
+  origin_refused:
+    'This request did not come from the Consort web app, so it was refused. Nothing was changed.',
+  sign_in_unavailable: 'Sign-in is temporarily unavailable. Nothing was changed. Try again later.',
+  account_deleting: 'This account is being deleted, so it cannot sign in.',
+
   // Raised by validateCommand.
   malformed_json: 'The command is not valid JSON.',
   unsupported_protocol_version:

@@ -10,6 +10,7 @@ import {
   frameRoomText,
   isUntrustedLink,
   normalizeText,
+  platformCredential,
   redactSecrets,
   ROOM_TEXT_HEADER,
   sanitizePayload,
@@ -177,6 +178,14 @@ describe('credentials in payloads are refused', () => {
     ] as const) {
       expect(findSecret(text), text.slice(0, 12)).toBe(kind);
     }
+  });
+
+  it('a web session cookie, as #19 issues it, is recognised as a platform credential', () => {
+    // 32 random bytes in base64url, the length the Worker issues.
+    const cookie = platformCredential('web', 'Zm9vYmFyYmF6cXV4cXV1eGNvcmdlZ3JhdWx0Z2FycGx5');
+    expect(cookie.startsWith('consort_web_')).toBe(true);
+    expect(findSecret(`my cookie is ${cookie}`)).toBe('platform_credential');
+    expect(() => platformCredential('web', 'short')).toThrow(TypeError);
   });
 
   it('ordinary prose that only resembles a credential is accepted', () => {

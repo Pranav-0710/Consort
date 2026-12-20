@@ -24,7 +24,7 @@ import {
   type WindowResult,
 } from './core.js';
 
-function storagePort(storage: DurableObjectStorage): StoragePort {
+export function storagePort(storage: DurableObjectStorage): StoragePort {
   return {
     sql: storage.sql,
     transactionSync: (fn) => storage.transactionSync(fn),
@@ -35,7 +35,7 @@ function storagePort(storage: DurableObjectStorage): StoragePort {
  * The object's one alarm. Setting it is a storage write, so it commits like one. A failed write
  * calls `onFailure`, so the core forgets the value it thought it set and writes it again.
  */
-function alarmPort(storage: DurableObjectStorage, onFailure: () => void): AlarmPort {
+export function alarmPort(storage: DurableObjectStorage, onFailure: () => void): AlarmPort {
   const failed = (error: unknown) => {
     console.error('alarm update failed', error instanceof Error ? error.name : 'unknown');
     onFailure();
