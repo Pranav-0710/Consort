@@ -1,7 +1,8 @@
 // Sign-in (#19): GitHub OAuth, web sessions, logout, /v1/me and the cookie authenticator.
-// GitHub is a fake (support/directory.ts); the Directory runs on Node's SQLite.
+// GitHub is a fake (support/directory.ts), except where a test needs the real port over a mocked
+// `fetch`; github.test.ts covers that port. The Directory runs on Node's SQLite.
 import { ERROR_MESSAGES, findSecret } from '@consort/protocol';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { CLIENT_HEADER, sessionAuthenticator } from '../src/auth/authenticator.js';
 import { SESSION_COOKIE, STATE_COOKIE, newOAuthState, stateCookie } from '../src/auth/cookies.js';
@@ -19,6 +20,8 @@ import {
   cookieValue,
   directory,
   fakeGitHub,
+  GITHUB_TOKEN,
+  mockedGitHub,
   setCookies,
   T0,
   WORKER,
@@ -219,24 +222,54 @@ describe('GitHub OAuth', () => {
   });
 
   it('no GitHub token is persisted or logged (E08)', async () => {
-    const { deps, dir, github } = world();
-    await signIn(deps, 'alice');
-    await signIn(deps, 'blair');
-    expect(github.tokens).toHaveLength(2);
-    const stored = dir.storage.db
-      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
-      .all()
-      .flatMap(({ name }) => dir.storage.db.prepare(`SELECT * FROM "${name as string}"`).all())
-      .map((row) => JSON.stringify(row))
-      .join('\n');
-    const logged = deps.lines.join('\n');
-    for (const token of github.tokens) {
-      expect(stored).not.toContain(token);
-      expect(logged).not.toContain(token);
+    // The real GitHub port, so the token passes through the code that must drop it. The failing
+    // profile reads put the token in an error and in a body, where careless handling would leak it.
+    const scenarios: Array<[string, Parameters<typeof mockedGitHub>[0], number]> = [
+      ['signed in', {}, 302],
+      ['profile refused', { user: () => new Response(GITHUB_TOKEN, { status: 401 }) }, 401],
+      [
+        'profile read throws',
+        {
+          user: () => {
+            throw new Error(`failed with ${GITHUB_TOKEN}`);
+          },
+        },
+        401,
+      ],
+    ];
+    const consoleLines: string[] = [];
+    for (const method of ['log', 'info', 'warn', 'error', 'debug'] as const) {
+      vi.spyOn(console, method).mockImplementation((...args: unknown[]) => {
+        consoleLines.push(args.map(String).join(' '));
+      });
     }
-    // Nor the session cookie itself: only its hash is stored.
-    expect(stored).not.toContain('consort_web_');
-    expect(logged).not.toContain('consort_web_');
+    try {
+      for (const [name, answers, status] of scenarios) {
+        const dir = directory();
+        const github = mockedGitHub(answers);
+        const deps = authDeps({ directory: dir.stub, github: github.port, now: () => T0 });
+        const { response } = await signIn(deps, 'code');
+        expect(response.status, name).toBe(status);
+        // The token really was in play: GitHub received it on the profile read.
+        expect(github.requests[1]?.headers.get('authorization'), name).toBe(`Bearer ${GITHUB_TOKEN}`);
+        const stored = dir.storage.db
+          .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+          .all()
+          .flatMap((row) => dir.storage.db.prepare(`SELECT * FROM "${row['name'] as string}"`).all())
+          .map((row) => JSON.stringify(row))
+          .join('\n');
+        const logged = [...deps.lines, ...consoleLines].join('\n');
+        const answered = JSON.stringify([...response.headers]) + (await response.text());
+        for (const [where, text] of Object.entries({ stored, logged, answered })) {
+          expect(text, `${name}: ${where}`).not.toContain(GITHUB_TOKEN);
+        }
+        // Nor the session cookie itself: only its hash is stored.
+        expect(stored, name).not.toContain('consort_web_');
+        expect(logged, name).not.toContain('consort_web_');
+      }
+    } finally {
+      vi.restoreAllMocks();
+    }
   });
 
   it('a renamed login maps to the same user', async () => {

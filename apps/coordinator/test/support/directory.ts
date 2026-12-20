@@ -1,7 +1,7 @@
 // Sign-in fixtures (#19): a Directory on Node's SQLite, a fake GitHub and the Worker's auth deps.
 // Nothing here talks to GitHub or Cloudflare.
 import { DirectoryCore } from '../../src/directory/core.js';
-import type { GitHubPort, GitHubProfile } from '../../src/auth/github.js';
+import { githubOAuth, type GitHubPort, type GitHubProfile } from '../../src/auth/github.js';
 import type { AuthConfig, AuthDeps, DirectoryStub } from '../../src/auth/session.js';
 import { createLogger } from '../../src/log/log.js';
 
@@ -43,24 +43,47 @@ export function directory(options: { storage?: TestStorage; now?: () => number }
   return { storage, core, stub, alarms };
 }
 
-/**
- * A GitHub that answers each code with the profile mapped to it, and records every token it
- * issued, so tests can search storage and logs for them.
- */
+/** A GitHub that answers each code with the profile mapped to it. */
 export function fakeGitHub(profiles: Record<string, GitHubProfile> = {}) {
-  const tokens: string[] = [];
   const exchanges: Array<{ code: string; verifier: string }> = [];
   const port: GitHubPort = {
     authorizeUrl: ({ state, challenge, redirect_uri }) =>
       `https://github.test/authorize?state=${state}&code_challenge=${challenge}&redirect_uri=${encodeURIComponent(redirect_uri)}`,
     identify: ({ code, verifier }) => {
       exchanges.push({ code, verifier });
-      const profile = profiles[code];
-      if (profile !== undefined) tokens.push(['gho', 'faketoken', code.padEnd(36, 'x')].join('_'));
-      return Promise.resolve(profile);
+      return Promise.resolve(profiles[code]);
     },
   };
-  return { port, tokens, exchanges, profiles };
+  return { port, exchanges, profiles };
+}
+
+export const CLIENT = { client_id: 'test-client-id', client_secret: 'test-client-secret' };
+
+/** Token-shaped, and built at runtime so the secret scan finds no literal. */
+export const GITHUB_TOKEN = ['gho', 'Ab3'.repeat(12)].join('_');
+
+/** An answer to one of the two requests, or a function that fails as the network would. */
+type Answer = () => Response;
+
+/**
+ * The real GitHub port over a mocked `fetch`, recording every request it sends. By default the
+ * exchange returns GITHUB_TOKEN and the profile read returns Alice's account.
+ */
+export function mockedGitHub(answers: { token?: Answer; user?: Answer } = {}) {
+  const requests: Request[] = [];
+  const send = (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const request = new Request(input, init);
+    requests.push(request);
+    const answer =
+      request.url === 'https://github.com/login/oauth/access_token'
+        ? (answers.token ?? (() => Response.json({ access_token: GITHUB_TOKEN, token_type: 'bearer' })))
+        : request.url === 'https://api.github.com/user'
+          ? (answers.user ?? (() => Response.json({ id: 1001, login: 'alice', email: 'a@example.test' })))
+          : undefined;
+    if (answer === undefined) return Promise.reject(new Error(`unexpected request to ${request.url}`));
+    return Promise.resolve().then(answer);
+  };
+  return { port: githubOAuth({ ...CLIENT, fetch: send as typeof fetch }), requests };
 }
 
 export function authDeps(
