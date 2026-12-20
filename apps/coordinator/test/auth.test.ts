@@ -63,9 +63,9 @@ async function signIn(deps: AuthDeps, code: string) {
   return { response, token: cookieValue(response, SESSION_COOKIE) };
 }
 
-function world(options: { now?: () => number } = {}) {
+function world(options: { now?: () => number; directoryNow?: () => number } = {}) {
   const now = options.now ?? (() => T0);
-  const dir = directory({ now });
+  const dir = directory({ now: options.directoryNow ?? now });
   const github = fakeGitHub({ alice: ALICE_GH, blair: BLAIR_GH, alice2: ALICE_GH });
   const deps = authDeps({ directory: dir.stub, github: github.port, now });
   return { dir, github, deps };
@@ -119,6 +119,21 @@ describe('GitHub OAuth', () => {
     expect(findSecret(`cookie: ${token!}`)).toBe('platform_credential');
     // The state cookie is cleared.
     expect(setCookies(response).find((c) => c.startsWith(`${STATE_COOKIE}=`))).toContain('Max-Age=0');
+  });
+
+  it.each([
+    ['ahead of', 5],
+    ['ahead of', 30_000],
+    ['behind', -30_000],
+  ])("sign-in works with the Worker's clock %s the Directory's (%i ms)", async (_, skew) => {
+    const { deps } = world({ now: () => T0 + skew, directoryNow: () => T0 });
+    const { response, token } = await signIn(deps, 'alice');
+    expect(response.status).toBe(302);
+    // The expiry is the Directory's, so it is 7 days by the clock that checks it.
+    const me = await handleAuth(get('/v1/me', fromWeb(token!)), deps);
+    expect(await me.json()).toMatchObject({
+      session: { expires_at: new Date(T0 + SESSION_LIFETIME_MS).toISOString() },
+    });
   });
 
   it('a forged, expired, missing or mismatched OAuth state cookie is rejected and creates no session', async () => {

@@ -72,7 +72,6 @@ export interface SignInInput {
   readonly login: string;
   readonly session_hash: string;
   readonly session_id: string;
-  readonly expires_at: number;
 }
 
 export interface SessionInput {
@@ -149,7 +148,8 @@ export class DirectoryCore {
 
   /**
    * Records the user, keyed by GitHub's numeric ID, and creates a session for them. The login is
-   * refreshed: it is display data, and another account may hold an old one.
+   * refreshed: it is display data, and another account may hold an old one. The session's expiry is
+   * set here, from the clock that later checks it, so the Worker's clock need not agree.
    */
   signIn(input: SignInInput): DirectoryResult<{ user: DirectoryUser }> {
     const now = this.#now();
@@ -159,10 +159,7 @@ export class DirectoryCore {
       input.github_id < 1 ||
       !LOGIN.test(input.login) ||
       !SHA256_HEX.test(input.session_hash) ||
-      !SESSION_ID.test(input.session_id) ||
-      !Number.isSafeInteger(input.expires_at) ||
-      input.expires_at <= now ||
-      input.expires_at > now + SESSION_LIFETIME_MS
+      !SESSION_ID.test(input.session_id)
     ) {
       return refuse('invalid_input');
     }
@@ -204,7 +201,7 @@ export class DirectoryCore {
         input.user_id,
         input.epoch,
         now,
-        input.expires_at,
+        now + SESSION_LIFETIME_MS,
       );
       return { ok: true, user: { user_id: input.user_id, login: input.login } };
     });
