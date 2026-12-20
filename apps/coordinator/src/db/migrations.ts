@@ -178,6 +178,26 @@ export const MIGRATIONS: readonly Migration[] = [
       )`,
     ],
   },
+  {
+    version: 5,
+    name: 'web_sessions',
+    statements: [
+      // Sessions and credentials that ended before they expired (#19, ADR 0002). An upgrade
+      // naming one is refused. Times here are integer milliseconds, as the Directory sends them.
+      // A row is removed once `until` passes, when the session could no longer authenticate.
+      `CREATE TABLE revoked_credentials (
+        credential TEXT PRIMARY KEY,
+        until INTEGER NOT NULL
+      )`,
+      'CREATE INDEX revoked_credentials_by_until ON revoked_credentials (until)',
+      // One row. An upgrade from a session older than this epoch is refused. Never lowered.
+      `CREATE TABLE web_sessions (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        min_web_epoch INTEGER NOT NULL DEFAULT 0 CHECK (min_web_epoch >= 0)
+      )`,
+      'INSERT INTO web_sessions (id) VALUES (1)',
+    ],
+  },
 ];
 
 export type MigrationState =

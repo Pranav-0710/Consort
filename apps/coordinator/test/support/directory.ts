@@ -91,7 +91,7 @@ export function authDeps(
 ): AuthDeps & { lines: string[] } {
   const lines = overrides.lines ?? [];
   return {
-    config: CONFIG,
+    config: overrides.config ?? CONFIG,
     directory: overrides.directory ?? directory().stub,
     github: overrides.github ?? fakeGitHub().port,
     rateLimit: overrides.rateLimit ?? (() => Promise.resolve(true)),

@@ -38,7 +38,7 @@ import {
   setup,
   WEB_ORIGIN,
 } from './support/harness.js';
-import { ack, connect, hello, testHost, type TestSocket } from './support/sockets.js';
+import { ack, connect, hello, identityOf, SESSION, testHost, type TestSocket } from './support/sockets.js';
 
 const PACKAGE_A = formatId('package', 'packageAAA01');
 const PACKAGE_B = formatId('package', 'packageBBB02');
@@ -335,7 +335,7 @@ describe('snapshots', () => {
     ] as const) {
       expect(w.core.snapshot(principal)).toMatchObject({ ok: false, error: { code } });
       expect(w.core.replay(principal, cursor)).toMatchObject({ ok: false, error: { code } });
-      expect(w.core.openSocket({ principal, credential: 'c' })).toMatchObject({ ok: false, error: { code } });
+      expect(w.core.openSocket(identityOf(principal, 'c'))).toMatchObject({ ok: false, error: { code } });
     }
   });
 });
@@ -491,21 +491,21 @@ describe('web subscriptions', () => {
     const w = world({ replay: { maxSocketsPerCredential: 2, maxSocketsPerUser: 3 } });
     w.subscribe(alice, undefined, 'session-1');
     w.subscribe(alice, undefined, 'session-1');
-    expect(w.core.openSocket({ principal: alice, credential: 'session-1' })).toMatchObject({
+    expect(w.core.openSocket(identityOf(alice, 'session-1'))).toMatchObject({
       ok: false,
       error: { code: 'limit_exceeded', field: 'sockets_per_session', limit: 2 },
     });
     w.subscribe(alice, undefined, 'session-2');
-    expect(w.core.openSocket({ principal: alice, credential: 'session-3' })).toMatchObject({
+    expect(w.core.openSocket(identityOf(alice, 'session-3'))).toMatchObject({
       ok: false,
       error: { code: 'limit_exceeded', field: 'sockets_per_user', limit: 3 },
     });
     // Another member is not affected, and a closed socket frees its place.
-    expect(w.core.openSocket({ principal: blair, credential: 'session-9' }).ok).toBe(true);
+    expect(w.core.openSocket(identityOf(blair, 'session-9')).ok).toBe(true);
     const first = w.host.list[0]!;
     first.close();
     w.core.socketClosed(first);
-    expect(w.core.openSocket({ principal: alice, credential: 'session-3' }).ok).toBe(true);
+    expect(w.core.openSocket(identityOf(alice, 'session-3')).ok).toBe(true);
   });
 
   it('a socket that never says hello is closed after the timeout and stops counting against the limit', () => {
@@ -518,11 +518,11 @@ describe('web subscriptions', () => {
     now += 20_000;
     w.create();
     expect(silent.closed).toBeUndefined();
-    expect(w.core.openSocket({ principal: alice, credential: 'session-1' }).ok).toBe(false);
+    expect(w.core.openSocket(identityOf(alice, 'session-1')).ok).toBe(false);
 
     now += 20_000;
     // Opening another socket sweeps it, so the new one fits.
-    expect(w.core.openSocket({ principal: alice, credential: 'session-1' }).ok).toBe(true);
+    expect(w.core.openSocket(identityOf(alice, 'session-1')).ok).toBe(true);
     expect(silent.closed?.code).toBe(CLOSE_CODES.expired);
     expect(silent.last()).toMatchObject({ kind: 'closing', reason: 'expired', code: 'limit_exceeded' });
 
@@ -796,7 +796,12 @@ describe('read routes', () => {
     const deps: RouterDeps = {
       allowedOrigins: [WEB_ORIGIN],
       authenticate: () => Promise.resolve(principal),
-      credentialOf: () => Promise.resolve(credential),
+      credentialOf: () =>
+        Promise.resolve(
+          credential === null
+            ? null
+            : { credential, ...(principal?.kind === 'human' ? { session: SESSION } : {}) },
+        ),
       coordinatorFor: () => stub,
     };
     const get = (path: string, headers: Record<string, string> = {}, d = deps) =>
@@ -864,7 +869,7 @@ describe('read routes', () => {
     const [sent] = r.upgrades;
     expect(Object.fromEntries(sent!.headers)).toEqual({
       upgrade: 'websocket',
-      [IDENTITY_HEADER]: JSON.stringify({ principal: alice, credential: 'session-1' }),
+      [IDENTITY_HEADER]: JSON.stringify(identityOf(alice, 'session-1')),
     });
   });
 

@@ -513,7 +513,11 @@ describe('the cookie authenticator on project routes', () => {
     };
     expect(row.project_id).toBe(PROJECT);
     const identity = JSON.parse(sockets[0]!.headers.get('x-consort-socket-identity')!) as unknown;
-    expect(identity).toEqual({ principal: person, credential: row.session_id });
+    expect(identity).toEqual({
+      principal: person,
+      credential: row.session_id,
+      session: { expires_at: T0 + SESSION_LIFETIME_MS, epoch: 1 },
+    });
     // The credential is the public session ID, never the cookie or its hash.
     expect(row.session_id).toMatch(/^[A-Za-z0-9_-]{22}$/);
     expect(row.session_id).not.toBe(await sha256Hex(token));

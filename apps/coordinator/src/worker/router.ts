@@ -10,6 +10,7 @@ import { isId, protocolError, type ProtocolError } from '@consort/protocol';
 import type { ApplyResult, ReadResult, ReceiptResult, WindowResult } from '../do/core.js';
 import type { Principal } from '../mutations/principal.js';
 import type { Replay, Snapshot } from '../replay/replay.js';
+import type { SocketIdentity } from '../ws/sockets.js';
 
 import { errorResponse, getReceipt, postCommand, postCommandWindow } from './routes/commands.js';
 import { getEvents } from './routes/events.js';
@@ -38,6 +39,9 @@ export interface AuthRefusal {
   readonly refused: ProtocolError;
 }
 
+/** What a socket remembers about how it was authenticated. */
+export type SocketCredential = Omit<SocketIdentity, 'principal'>;
+
 export interface RouterDeps {
   /**
    * Derives the principal from the session or credential. Null means no credential, or one that
@@ -45,10 +49,10 @@ export interface RouterDeps {
    */
   authenticate(request: Request, target: AuthTarget): Promise<Principal | AuthRefusal | null>;
   /**
-   * The ID of the session or credential behind an authenticated request, so a socket can be
-   * closed when it is revoked (#19, #21). Without one, no socket opens.
+   * The session or credential behind an authenticated request, so a socket can be closed when it
+   * is revoked or expires (#19, #21). Without one, no socket opens.
    */
-  credentialOf?(request: Request, principal: Principal): Promise<string | null>;
+  credentialOf?(request: Request, principal: Principal): Promise<SocketCredential | null>;
   coordinatorFor(projectId: string): CoordinatorStub;
   /**
    * The web app's origins, such as `https://consort.example`. Browsers send cookies on
@@ -130,7 +134,7 @@ export async function handleRequest(request: Request, deps: RouterDeps): Promise
     case 'ws': {
       const credential = (await deps.credentialOf?.(request, principal)) ?? null;
       if (credential === null) return errorResponse(protocolError('unauthenticated'));
-      return openSocket(stub, found.route.endpoint, { principal, credential });
+      return openSocket(stub, found.route.endpoint, { principal, ...credential });
     }
   }
 }

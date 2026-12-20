@@ -17,6 +17,7 @@ import { isId } from '@consort/protocol';
 import { applyMigrations, type MigrationState } from '../db/migrations.js';
 import { first, type StoragePort } from '../db/sql.js';
 import { NO_ALARM, type AlarmPort } from '../outbox/ports.js';
+import type { WebClosure } from '../ws/sessions.js';
 
 import { DIRECTORY_MIGRATIONS, directoryReadsNewer } from './schema.js';
 
@@ -26,6 +27,10 @@ export const SESSION_LIFETIME_MS = 7 * 24 * 60 * 60 * 1000;
 export const MAX_SESSION_PROJECTS = 200;
 /** How long a used OAuth state is remembered: the state cookie's own lifetime. */
 export const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
+
+/** The wait after a closure's first failed attempt. It doubles each time, up to the maximum. */
+export const CLOSE_RETRY_MS = 5_000;
+export const CLOSE_RETRY_MAX_MS = 15 * 60 * 1000;
 
 const USER_ID = /^usr_[0-9a-f]{32}$/;
 const SESSION_ID = /^[A-Za-z0-9_-]{22}$/;
@@ -78,6 +83,16 @@ export interface SignInInput {
 export interface SessionInput {
   readonly epoch: number;
   readonly session_hash: string;
+}
+
+/** A closure to deliver to one project, already counted as attempted. */
+export interface CloseJob {
+  readonly project_id: string;
+  readonly closure: WebClosure;
+  /** Attempts so far, this one included. */
+  readonly attempt: number;
+  /** When the logout or epoch raise behind it happened. */
+  readonly queued_at: number;
 }
 
 export interface DirectoryOptions {
@@ -264,6 +279,7 @@ export class DirectoryCore {
         this.#now(),
         input.session_hash,
       );
+      this.#queueCloses(session.session_id, session.expires_at);
       return { ok: true, revoked: true };
     });
   }
@@ -275,14 +291,18 @@ export class DirectoryCore {
       const session = this.#liveSession(input.session_hash);
       if (session === undefined) return refuse('unauthenticated');
       const now = this.#now();
-      const revoked = this.#storage.sql.exec(
-        `UPDATE sessions SET revoked_at = ?, revoked_reason = 'sign_out_everywhere'
-         WHERE user_id = ? AND revoked_at IS NULL AND expires_at > ?`,
-        now,
-        session.user_id,
-        now,
-      ).rowsWritten;
-      return { ok: true, revoked };
+      const revoked = this.#storage.sql
+        .exec<{ session_id: string; expires_at: number }>(
+          `UPDATE sessions SET revoked_at = ?, revoked_reason = 'sign_out_everywhere'
+           WHERE user_id = ? AND revoked_at IS NULL AND expires_at > ?
+           RETURNING session_id, expires_at`,
+          now,
+          session.user_id,
+          now,
+        )
+        .toArray();
+      for (const row of revoked) this.#queueCloses(row.session_id, row.expires_at);
+      return { ok: true, revoked: revoked.length };
     });
   }
 
@@ -315,8 +335,178 @@ export class DirectoryCore {
   }
 
   /**
-   * The alarm: forgets used OAuth states once their cookies have expired, and socket records of
-   * sessions that can no longer authenticate. Session rows are kept, revoked or expired, for the
+   * Moves a revoked session's socket records to the closures outbox, due now. Runs in the
+   * transaction that revoked it, so a session is never revoked without its closures queued.
+   */
+  #queueCloses(sessionId: string, expiresAt: number): void {
+    const now = this.#now();
+    const sql = this.#storage.sql;
+    const moved = sql
+      .exec<{
+        project_id: string;
+      }>('DELETE FROM session_projects WHERE session_id = ? RETURNING project_id', sessionId)
+      .toArray();
+    for (const { project_id } of moved) {
+      sql.exec(
+        `INSERT INTO socket_closes (session_id, project_id, expires_at, next_attempt_at, created_at)
+         VALUES (?, ?, ?, ?, ?)`,
+        sessionId,
+        project_id,
+        expiresAt,
+        now,
+        now,
+      );
+    }
+    if (moved.length > 0) this.#wake(now);
+  }
+
+  /**
+   * Takes up to `limit` due closures and counts an attempt on each, so one that fails, or whose
+   * run dies part-way, is retried after a growing delay. `closed` removes one that succeeded.
+   * Logouts come first, then earlier failures of an epoch raise, then the raise's walk.
+   */
+  claimCloses(limit: number): CloseJob[] {
+    if (this.#state.status !== 'ready') return [];
+    const jobs = this.#storage.transactionSync(() => {
+      const claimed = this.#claimSessionCloses(limit);
+      this.#walkEpoch(limit - claimed.length);
+      return [...claimed, ...this.#claimEpochCloses(limit - claimed.length)];
+    });
+    // Before the calls are made, so if this run dies the next one is already set.
+    this.rearm();
+    return jobs;
+  }
+
+  /** Sets the alarm afresh from what is stored. */
+  rearm(): void {
+    if (this.#state.status !== 'ready') return;
+    this.#alarmAt = undefined;
+    this.#reschedule();
+  }
+
+  /** The project confirmed this closure. */
+  closed(job: CloseJob): void {
+    const { closure } = job;
+    if ('kind' in closure) {
+      // Not if the epoch was raised again meanwhile: that raise's closure is still to come.
+      this.#storage.sql.exec(
+        'DELETE FROM project_epoch_closes WHERE project_id = ? AND epoch = ?',
+        job.project_id,
+        closure.below_epoch,
+      );
+    } else {
+      this.#storage.sql.exec(
+        'DELETE FROM socket_closes WHERE session_id = ? AND project_id = ?',
+        closure.credential,
+        job.project_id,
+      );
+    }
+  }
+
+  #claimSessionCloses(limit: number): CloseJob[] {
+    const now = this.#now();
+    const sql = this.#storage.sql;
+    const rows = sql
+      .exec<{
+        session_id: string;
+        project_id: string;
+        expires_at: number;
+        attempts: number;
+        created_at: number;
+      }>(
+        `SELECT session_id, project_id, expires_at, attempts, created_at FROM socket_closes
+         WHERE next_attempt_at <= ? ORDER BY next_attempt_at, session_id, project_id LIMIT ?`,
+        now,
+        limit,
+      )
+      .toArray();
+    return rows.map((row) => {
+      const attempt = row.attempts + 1;
+      sql.exec(
+        'UPDATE socket_closes SET attempts = ?, next_attempt_at = ? WHERE session_id = ? AND project_id = ?',
+        attempt,
+        now + retryDelay(attempt),
+        row.session_id,
+        row.project_id,
+      );
+      return {
+        project_id: row.project_id,
+        closure: { credential: row.session_id, until: row.expires_at },
+        attempt,
+        queued_at: row.created_at,
+      };
+    });
+  }
+
+  /** Queues the next `limit` projects of an epoch raise's walk. The last page ends it. */
+  #walkEpoch(limit: number): void {
+    if (limit <= 0) return;
+    const now = this.#now();
+    const sql = this.#storage.sql;
+    const walk = first(
+      sql.exec<{ epoch: number; next_project_id: string; raised_at: number }>(
+        'SELECT epoch, next_project_id, raised_at FROM epoch_closes ORDER BY epoch DESC LIMIT 1',
+      ),
+    );
+    if (walk === undefined) return;
+    const page = sql
+      .exec<{ project_id: string }>(
+        'SELECT project_id FROM projects WHERE project_id > ? ORDER BY project_id LIMIT ?',
+        walk.next_project_id,
+        limit,
+      )
+      .toArray();
+    for (const { project_id } of page) {
+      sql.exec(
+        `INSERT OR REPLACE INTO project_epoch_closes
+           (project_id, epoch, expires_at, next_attempt_at, created_at)
+         VALUES (?, ?, ?, ?, ?)`,
+        project_id,
+        walk.epoch,
+        walk.raised_at + SESSION_LIFETIME_MS,
+        now,
+        walk.raised_at,
+      );
+    }
+    const last = page.at(-1);
+    if (last === undefined || page.length < limit) sql.exec('DELETE FROM epoch_closes');
+    else {
+      sql.exec('UPDATE epoch_closes SET next_project_id = ? WHERE epoch = ?', last.project_id, walk.epoch);
+    }
+  }
+
+  #claimEpochCloses(limit: number): CloseJob[] {
+    const now = this.#now();
+    const sql = this.#storage.sql;
+    const rows = sql
+      .exec<{ project_id: string; epoch: number; attempts: number; created_at: number }>(
+        `SELECT project_id, epoch, attempts, created_at FROM project_epoch_closes
+         WHERE next_attempt_at <= ? ORDER BY next_attempt_at, project_id LIMIT ?`,
+        now,
+        limit,
+      )
+      .toArray();
+    return rows.map((row) => {
+      const attempt = row.attempts + 1;
+      sql.exec(
+        'UPDATE project_epoch_closes SET attempts = ?, next_attempt_at = ? WHERE project_id = ?',
+        attempt,
+        now + retryDelay(attempt),
+        row.project_id,
+      );
+      return {
+        project_id: row.project_id,
+        closure: { kind: 'web', below_epoch: row.epoch },
+        attempt,
+        queued_at: row.created_at,
+      };
+    });
+  }
+
+  /**
+   * Part of the alarm (closer.ts): forgets used OAuth states once their cookies have expired,
+   * socket records of sessions that can no longer authenticate, and closures whose sessions have
+   * expired, since each project closes those sockets itself. Session rows are kept, revoked or expired, for the
    * audit retention #69 and #73 will set.
    */
   sweep(): void {
@@ -331,9 +521,10 @@ export class DirectoryCore {
          )`,
         now,
       );
+      sql.exec('DELETE FROM socket_closes WHERE expires_at <= ?', now);
+      sql.exec('DELETE FROM project_epoch_closes WHERE expires_at <= ?', now);
     });
-    this.#alarmAt = undefined;
-    this.#reschedule();
+    this.rearm();
   }
 
   /** The runtime failed to store the alarm: forget it, so the next write sets it again. */
@@ -360,7 +551,8 @@ export class DirectoryCore {
 
   /**
    * Runs `fn` in one transaction after checking the schema and the Worker's epoch. A higher epoch
-   * is recorded first, in the same transaction, so every session from an older one is refused.
+   * is recorded first, in the same transaction, so every session from an older one is refused,
+   * and starts the walk that closes their sockets in every project.
    */
   #transaction<T extends object>(epoch: number, fn: () => DirectoryResult<T>): DirectoryResult<T> {
     if (this.#state.status !== 'ready') return refuse('unavailable');
@@ -369,9 +561,22 @@ export class DirectoryCore {
       const sql = this.#storage.sql;
       const meta = sql.exec<{ e: number }>('SELECT max_session_epoch AS e FROM meta WHERE id = 1').one();
       if (epoch < meta.e) return refuse('epoch_behind');
-      if (epoch > meta.e) sql.exec('UPDATE meta SET max_session_epoch = ? WHERE id = 1', epoch);
+      if (epoch > meta.e) this.#raiseEpoch(epoch, meta.e);
       return fn();
     });
+  }
+
+  #raiseEpoch(epoch: number, from: number): void {
+    const now = this.#now();
+    const sql = this.#storage.sql;
+    sql.exec('UPDATE meta SET max_session_epoch = ? WHERE id = 1', epoch);
+    // The first epoch this Directory sees ends no session, because none can exist yet.
+    if (from === 0) return;
+    // This raise covers every earlier one, so its walk replaces theirs.
+    sql.exec('DELETE FROM epoch_closes');
+    sql.exec('DELETE FROM project_epoch_closes');
+    sql.exec('INSERT INTO epoch_closes (epoch, raised_at) VALUES (?, ?)', epoch, now);
+    this.#wake(now);
   }
 
   /** Makes sure the alarm fires no later than `atMs`. */
@@ -381,7 +586,7 @@ export class DirectoryCore {
     this.#alarm.set(atMs);
   }
 
-  /** Sets the alarm for the earliest row the sweep will have work for, or clears it. */
+  /** Sets the alarm for the earliest row the alarm will have work for, or clears it. */
   #reschedule(): void {
     const sql = this.#storage.sql;
     const next = first(
@@ -391,6 +596,12 @@ export class DirectoryCore {
            UNION ALL
            SELECT min(s.expires_at) FROM sessions s
              WHERE s.session_id IN (SELECT session_id FROM session_projects)
+           UNION ALL
+           SELECT min(min(next_attempt_at, expires_at)) FROM socket_closes
+           UNION ALL
+           SELECT min(min(next_attempt_at, expires_at)) FROM project_epoch_closes
+           UNION ALL
+           SELECT min(raised_at) FROM epoch_closes
          )`,
       ),
     )?.at;
@@ -401,4 +612,8 @@ export class DirectoryCore {
     }
     this.#wake(next);
   }
+}
+
+function retryDelay(attempt: number): number {
+  return Math.min(CLOSE_RETRY_MAX_MS, CLOSE_RETRY_MS * 2 ** Math.min(attempt - 1, 20));
 }
