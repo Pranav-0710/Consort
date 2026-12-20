@@ -106,7 +106,6 @@ async function callback(request: Request, url: URL, deps: AuthDeps): Promise<Res
   if (profile === undefined) return refused('unauthenticated');
 
   const session = await newSession();
-  const expiresAt = now(deps) + SESSION_LIFETIME_MS;
   const signedIn = await deps.directory.signIn({
     epoch: deps.config.epoch,
     user_id: await deriveUserId(deps.config.userIdKey, profile.id),
@@ -114,7 +113,6 @@ async function callback(request: Request, url: URL, deps: AuthDeps): Promise<Res
     login: profile.login,
     session_hash: session.hash,
     session_id: session.session_id,
-    expires_at: expiresAt,
   });
   if (!signedIn.ok) return refused(refusal(signedIn.code, deps.log)?.refused.code ?? 'unauthenticated');
   deps.log.info('auth.signed_in', { user_id: signedIn.user.user_id });

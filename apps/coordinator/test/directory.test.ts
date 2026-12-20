@@ -21,7 +21,6 @@ const DAY = 24 * 60 * 60 * 1000;
 async function signInInput(
   githubId: number,
   login: string,
-  now = T0,
   epoch = 1,
 ): Promise<SignInInput & { token: string }> {
   const session = await newSession();
@@ -32,7 +31,6 @@ async function signInInput(
     login,
     session_hash: session.hash,
     session_id: session.session_id,
-    expires_at: now + SESSION_LIFETIME_MS,
     token: session.token,
   };
 }
@@ -156,16 +154,6 @@ describe('sessions', () => {
     });
   });
 
-  it('a session may not be created to last more than 7 days, or already expired', async () => {
-    const { core } = directory();
-    const input = await signInInput(1001, 'alice');
-    expect(core.signIn({ ...input, expires_at: T0 + SESSION_LIFETIME_MS + 1 })).toEqual({
-      ok: false,
-      code: 'invalid_input',
-    });
-    expect(core.signIn({ ...input, expires_at: T0 })).toEqual({ ok: false, code: 'invalid_input' });
-  });
-
   it('logging out twice, or with an unknown session, succeeds and revokes nothing more', async () => {
     const { core } = directory();
     const input = await signInInput(1001, 'alice');
@@ -208,7 +196,7 @@ describe('session epoch', () => {
       ok: false,
       code: 'unauthenticated',
     });
-    const fresh = await signInInput(1001, 'alice', T0, 2);
+    const fresh = await signInInput(1001, 'alice', 2);
     expect(core.signIn(fresh)).toMatchObject({ ok: true });
     expect(core.authenticate({ epoch: 2, session_hash: fresh.session_hash })).toMatchObject({
       ok: true,
@@ -218,14 +206,14 @@ describe('session epoch', () => {
 
   it("a Worker whose epoch is lower than the Directory's highest seen is refused", async () => {
     const { core, storage } = directory();
-    const input = await signInInput(1001, 'alice', T0, 3);
+    const input = await signInInput(1001, 'alice', 3);
     core.signIn(input);
     const before = snapshot(storage.db);
     expect(core.authenticate({ epoch: 2, session_hash: input.session_hash })).toEqual({
       ok: false,
       code: 'epoch_behind',
     });
-    expect(core.signIn(await signInInput(2002, 'blair', T0, 2))).toEqual({ ok: false, code: 'epoch_behind' });
+    expect(core.signIn(await signInInput(2002, 'blair', 2))).toEqual({ ok: false, code: 'epoch_behind' });
     expect(core.consumeOAuthState({ epoch: 2, state_hash: await sha256Hex('s') })).toEqual({
       ok: false,
       code: 'epoch_behind',
