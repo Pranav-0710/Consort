@@ -12,10 +12,11 @@
 // than any seen is recorded, which ends every session created under an older one. A lower epoch
 // is refused outright, so rolling back to a Worker that captured an older epoch can't revive
 // sessions that a raise ended (ADR 0002, "Session epoch").
-import { isId } from '@consort/protocol';
+import { canonicalPayloadHash, CreateProjectRequestSchema, isId } from '@consort/protocol';
 
 import { applyMigrations, type MigrationState } from '../db/migrations.js';
 import { first, type StoragePort } from '../db/sql.js';
+import { newId } from '../mutations/ids.js';
 import { NO_ALARM, type AlarmPort } from '../outbox/ports.js';
 import type { WebClosure } from '../ws/sessions.js';
 
@@ -27,6 +28,14 @@ export const SESSION_LIFETIME_MS = 7 * 24 * 60 * 60 * 1000;
 export const MAX_SESSION_PROJECTS = 200;
 /** How long a used OAuth state is remembered: the state cookie's own lifetime. */
 export const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
+
+/** A project still `creating` this long after it was reserved is finished by the alarm. */
+export const CREATION_FINISH_AFTER_MS = 60 * 60 * 1000;
+/** The wait before the alarm tries again to finish a creation. */
+export const CREATION_RETRY_MS = 15 * 60 * 1000;
+/** How many index updates one call may carry, and how many projects a list returns. */
+export const MAX_INDEX_UPDATES = 50;
+export const MAX_LISTED_PROJECTS = 200;
 
 /** The wait after a closure's first failed attempt. It doubles each time, up to the maximum. */
 export const CLOSE_RETRY_MS = 5_000;
@@ -52,7 +61,11 @@ export type DirectoryRefusal =
   /** The account is being deleted (#73), so it cannot sign in. */
   | 'account_deleting'
   /** The session has opened sockets on too many projects. */
-  | 'limit_exceeded';
+  | 'limit_exceeded'
+  /** This creation request ID was used before with a different name or remote. */
+  | 'request_id_conflict'
+  /** The project this creation request reserved is disabled, deleted, quarantined or superseded. */
+  | 'project_closed';
 
 export type DirectoryResult<T extends object = object> =
   ({ readonly ok: true } & T) | { readonly ok: false; readonly code: DirectoryRefusal };
@@ -92,6 +105,44 @@ export interface CloseJob {
   readonly attempt: number;
   /** When the logout or epoch raise behind it happened. */
   readonly queued_at: number;
+}
+
+/** What a project is created with, and what the alarm passes to `init` to finish it. */
+export interface ProjectPayload {
+  readonly name: string;
+  readonly repository_remote: string;
+}
+
+export interface ReserveInput {
+  readonly epoch: number;
+  readonly user_id: string;
+  readonly request_id: string;
+  readonly payload: ProjectPayload;
+}
+
+export type ProjectState = 'creating' | 'active' | 'disabled' | 'deleted' | 'quarantined' | 'superseded';
+
+/** What the project's `init` answered, as the Directory applies it (ADR 0002). */
+export type InitAnswer =
+  | { readonly kind: 'created' }
+  | { readonly kind: 'exists'; readonly created_by: string; readonly request_id: string | null }
+  | { readonly kind: 'deleted' };
+
+/** A creation the alarm finishes, already rescheduled in case this attempt fails too. */
+export interface CreationJob {
+  readonly project_id: string;
+  readonly created_by: string;
+  readonly request_id: string;
+  readonly payload: ProjectPayload;
+}
+
+export interface IndexUpdateInput {
+  readonly project_id: string;
+  readonly updates: readonly {
+    readonly user_id: string;
+    readonly membership_version: number;
+    readonly listed: boolean;
+  }[];
 }
 
 export interface DirectoryOptions {
@@ -322,12 +373,275 @@ export class DirectoryCore {
         .one();
       const projects = sql
         .exec<{ project_id: string }>(
-          'SELECT project_id FROM project_index WHERE user_id = ? ORDER BY project_id',
+          'SELECT project_id FROM project_index WHERE user_id = ? AND listed = 1 ORDER BY project_id LIMIT ?',
           session.user_id,
+          MAX_LISTED_PROJECTS,
         )
         .toArray()
         .map((row) => ({ project_id: row.project_id }));
       return { ok: true, user: { user_id: user.user_id, login: user.login }, session, projects };
+    });
+  }
+
+  /**
+   * Reserves a project ID for a creation request (ADR 0002, "A deleted project ID can never come
+   * back"), found again by `[user_id, request_id]`. The creator's index row is written in the
+   * same transaction. A retry with the same body gets the same ID; one with a different body is
+   * refused, and so is a retry for a project that has since been closed.
+   */
+  reserveProject(input: ReserveInput): DirectoryResult<{ project_id: string; state: 'creating' | 'active' }> {
+    const name = CreateProjectRequestSchema.shape.name.safeParse(input.payload?.name);
+    const remote = CreateProjectRequestSchema.shape.repository_remote.safeParse(
+      input.payload?.repository_remote,
+    );
+    if (
+      !USER_ID.test(input.user_id) ||
+      !isId('request', input.request_id) ||
+      !name.success ||
+      !remote.success
+    ) {
+      return refuse('invalid_input');
+    }
+    const payload: ProjectPayload = { name: name.data, repository_remote: remote.data };
+    const requestKey = canonicalPayloadHash([input.user_id, input.request_id]);
+    const contentHash = canonicalPayloadHash(payload);
+    return this.#transaction(input.epoch, () => {
+      const sql = this.#storage.sql;
+      const user = first(
+        sql.exec<{ state: string }>('SELECT state FROM users WHERE user_id = ?', input.user_id),
+      );
+      if (user === undefined) return refuse('invalid_input');
+      if (user.state === 'deleting') return refuse('account_deleting');
+      const reserved = first(
+        sql.exec<{ project_id: string; state: ProjectState; content_hash: string }>(
+          'SELECT project_id, state, content_hash FROM projects WHERE request_key = ?',
+          requestKey,
+        ),
+      );
+      if (reserved !== undefined) {
+        if (reserved.content_hash !== contentHash) return refuse('request_id_conflict');
+        if (reserved.state !== 'creating' && reserved.state !== 'active') return refuse('project_closed');
+        return { ok: true, project_id: reserved.project_id, state: reserved.state };
+      }
+      const now = this.#now();
+      const projectId = newId('project');
+      const finishAt = now + CREATION_FINISH_AFTER_MS;
+      sql.exec(
+        `INSERT INTO projects (project_id, state, request_key, request_id, created_by, content_hash,
+           creation_payload, created_at, updated_at, next_finish_at)
+         VALUES (?, 'creating', ?, ?, ?, ?, ?, ?, ?, ?)`,
+        projectId,
+        requestKey,
+        input.request_id,
+        input.user_id,
+        contentHash,
+        JSON.stringify(payload),
+        now,
+        now,
+        finishAt,
+      );
+      // Version 1 is the creator's first member version, which init gives them.
+      sql.exec(
+        'INSERT INTO project_index (user_id, project_id, membership_version, listed) VALUES (?, ?, 1, 1)',
+        input.user_id,
+        projectId,
+      );
+      this.#wake(finishAt);
+      return { ok: true, project_id: projectId, state: 'creating' };
+    });
+  }
+
+  /** Applies what `init` answered for a reserved project, and returns the project's state. */
+  finishCreation(input: {
+    readonly epoch: number;
+    readonly project_id: string;
+    readonly answer: InitAnswer;
+  }): DirectoryResult<{ state: ProjectState }> {
+    if (!isId('project', input.project_id)) return refuse('invalid_input');
+    return this.#transaction(input.epoch, () => this.#finish(input.project_id, input.answer));
+  }
+
+  /**
+   * Takes reserved projects still `creating` an hour on, and moves each one's next try on first,
+   * so the alarm finishes them even if this run fails (ADR 0002, "A `creating` row always leaves").
+   */
+  claimCreations(limit: number): CreationJob[] {
+    if (this.#state.status !== 'ready') return [];
+    const now = this.#now();
+    const jobs = this.#storage.transactionSync(() => {
+      const sql = this.#storage.sql;
+      const rows = sql
+        .exec<{
+          project_id: string;
+          created_by: string | null;
+          request_id: string;
+          creation_payload: string | null;
+        }>(
+          `SELECT project_id, created_by, request_id, creation_payload FROM projects
+           WHERE state = 'creating' AND next_finish_at <= ? ORDER BY next_finish_at LIMIT ?`,
+          now,
+          limit,
+        )
+        .toArray();
+      const claimed: CreationJob[] = [];
+      for (const row of rows) {
+        sql.exec(
+          'UPDATE projects SET next_finish_at = ? WHERE project_id = ?',
+          now + CREATION_RETRY_MS,
+          row.project_id,
+        );
+        // Account deletion waits for a `creating` row, so its creator is still recorded.
+        if (row.created_by === null || row.creation_payload === null) continue;
+        claimed.push({
+          project_id: row.project_id,
+          created_by: row.created_by,
+          request_id: row.request_id,
+          payload: JSON.parse(row.creation_payload) as ProjectPayload,
+        });
+      }
+      return claimed;
+    });
+    this.rearm();
+    return jobs;
+  }
+
+  /** The alarm's counterpart of `finishCreation`: it carries no Worker epoch. */
+  finishClaimed(projectId: string, answer: InitAnswer): DirectoryResult<{ state: ProjectState }> {
+    if (this.#state.status !== 'ready') return refuse('unavailable');
+    const result = this.#storage.transactionSync(() => this.#finish(projectId, answer));
+    this.rearm();
+    return result;
+  }
+
+  #finish(projectId: string, answer: InitAnswer): DirectoryResult<{ state: ProjectState }> {
+    const sql = this.#storage.sql;
+    const row = first(
+      sql.exec<{ state: ProjectState; request_key: string }>(
+        'SELECT state, request_key FROM projects WHERE project_id = ?',
+        projectId,
+      ),
+    );
+    if (row === undefined) return refuse('invalid_input');
+    const now = this.#now();
+    if (answer.kind === 'deleted') {
+      sql.exec(
+        `UPDATE projects SET state = 'deleted', creation_payload = NULL, next_finish_at = NULL, updated_at = ?
+         WHERE project_id = ? AND state != 'deleted'`,
+        now,
+        projectId,
+      );
+      return { ok: true, state: 'deleted' };
+    }
+    // `exists` counts only if the object holds this very reservation's project. The check uses
+    // the echo, so it still works once the row's own `created_by` is cleared.
+    if (
+      answer.kind === 'exists' &&
+      (answer.request_id === null ||
+        canonicalPayloadHash([answer.created_by, answer.request_id]) !== row.request_key)
+    ) {
+      return refuse('project_closed');
+    }
+    // A compare-and-set from `creating` only: a disable or deletion that came first stands.
+    sql.exec(
+      `UPDATE projects SET state = 'active', creation_payload = NULL, next_finish_at = NULL, updated_at = ?
+       WHERE project_id = ? AND state = 'creating'`,
+      now,
+      projectId,
+    );
+    const state = sql
+      .exec<{ state: ProjectState }>('SELECT state FROM projects WHERE project_id = ?', projectId)
+      .one().state;
+    return { ok: true, state };
+  }
+
+  /**
+   * Applies a project's index updates, from its outbox. Each is applied only if its membership
+   * version is newer than the row held, so late or repeated deliveries do no harm. Called only
+   * by project coordinators, so it carries no Worker epoch.
+   */
+  applyIndexUpdates(input: IndexUpdateInput): DirectoryResult {
+    if (this.#state.status !== 'ready') return refuse('unavailable');
+    const updates = input?.updates;
+    if (
+      !isId('project', input?.project_id) ||
+      !Array.isArray(updates) ||
+      updates.length > MAX_INDEX_UPDATES ||
+      !updates.every(
+        (u) =>
+          USER_ID.test(u?.user_id) &&
+          Number.isSafeInteger(u.membership_version) &&
+          u.membership_version >= 1 &&
+          typeof u.listed === 'boolean',
+      )
+    ) {
+      return refuse('invalid_input');
+    }
+    return this.#storage.transactionSync(() => {
+      const sql = this.#storage.sql;
+      const state = first(
+        sql.exec<{ state: ProjectState }>(
+          'SELECT state FROM projects WHERE project_id = ?',
+          input.project_id,
+        ),
+      )?.state;
+      // A deleted project's index rows are gone for good (ADR 0002).
+      if (state === 'deleted') return { ok: true };
+      for (const update of updates) {
+        sql.exec(
+          `INSERT INTO project_index (user_id, project_id, membership_version, listed) VALUES (?, ?, ?, ?)
+           ON CONFLICT (user_id, project_id) DO UPDATE SET
+             membership_version = excluded.membership_version, listed = excluded.listed
+           WHERE excluded.membership_version > project_index.membership_version`,
+          update.user_id,
+          input.project_id,
+          update.membership_version,
+          update.listed ? 1 : 0,
+        );
+      }
+      return { ok: true };
+    });
+  }
+
+  /** The projects to offer a person: a hint, never a grant of access. */
+  listProjects(input: {
+    readonly epoch: number;
+    readonly user_id: string;
+  }): DirectoryResult<{ projects: readonly { readonly project_id: string }[] }> {
+    if (!USER_ID.test(input.user_id)) return refuse('invalid_input');
+    return this.#transaction(input.epoch, () => ({
+      ok: true,
+      projects: this.#storage.sql
+        .exec<{ project_id: string }>(
+          'SELECT project_id FROM project_index WHERE user_id = ? AND listed = 1 ORDER BY project_id LIMIT ?',
+          input.user_id,
+          MAX_LISTED_PROJECTS,
+        )
+        .toArray()
+        .map((row) => ({ project_id: row.project_id })),
+    }));
+  }
+
+  /** Current GitHub logins, for showing who invited someone. Display data only. */
+  logins(input: {
+    readonly epoch: number;
+    readonly user_ids: readonly string[];
+  }): DirectoryResult<{ logins: Readonly<Record<string, string>> }> {
+    if (
+      !Array.isArray(input.user_ids) ||
+      input.user_ids.length > 50 ||
+      !input.user_ids.every((id) => USER_ID.test(id))
+    ) {
+      return refuse('invalid_input');
+    }
+    return this.#transaction(input.epoch, () => {
+      const logins: Record<string, string> = {};
+      for (const id of input.user_ids) {
+        const row = first(
+          this.#storage.sql.exec<{ login: string }>('SELECT login FROM users WHERE user_id = ?', id),
+        );
+        if (row !== undefined) logins[id] = row.login;
+      }
+      return { ok: true, logins };
     });
   }
 
@@ -605,6 +919,8 @@ export class DirectoryCore {
            SELECT min(min(next_attempt_at, expires_at)) FROM project_epoch_closes
            UNION ALL
            SELECT min(raised_at) FROM epoch_closes
+           UNION ALL
+           SELECT min(next_finish_at) FROM projects WHERE state = 'creating'
          )`,
       ),
     )?.at;

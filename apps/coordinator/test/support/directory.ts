@@ -39,6 +39,10 @@ export function directory(options: { storage?: TestStorage; now?: () => number }
     logout: (input) => Promise.resolve(core.logout(input)),
     signOutEverywhere: (input) => Promise.resolve(core.signOutEverywhere(input)),
     me: (input) => Promise.resolve(core.me(input)),
+    reserveProject: (input) => Promise.resolve(core.reserveProject(input)),
+    finishCreation: (input) => Promise.resolve(core.finishCreation(input)),
+    listProjects: (input) => Promise.resolve(core.listProjects(input)),
+    logins: (input) => Promise.resolve(core.logins(input)),
   };
   return { storage, core, stub, alarms };
 }

@@ -21,6 +21,7 @@ export * from './identity.js';
 export * from './ids.js';
 export * from './inbox.js';
 export * from './limits.js';
+export * from './projects.js';
 export * from './receipts.js';
 export * from './responses.js';
 export * from './sanitize.js';

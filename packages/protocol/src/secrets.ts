@@ -24,8 +24,11 @@ export type SecretKind =
  */
 export const PLATFORM_CREDENTIAL_PREFIX = 'consort_';
 
-/** Kinds of platform credential issued so far. `web` is a browser session's cookie (#19). */
-export type PlatformCredentialKind = 'web';
+/**
+ * Kinds of platform credential issued so far. `web` is a browser session's cookie (#19), and
+ * `invite` an invitation's token (#20).
+ */
+export type PlatformCredentialKind = 'web' | 'invite';
 
 /**
  * A platform credential: the prefix, its kind, then the secret, which must be at least 20

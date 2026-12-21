@@ -260,26 +260,29 @@ export const CATALOGUE: { readonly [T in CommandType]: CatalogueEntry } = {
     placeholderFor: '#54',
   },
 
-  // Membership
-  'member.invite': {
+  // Membership (#20). Accepting an invitation is not a command: see commands/membership.ts.
+  'invitation.create': {
     principals: HUMAN,
     minRole: 'admin',
     ownership: 'none',
     requiredVersions: ['membership_policy_version'],
-    placeholderFor: '#20',
+  },
+  'invitation.revoke': {
+    principals: HUMAN,
+    minRole: 'admin',
+    ownership: 'none',
+    requiredVersions: [],
   },
   'member.set_role': {
     principals: HUMAN,
     minRole: 'admin',
     ownership: 'none',
     requiredVersions: ['membership_policy_version'],
-    placeholderFor: '#20',
   },
   'member.remove': {
     principals: HUMAN,
     minRole: 'admin',
     ownership: 'none',
     requiredVersions: ['membership_policy_version'],
-    placeholderFor: '#20',
   },
 };

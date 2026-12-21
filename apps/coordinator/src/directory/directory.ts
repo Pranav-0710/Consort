@@ -9,8 +9,14 @@ import { alarmPort, storagePort, type ProjectCoordinator } from '../do/project-c
 import { createLogger } from '../log/log.js';
 
 import { runDirectoryAlarm } from './closer.js';
+import { finishCreations } from './creation.js';
+import { DIRECTORY_NAME } from './name.js';
 import {
   DirectoryCore,
+  type IndexUpdateInput,
+  type InitAnswer,
+  type ProjectState,
+  type ReserveInput,
   type DirectoryResult,
   type DirectoryUser,
   type SessionInfo,
@@ -18,10 +24,9 @@ import {
   type SignInInput,
 } from './core.js';
 
-/** The only instance's name. */
-export const DIRECTORY_NAME = 'directory';
+export { DIRECTORY_NAME };
 
-/** The Directory reaches projects only to end web sessions in them. */
+/** The Directory reaches projects to end web sessions in them and to finish their creation. */
 export interface DirectoryEnv {
   readonly PROJECT_COORDINATOR: DurableObjectNamespace<ProjectCoordinator>;
 }
@@ -43,11 +48,53 @@ export class Directory extends DurableObject<DirectoryEnv> {
   /** Forgets what can no longer matter, then ends revoked sessions in the projects they used. */
   override async alarm(): Promise<void> {
     const projects = this.env.PROJECT_COORDINATOR;
+    const log = createLogger();
     await runDirectoryAlarm(
       this.#core,
       async (projectId, closure) => projects.get(projects.idFromName(projectId)).closeSubscriptions(closure),
-      createLogger(),
+      log,
     );
+    await finishCreations(
+      this.#core,
+      async (job) =>
+        projects.get(projects.idFromName(job.project_id)).init({
+          project_id: job.project_id,
+          created_by: job.created_by,
+          request_id: job.request_id,
+          ...job.payload,
+        }),
+      log,
+    );
+  }
+
+  reserveProject(input: ReserveInput): DirectoryResult<{ project_id: string; state: 'creating' | 'active' }> {
+    return this.#core.reserveProject(input);
+  }
+
+  finishCreation(input: {
+    epoch: number;
+    project_id: string;
+    answer: InitAnswer;
+  }): DirectoryResult<{ state: ProjectState }> {
+    return this.#core.finishCreation(input);
+  }
+
+  listProjects(input: {
+    epoch: number;
+    user_id: string;
+  }): DirectoryResult<{ projects: readonly { readonly project_id: string }[] }> {
+    return this.#core.listProjects(input);
+  }
+
+  logins(input: { epoch: number; user_ids: readonly string[] }): DirectoryResult<{
+    logins: Readonly<Record<string, string>>;
+  }> {
+    return this.#core.logins(input);
+  }
+
+  /** Called only by project coordinators, from their index-update outbox. */
+  applyIndexUpdates(input: IndexUpdateInput): DirectoryResult {
+    return this.#core.applyIndexUpdates(input);
   }
 
   consumeOAuthState(input: { epoch: number; state_hash: string }): DirectoryResult {

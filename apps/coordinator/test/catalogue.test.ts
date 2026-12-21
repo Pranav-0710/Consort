@@ -7,7 +7,7 @@ import { createRegistry, DENY_ALL, defineHandler } from '../src/mutations/regist
 import { CoordinatorCore } from '../src/do/core.js';
 import { validateAtIngress } from '../src/worker/validate.js';
 
-import { alice, aliceAgent, commandText, member, PROJECT, RUN, setup } from './support/harness.js';
+import { alice, aliceAgent, blair, commandText, member, PROJECT, RUN, setup } from './support/harness.js';
 import { memoryStorage } from './support/sqlite.js';
 
 const humanOnly = COMMAND_TYPES.filter((type) => !CATALOGUE[type].principals.includes('agent_run'));
@@ -67,7 +67,7 @@ describe('catalogue enforcement', () => {
     });
   });
 
-  it('the deployed registry refuses every command: nobody is a member yet', () => {
+  it('the deployed registry knows only the creator, and has no handler yet for work commands', () => {
     const core = new CoordinatorCore(memoryStorage(), { registry: PRODUCTION_REGISTRY });
     core.start();
     const created = core.init({
@@ -76,8 +76,18 @@ describe('catalogue enforcement', () => {
       request_id: 'req_initinitinit01',
     });
     if (!created.ok) throw new Error('init failed');
-    const text = commandText('feature.create', { title: 't', goal: 'g' }, { epoch: created.recovery_epoch });
-    expect(core.applyCommand(alice, text)).toMatchObject({ ok: false, error: { code: 'not_a_member' } });
+    const window = core.issueCommandWindow(alice);
+    if (!window.ok) throw new Error('no window');
+    const text = commandText(
+      'feature.create',
+      { title: 't', goal: 'g' },
+      { epoch: created.recovery_epoch, window: window.window.command_window_id },
+    );
+    expect(core.applyCommand(alice, text)).toMatchObject({
+      ok: false,
+      error: { code: 'command_unavailable' },
+    });
+    expect(core.applyCommand(blair, text)).toMatchObject({ ok: false, error: { code: 'not_a_member' } });
   });
 
   it('a handler set that would skip an ownership or scope rule is refused at startup', () => {

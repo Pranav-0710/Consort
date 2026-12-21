@@ -198,6 +198,60 @@ export const MIGRATIONS: readonly Migration[] = [
       'INSERT INTO web_sessions (id) VALUES (1)',
     ],
   },
+  {
+    version: 6,
+    name: 'membership',
+    statements: [
+      // Raised by every membership change (#20). Commands that name it are refused once it moves.
+      'ALTER TABLE meta ADD COLUMN membership_policy_version INTEGER NOT NULL DEFAULT 1',
+      // What creation was asked for, so a retry can be told from another request (ADR 0002).
+      'ALTER TABLE meta ADD COLUMN creation_request_id TEXT',
+      `UPDATE meta SET creation_request_id = (
+        SELECT causal_request_id FROM events WHERE type = 'project.created' ORDER BY seq LIMIT 1
+      )`,
+      'ALTER TABLE meta ADD COLUMN name TEXT',
+      'ALTER TABLE meta ADD COLUMN repository_remote TEXT',
+      // Current members. A removed member's row stays, so a later invitation re-admits them with
+      // a higher member version. The version itself is the `member` record's, in `records`.
+      `CREATE TABLE members (
+        user_id TEXT PRIMARY KEY,
+        role TEXT NOT NULL CHECK (role IN ('reader', 'contributor', 'admin')),
+        state TEXT NOT NULL CHECK (state IN ('active', 'removed')),
+        joined_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )`,
+      // Projects created before this migration were never deployed. Their creator becomes the
+      // admin, as init now makes them.
+      `INSERT INTO members (user_id, role, state, joined_at, updated_at)
+        SELECT created_by, 'admin', 'active', created_at, created_at FROM meta`,
+      `INSERT OR IGNORE INTO records (id, type, version, created_at, updated_at)
+        SELECT created_by, 'member', 1, created_at, created_at FROM meta`,
+      // Invitations. The token is shown once, when created, and only its SHA-256 is kept.
+      `CREATE TABLE invitations (
+        invitation_id TEXT PRIMARY KEY,
+        token_hash TEXT NOT NULL UNIQUE,
+        role TEXT NOT NULL CHECK (role IN ('reader', 'contributor', 'admin')),
+        note TEXT,
+        invited_by TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ('pending', 'accepted', 'revoked')),
+        accepted_by TEXT,
+        settled_at TEXT
+      )`,
+      // Changes still to deliver to the Directory's project index, a hint for listing projects
+      // (ADR 0002). Written in the same transaction as the change. Only the newest per user is
+      // kept: the Directory ignores anything older than what it holds.
+      `CREATE TABLE index_updates (
+        user_id TEXT PRIMARY KEY,
+        membership_version INTEGER NOT NULL CHECK (membership_version >= 1),
+        listed INTEGER NOT NULL CHECK (listed IN (0, 1)),
+        attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+        next_attempt_at TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      )`,
+    ],
+  },
 ];
 
 export type MigrationState =

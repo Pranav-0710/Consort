@@ -1,7 +1,7 @@
 # 0002: Keep pre-project identity in a Directory Durable Object
 
 - **Status:** Accepted
-- **Date:** 2026-12-08, revised 2026-12-09 and 2026-12-14 after review, accepted 2026-12-18, amended 2026-12-20 while building #19 (`project_epoch_closes`, and the projects an epoch raise walks)
+- **Date:** 2026-12-08, revised 2026-12-09 and 2026-12-14 after review, accepted 2026-12-18, amended 2026-12-20 while building #19 (`project_epoch_closes`, and the projects an epoch raise walks) and 2026-12-21 while building #20 (`project_index.listed`, `projects.next_finish_at`, the project's `index_updates`, and what the summary read returns)
 - **Deciders:** GoutamAdityan, Pranav-0710 (approved in review of #94)
 - **Issue:** #17
 
@@ -46,8 +46,8 @@ D1's main advantage is that an operator can restore it without code we write. Th
 | `epoch_closes` | `epoch`, `next_project_id`, `raised_at` | Progress of closing every web socket after an epoch raise. See "Session epoch". |
 | `project_epoch_closes` | `project_id`, `epoch`, `expires_at`, `attempts`, `next_attempt_at`, `created_at` | Projects the walk has reached whose closure is not confirmed. See "Session epoch". |
 | `consumed_oauth_states` | `state_hash`, `expires_at` | States already used. Live states are not stored here. See "OAuth state". |
-| `projects` | `project_id`, `state`, `request_key` (unique), `request_id`, `created_by`, `content_hash`, `creation_payload`, `superseded_by`, `created_at`, `updated_at` | See "Project states" and "A deleted project ID can never come back". Rows are never removed, and `request_key` and `request_id` are never cleared. `creation_payload` is cleared when the row leaves `creating`. |
-| `project_index` | `user_id`, `project_id`, `membership_version` | The listing hint. No role, and no project name. |
+| `projects` | `project_id`, `state`, `request_key` (unique), `request_id`, `created_by`, `content_hash`, `creation_payload`, `superseded_by`, `created_at`, `updated_at`, `next_finish_at` | See "Project states" and "A deleted project ID can never come back". Rows are never removed, and `request_key` and `request_id` are never cleared. `creation_payload` is cleared when the row leaves `creating`. `next_finish_at` is when the alarm next tries to finish a `creating` row. |
+| `project_index` | `user_id`, `project_id`, `membership_version`, `listed` | The listing hint. No role, and no project name. A removed member's row stays with `listed` 0, so an older update arriving late can't list the project again. |
 | `account_deletions` | `user_id`, `next_project_id`, `started_at` | Progress of an account deletion. See "User lifecycle". |
 
 It never holds membership, roles, invitations, pairings, adapter credentials or GitHub tokens. GitHub tokens are not stored anywhere, and the rest belongs to the project coordinator.
@@ -76,7 +76,7 @@ An alarm sweeps expired rows from `consumed_oauth_states`, `session_projects` fo
 **It is kept close to the truth, but may lag:**
 
 - The creator's row is written in the same transaction as the project's ID reservation, so a new project is never missing from its creator's list.
-- A membership change writes an index-update row to the project's own outbox, in the same transaction as the change (rule H01). The project's alarm delivers it to the Directory with bounded retry, as #20 builds. The Directory applies it only if its `membership_version` is newer than the row it holds, so late or repeated deliveries do no harm.
+- A membership change writes an index-update row to the project's own outbox, in the same transaction as the change (rule H01). The project's alarm delivers it to the Directory with bounded retry, as #20 builds. The Directory applies it only if its `membership_version` is newer than the row it holds, so late or repeated deliveries do no harm. The project keeps only the newest update per person, in its `index_updates` table, with the member version and whether the project is listed for them.
 - Until a delivery lands, the index can be wrong either way. An extra entry leads to `not_a_member`. A missing one hides a project from the list, but its link still works.
 
 ### Project states
@@ -288,7 +288,8 @@ The Directory shares its allowance with every project's coordinator. On Free, a 
 **The project list costs more than one request.** The index holds no names, so listing someone's projects needs each project's name and attention items from its coordinator.
 
 - If the web client fetches each project separately, every fetch checks the session again. With 10 projects that is 1 index read plus 10 × 2, or 21 Durable Object requests per load.
-- #20 should provide one route, `GET /v1/me/projects`. It checks the session once, reads the index, and calls a summary read on each listed project. The summary read returns the name and the count of attention items, checks membership first, and answers `not_a_member` for a stale entry, which the route leaves out of the list. With 10 projects that is 11 requests per load.
+- #20 should provide one route, `GET /v1/me/projects`. It checks the session once, reads the index, and calls a summary read on each listed project. The summary read returns the name, the repository remote and the caller's role, checks membership first, and answers `not_a_member` for a stale entry, which the route leaves out of the list. With 10 projects that is 11 requests per load.
+- #20 built the summary read without the count of attention items, because nothing creates attention items yet. The issue that adds them adds the count.
 - At 11 requests a load, the Free plan's 100,000 daily requests allow about 9,000 loads a day of a 10-project list, shared with all other traffic. #69's load tests should measure the real mix.
 
 **Duration** depends on whether the Directory can hibernate. An idle object that meets the conditions for hibernation is [not billed][do-pricing] for duration, even before it is hibernated. The Directory holds no WebSockets and sets no timers, so between requests it qualifies.

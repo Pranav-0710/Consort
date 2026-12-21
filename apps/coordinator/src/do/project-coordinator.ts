@@ -7,6 +7,8 @@
 import { DurableObject } from 'cloudflare:workers';
 
 import type { StoragePort } from '../db/sql.js';
+import type { Directory } from '../directory/directory.js';
+import { DIRECTORY_NAME } from '../directory/name.js';
 import type { Principal } from '../mutations/principal.js';
 import { PRODUCTION_REGISTRY } from '../mutations/production.js';
 import type { AlarmPort } from '../outbox/ports.js';
@@ -17,7 +19,10 @@ import type { WebClosure, WebClosureResult } from '../ws/sessions.js';
 
 import {
   CoordinatorCore,
+  type AcceptResult,
   type ApplyResult,
+  type InvitationPreviewValue,
+  type ProjectSummaryValue,
   type InitInput,
   type InitResult,
   type ReadResult,
@@ -47,10 +52,15 @@ export function alarmPort(storage: DurableObjectStorage, onFailure: () => void):
   };
 }
 
-export class ProjectCoordinator extends DurableObject {
+/** A project reaches the Directory only to keep its project index current (#20). */
+export interface ProjectEnv {
+  readonly DIRECTORY: DurableObjectNamespace<Directory>;
+}
+
+export class ProjectCoordinator extends DurableObject<ProjectEnv> {
   readonly #core: CoordinatorCore;
 
-  constructor(ctx: DurableObjectState, env: Cloudflare.Env) {
+  constructor(ctx: DurableObjectState, env: ProjectEnv) {
     super(ctx, env);
     this.#core = new CoordinatorCore(storagePort(ctx.storage), {
       registry: PRODUCTION_REGISTRY,
@@ -62,9 +72,21 @@ export class ProjectCoordinator extends DurableObject {
     });
   }
 
-  /** Outbox retries (#12) and session expiry (#19). Never throws, so the runtime never retries it. */
-  override alarm(): void {
+  /**
+   * Outbox retries (#12), session expiry (#19) and index updates (#20). Never throws, so the
+   * runtime never retries it: a failed delivery is retried from the object's own schedule.
+   */
+  override async alarm(): Promise<void> {
     this.#core.deliver();
+    const batch = this.#core.claimIndexUpdates();
+    if (batch === undefined) return;
+    try {
+      const directory = this.env.DIRECTORY.get(this.env.DIRECTORY.idFromName(DIRECTORY_NAME));
+      const result = await directory.applyIndexUpdates(batch);
+      this.#core.indexDelivered(batch, result.ok ? undefined : new Error(result.code));
+    } catch (error) {
+      this.#core.indexDelivered(batch, error);
+    }
   }
 
   /** Creates the project. Called only by the project-creation route (#20). */
@@ -75,6 +97,20 @@ export class ProjectCoordinator extends DurableObject {
     if (name !== undefined && name !== input.project_id)
       throw new TypeError('init: wrong object for project');
     return this.#core.init(input);
+  }
+
+  /** The project's name, remote and the caller's role (#20). */
+  summary(principal: Principal): ReadResult<ProjectSummaryValue> {
+    return this.#core.summary(principal);
+  }
+
+  /** What an invitation offers. The Worker passes the token's hash, never the token. */
+  previewInvitation(tokenHash: string): ReadResult<InvitationPreviewValue> {
+    return this.#core.previewInvitation(tokenHash);
+  }
+
+  acceptInvitation(principal: Principal, input: { request_id: string; token_hash: string }): AcceptResult {
+    return this.#core.acceptInvitation(principal, input);
   }
 
   /** The principal is derived by the Worker from authentication, never read from the command. */

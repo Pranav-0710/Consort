@@ -161,7 +161,7 @@ describe('Worker ingress', () => {
     };
     const body = commandText('feature.create', FEATURE, { epoch: fixture.epoch });
     for (const [url, method, status] of [
-      ['https://coordinator.test/v1/projects', 'POST', 404],
+      ['https://coordinator.test/v1/projects/', 'POST', 404],
       [URL_FOR('not-a-project'), 'POST', 404],
       [URL_FOR(PROJECT), 'GET', 405],
     ] as const) {

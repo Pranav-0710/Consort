@@ -19,6 +19,7 @@ export const ID_PREFIXES = {
   handoff: 'ho',
   evidence: 'ev',
   inbox_item: 'inb',
+  invitation: 'inv',
   request: 'req',
   command_window: 'cw',
   recovery_epoch: 'ep',

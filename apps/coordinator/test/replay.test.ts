@@ -37,6 +37,7 @@ import {
   seedRecord,
   setup,
   WEB_ORIGIN,
+  NO_PROJECT_CALLS,
 } from './support/harness.js';
 import { ack, connect, hello, identityOf, SESSION, testHost, type TestSocket } from './support/sockets.js';
 
@@ -291,7 +292,7 @@ describe('snapshots', () => {
     w.create('a', 2);
     const snapshot = w.snap(alice);
     expect(snapshot).toMatchObject({ project_id: PROJECT, recovery_epoch: w.epoch, boundary_seq: 3 });
-    expect(snapshot.records.map((r) => r.type).sort()).toEqual(['feature', 'feature', 'project']);
+    expect(snapshot.records.map((r) => r.type).sort()).toEqual(['feature', 'feature', 'member', 'project']);
     expect(w.replayFrom(alice, snapshot.cursor)).toMatchObject({ frames: [], has_more: false });
     w.create();
     expect(w.replayFrom(alice, snapshot.cursor)).toMatchObject({
@@ -788,6 +789,7 @@ describe('read routes', () => {
       readReceipt: () => Promise.reject(new Error('unused')),
       replay: (p, cursor) => Promise.resolve(w.core.replay(p, cursor)),
       snapshot: (p) => Promise.resolve(w.core.snapshot(p)),
+      ...NO_PROJECT_CALLS,
       fetch: (request) => {
         upgrades.push(request);
         return Promise.resolve(new Response(null, { status: 204 }));

@@ -12,6 +12,8 @@ import type { Principal } from '../../mutations/principal.js';
 import type { CoordinatorStub } from '../router.js';
 import { validateAtIngress } from '../validate.js';
 
+const NO_STORE = { 'cache-control': 'no-store' };
+
 export async function postCommand(
   request: Request,
   stub: CoordinatorStub,
@@ -30,7 +32,8 @@ export async function postCommand(
     () => stub.applyCommand(principal, text),
     (result) =>
       result.ok
-        ? Response.json(result, { status: 200 })
+        ? // A result can carry a secret shown once, such as an invitation's token.
+          Response.json(result, { status: 200, headers: NO_STORE })
         : errorResponse(result.error, result.replayed === true),
     'outcome_unknown',
   );
@@ -54,7 +57,7 @@ export function getReceipt(
     () => stub.readReceipt(principal, requestId),
     (result) =>
       result.ok
-        ? Response.json(result.receipt, { status: 200, headers: { 'cache-control': 'no-store' } })
+        ? Response.json(result.receipt, { status: 200, headers: NO_STORE })
         : errorResponse(result.error),
     // A failed read changes nothing; the client simply asks again.
     'project_unavailable',
@@ -98,6 +101,10 @@ const STATUS: Partial<Record<ErrorCode, number>> = {
   recovery_epoch_mismatch: 409,
   connection_fenced: 409,
   command_window_invalid: 409,
+  invitation_invalid: 404,
+  already_a_member: 409,
+  last_admin: 409,
+  secret_detected: 400,
   limit_exceeded: 429,
   command_unavailable: 501,
   internal_error: 500,
@@ -114,7 +121,7 @@ export function errorResponse(error: ProtocolError, replayed = false): Response 
 }
 
 /** Reads the body as UTF-8, giving up as soon as it passes `limit` bytes. */
-async function readBounded(request: Request, limit: number): Promise<string | undefined> {
+export async function readBounded(request: Request, limit: number): Promise<string | undefined> {
   const declared = Number(request.headers.get('content-length') ?? '0');
   if (declared > limit) return undefined;
   if (request.body === null) return '';
