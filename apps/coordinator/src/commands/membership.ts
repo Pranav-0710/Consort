@@ -45,6 +45,26 @@ function setRole(context: MemberChange, userId: string, from: Role, to: Role): v
 }
 
 /**
+ * Revokes every pending invitation the person created. Only admins can invite, so this runs when
+ * someone stops being an admin, in the same change: otherwise a removed or demoted admin could
+ * keep a token and accept it later, undoing the change.
+ */
+function revokeInvitationsBy(context: MemberChange, userId: string): void {
+  const revoked = context.sql
+    .exec<{ invitation_id: string }>(
+      `UPDATE invitations SET state = 'revoked', settled_at = ?
+       WHERE invited_by = ? AND state = 'pending' RETURNING invitation_id`,
+      context.now,
+      userId,
+    )
+    .toArray();
+  for (const { invitation_id: id } of revoked) {
+    const version = context.bumpRecord(id);
+    context.emit({ type: 'invitation.revoked', record: { type: 'invitation', id, version } });
+  }
+}
+
+/**
  * Promotes the named successor, if any, then refuses the change if no active admin is left.
  * Returns whether the successor's role changed.
  */
@@ -121,6 +141,7 @@ const setMemberRole = defineHandler({
     const member = requireActive(context, target, 'payload.user_id');
     const changed = member.role !== role;
     if (changed) setRole(context, target, member.role, role);
+    if (member.role === 'admin' && role !== 'admin') revokeInvitationsBy(context, target);
     const promoted = keepAnAdmin(context, target);
     if (!changed && !promoted) return { result: { changed: false } };
     return { result: { changed: true, membership_policy_version: raisePolicy(context.sql) } };
@@ -149,6 +170,7 @@ const removeMember = defineHandler({
       context.now,
     );
     revokeMemberCredentials(context.sql, target);
+    revokeInvitationsBy(context, target);
     keepAnAdmin(context, target);
     return { result: { membership_policy_version: raisePolicy(context.sql) } };
   },

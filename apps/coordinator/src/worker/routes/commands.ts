@@ -12,6 +12,8 @@ import type { Principal } from '../../mutations/principal.js';
 import type { CoordinatorStub } from '../router.js';
 import { validateAtIngress } from '../validate.js';
 
+const NO_STORE = { 'cache-control': 'no-store' };
+
 export async function postCommand(
   request: Request,
   stub: CoordinatorStub,
@@ -30,7 +32,8 @@ export async function postCommand(
     () => stub.applyCommand(principal, text),
     (result) =>
       result.ok
-        ? Response.json(result, { status: 200 })
+        ? // A result can carry a secret shown once, such as an invitation's token.
+          Response.json(result, { status: 200, headers: NO_STORE })
         : errorResponse(result.error, result.replayed === true),
     'outcome_unknown',
   );
@@ -54,7 +57,7 @@ export function getReceipt(
     () => stub.readReceipt(principal, requestId),
     (result) =>
       result.ok
-        ? Response.json(result.receipt, { status: 200, headers: { 'cache-control': 'no-store' } })
+        ? Response.json(result.receipt, { status: 200, headers: NO_STORE })
         : errorResponse(result.error),
     // A failed read changes nothing; the client simply asks again.
     'project_unavailable',

@@ -98,11 +98,17 @@ export function world() {
     return p;
   };
 
-  /** Sends a command from `who`, with a fresh window and the current membership-policy version. */
-  const send = (p: Project, who: Principal, type: CommandType, payload: unknown, request = requestId()) => {
+  /** A command from `who`, with a fresh window and the current membership-policy version. */
+  const command = (
+    p: Project,
+    who: Principal,
+    type: CommandType,
+    payload: unknown,
+    request = requestId(),
+  ) => {
     const window = p.core.issueCommandWindow(who);
     const versioned = type !== 'invitation.revoke' && type !== 'feature.create';
-    const text = commandText(type, payload, {
+    return commandText(type, payload, {
       epoch: p.epoch,
       project: p.id,
       request,
@@ -110,8 +116,11 @@ export function world() {
       window: window.ok ? window.window.command_window_id : 'cw_none0000000000000',
       expected: versioned ? { membership_policy_version: policyVersion(p.storage.sql) } : {},
     });
-    return p.core.applyCommand(who, text);
   };
+
+  /** Sends a command from `who` straight to the project's core. */
+  const send = (p: Project, who: Principal, type: CommandType, payload: unknown, request = requestId()) =>
+    p.core.applyCommand(who, command(p, who, type, payload, request));
 
   /** Invites someone with `role`, returning the token shown to the inviter. */
   const invite = (p: Project, by: Principal, role: Role = 'contributor'): string => {
@@ -221,12 +230,14 @@ export function world() {
     projects,
     project,
     create,
+    command,
     send,
     invite,
     accept,
     join,
     deliver,
     signIn,
+    router,
     http,
     down,
     T0,

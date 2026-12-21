@@ -258,6 +258,75 @@ describe('the last admin', () => {
   });
 });
 
+describe('an admin who stops being one', () => {
+  /** Who created each invitation not yet accepted, and its state. */
+  const states = (p: { storage: { db: { prepare(sql: string): { all(): unknown[] } } } }) =>
+    p.storage.db
+      .prepare(
+        "SELECT invited_by, state FROM invitations WHERE state <> 'accepted' ORDER BY created_at, rowid",
+      )
+      .all();
+
+  it('a removed admin cannot use an invitation they kept, from any account', () => {
+    const w = world();
+    const p = w.create(A, ANA);
+    w.join(p, ANA, BEN, 'admin');
+    const kept = w.invite(p, BEN, 'admin');
+    const other = w.invite(p, BEN, 'reader');
+    const events = () =>
+      (
+        p.storage.db.prepare("SELECT count(*) AS n FROM events WHERE type = 'invitation.revoked'").get() as {
+          n: number;
+        }
+      ).n;
+    expect(w.send(p, ANA, 'member.remove', { user_id: BEN.user_id, reason: 'left' })).toMatchObject({
+      ok: true,
+    });
+    expect(events()).toBe(2);
+    for (const token of [kept, other]) {
+      expect(w.accept(p, BEN, token)).toMatchObject({ ok: false, error: { code: 'invitation_invalid' } });
+      expect(w.accept(p, CAL, token)).toMatchObject({ ok: false, error: { code: 'invitation_invalid' } });
+    }
+    expect(p.core.summary(BEN)).toMatchObject({ ok: false, error: { code: 'not_a_member' } });
+    expect(p.core.summary(CAL)).toMatchObject({ ok: false, error: { code: 'not_a_member' } });
+  });
+
+  it("a demoted admin's invitations are revoked, and nobody else's are", () => {
+    const w = world();
+    const p = w.create(A, ANA);
+    w.join(p, ANA, BEN, 'admin');
+    const bens = w.invite(p, BEN, 'admin');
+    const anas = w.invite(p, ANA, 'reader');
+    expect(w.send(p, ANA, 'member.set_role', { user_id: BEN.user_id, role: 'reader' })).toMatchObject({
+      ok: true,
+    });
+    expect(states(p)).toEqual([
+      { invited_by: BEN.user_id, state: 'revoked' },
+      { invited_by: ANA.user_id, state: 'pending' },
+    ]);
+    expect(w.accept(p, CAL, bens)).toMatchObject({ ok: false, error: { code: 'invitation_invalid' } });
+    expect(p.core.summary(BEN)).toMatchObject({ ok: true, value: { role: 'reader' } });
+    expect(w.accept(p, CAL, anas)).toMatchObject({ ok: true });
+  });
+
+  it('a role change that keeps someone an admin, or a refused one, leaves their invitations', () => {
+    const w = world();
+    const p = w.create(A, ANA);
+    w.join(p, ANA, BEN, 'contributor');
+    w.invite(p, ANA);
+    expect(w.send(p, ANA, 'member.set_role', { user_id: ANA.user_id, role: 'admin' })).toMatchObject({
+      ok: true,
+      result: { changed: false },
+    });
+    // Ana is the last admin, so demoting her is refused, and the revocation rolls back with it.
+    expect(w.send(p, ANA, 'member.set_role', { user_id: ANA.user_id, role: 'reader' })).toMatchObject({
+      ok: false,
+      error: { code: 'last_admin' },
+    });
+    expect(states(p)).toEqual([{ invited_by: ANA.user_id, state: 'pending' }]);
+  });
+});
+
 describe('membership changes', () => {
   it('each change raises the policy version once, so a command naming the old one is refused', () => {
     const w = world();

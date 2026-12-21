@@ -6,8 +6,10 @@ import { describe, expect, it } from 'vitest';
 import { CREATION_FINISH_AFTER_MS, CREATION_RETRY_MS } from '../src/directory/core.js';
 import { finishCreations } from '../src/directory/creation.js';
 import { createLogger } from '../src/log/log.js';
+import { handleRequest } from '../src/worker/router.js';
 
 import { requestId } from './support/harness.js';
+import { WORKER } from './support/directory.js';
 import { ANA, BEN, CAL, world } from './support/projects.js';
 
 const BODY = { name: 'Checkout', repository_remote: 'acme/checkout' };
@@ -392,6 +394,25 @@ describe('invitation routes', () => {
     const p = w.projects.get(created.body.project_id as string)!;
     return { w, p, token: w.invite(p, ANA, role) };
   }
+
+  it('the command response that shows an invitation token is never cached', async () => {
+    const w = await signedIn();
+    const created = await create(w);
+    const p = w.projects.get(created.body.project_id as string)!;
+    const response = await handleRequest(
+      new Request(`${WORKER}/v1/projects/${p.id}/commands`, {
+        method: 'POST',
+        headers: { 'x-test-user': ANA.user_id },
+        body: w.command(p, ANA, 'invitation.create', { role: 'reader' }),
+      }),
+      w.router,
+    );
+    expect(response.status).toBe(200);
+    expect(response.headers.get('cache-control')).toBe('no-store');
+    expect(((await response.json()) as { result: { token: string } }).result.token).toMatch(
+      /^consort_invite_/,
+    );
+  });
 
   it('a preview shows only the project name, the role and the inviter, and changes nothing', async () => {
     const { w, p, token } = await invited();
