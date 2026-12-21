@@ -1,20 +1,29 @@
 // Removes tokens, emails and home paths from text before it is logged or shared.
 // Applied to every harness log line, and available as a CLI for captured output (redact-cli).
+// The credential patterns also back the scan CLI (scan-cli), which checks logs for leaks.
+
+/** Provider and platform credentials, by kind. Each is also a redaction rule. */
+const CREDENTIAL_RULES: ReadonlyArray<readonly [kind: string, pattern: RegExp, replacement: string]> = [
+  ['anthropic-key', /sk-ant-[A-Za-z0-9_-]{8,}/g, '[REDACTED:anthropic-key]'],
+  ['api-key', /\bsk-[A-Za-z0-9_-]{20,}/g, '[REDACTED:api-key]'],
+  ['github-token', /\bgh[pousr]_[A-Za-z0-9]{20,}/g, '[REDACTED:github-token]'],
+  ['github-token', /\bgithub_pat_[A-Za-z0-9_]{20,}/g, '[REDACTED:github-token]'],
+  ['jwt', /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}/g, '[REDACTED:jwt]'],
+  ['bearer', /\bBearer\s+(?!\[REDACTED)[A-Za-z0-9._~+/=-]{8,}/gi, 'Bearer [REDACTED]'],
+  ['basic-auth', /\bBasic\s+(?!\[REDACTED)[A-Za-z0-9+/=]{8,}/gi, 'Basic [REDACTED]'],
+  ['aws-key', /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/g, '[REDACTED:aws-key]'],
+  ['slack-token', /\bxox[abprs]-[A-Za-z0-9-]{10,}/g, '[REDACTED:slack-token]'],
+  [
+    'private-key',
+    /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
+    '[REDACTED:private-key]',
+  ],
+  // Credentials embedded in URLs: scheme://user:password@host
+  ['url-credentials', /(\b[a-z][a-z0-9+.-]*:\/\/)(?!\[REDACTED)[^\s:@/"\\]+:[^\s@/"\\]+@/gi, '$1[REDACTED]@'],
+];
 
 const RULES: ReadonlyArray<readonly [RegExp, string]> = [
-  // Provider and platform keys
-  [/sk-ant-[A-Za-z0-9_-]{8,}/g, '[REDACTED:anthropic-key]'],
-  [/\bsk-[A-Za-z0-9_-]{20,}/g, '[REDACTED:api-key]'],
-  [/\bgh[pousr]_[A-Za-z0-9]{20,}/g, '[REDACTED:github-token]'],
-  [/\bgithub_pat_[A-Za-z0-9_]{20,}/g, '[REDACTED:github-token]'],
-  [/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}/g, '[REDACTED:jwt]'],
-  [/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, 'Bearer [REDACTED]'],
-  [/\bBasic\s+[A-Za-z0-9+/=]{8,}/gi, 'Basic [REDACTED]'],
-  [/\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/g, '[REDACTED:aws-key]'],
-  [/\bxox[abprs]-[A-Za-z0-9-]{10,}/g, '[REDACTED:slack-token]'],
-  [/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, '[REDACTED:private-key]'],
-  // Credentials embedded in URLs: scheme://user:password@host
-  [/(\b[a-z][a-z0-9+.-]*:\/\/)[^\s:@/"\\]+:[^\s@/"\\]+@/gi, '$1[REDACTED]@'],
+  ...CREDENTIAL_RULES.map(([, pattern, replacement]) => [pattern, replacement] as const),
   // Cookie headers: the whole value, not just the first pair
   [/((?:set-)?cookie\s*:\s*)(?!\[REDACTED)[^"\\\r\n]+/gi, '$1[REDACTED]'],
   // Quoted JSON values of secret-looking keys, whole (spaces included), at any escaping depth:
@@ -40,4 +49,28 @@ export function redact(text: string): string {
   let out = text;
   for (const [pattern, replacement] of RULES) out = out.replace(pattern, replacement);
   return out;
+}
+
+/**
+ * Counts provider-credential matches in text, by kind, plus each exact secret given (such as the
+ * relay token) under "known-secret". Never returns the matched values.
+ */
+export function findCredentials(text: string, secrets: readonly string[] = []): Record<string, number> {
+  const counts: Record<string, number> = {};
+  const add = (kind: string, n: number) => {
+    if (n > 0) counts[kind] = (counts[kind] ?? 0) + n;
+  };
+  for (const [kind, pattern] of CREDENTIAL_RULES) add(kind, text.match(pattern)?.length ?? 0);
+  for (const secret of secrets) if (secret.length >= 8) add('known-secret', text.split(secret).length - 1);
+  return counts;
+}
+
+/** Counts redaction markers already in text, by kind, so a record can say what was removed. */
+export function countRedactions(text: string): Record<string, number> {
+  const counts: Record<string, number> = {};
+  for (const [, kind] of text.matchAll(/\[REDACTED(?::([a-z-]+))?\]/g)) {
+    const key = kind ?? 'value';
+    counts[key] = (counts[key] ?? 0) + 1;
+  }
+  return counts;
 }

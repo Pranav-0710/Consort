@@ -91,6 +91,28 @@ describe('relay', () => {
     expect((await call(port, 'POST', '/items', { body, headers: json })).status).toBe(413);
   });
 
+  it("keeps the sender's session attribution on a created item", async () => {
+    const { port, store } = await startRelay();
+    const body = JSON.stringify({
+      kind: 'question',
+      to: 'B',
+      body: 'q',
+      fromSession: 's-a',
+      fromBinding: 'bound by handshake via claude 42',
+    });
+    const res = await call(port, 'POST', '/items', {
+      body,
+      headers: { ...json, 'x-spike-participant': 'A' },
+    });
+    expect(res.status).toBe(201);
+    const item = JSON.parse(res.body) as { id: string };
+    expect(store.get(item.id)).toMatchObject({
+      from: 'A',
+      fromSession: 's-a',
+      fromBinding: 'bound by handshake via claude 42',
+    });
+  });
+
   it('a retried create with the same clientId returns the original item', async () => {
     const { port, store } = await startRelay();
     const body = JSON.stringify({ kind: 'question', to: 'B', body: 'q', clientId: 'c-1' });

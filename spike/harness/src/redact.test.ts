@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { redact } from './redact.js';
+import { countRedactions, findCredentials, redact } from './redact.js';
 
 // Synthetic values only. None of these is a real credential. Token-shaped samples are
 // assembled at runtime from fragments, so no complete token literal appears in source
@@ -84,5 +84,35 @@ describe('redact', () => {
   it('is idempotent', () => {
     const once = redact(SAMPLE);
     expect(redact(once)).toBe(once);
+  });
+});
+
+describe('findCredentials', () => {
+  it('counts provider credentials by kind and never returns the values', () => {
+    const found = findCredentials(SAMPLE);
+    expect(found).toMatchObject({ 'anthropic-key': 1, 'github-token': 2, jwt: 1, bearer: 1 });
+    for (const secret of Object.values(TOKENS)) expect(JSON.stringify(found)).not.toContain(secret);
+  });
+
+  it('finds nothing in text the redactor has already cleaned', () => {
+    expect(findCredentials(redact(SAMPLE))).toEqual({});
+  });
+
+  it('counts each exact secret given, such as the relay token, but ignores short ones', () => {
+    const token = fake('relay', '-token-', 'Zq9vXw2L');
+    expect(findCredentials(`a ${token} b ${token}`, [token, 'abc'])).toEqual({ 'known-secret': 2 });
+    expect(findCredentials('abc abc', ['abc'])).toEqual({});
+  });
+});
+
+describe('countRedactions', () => {
+  it('counts the markers the redactor leaves, by kind', () => {
+    expect(
+      countRedactions(redact(`${TOKENS.anthropic} ${TOKENS.githubClassic} {"token":"x1234567"}`)),
+    ).toEqual({
+      'anthropic-key': 1,
+      'github-token': 1,
+      value: 1,
+    });
   });
 });

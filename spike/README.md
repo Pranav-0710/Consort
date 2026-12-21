@@ -18,6 +18,7 @@ The team confirmed on 2026-11-12 that coding may start. Use only your own Claude
 | Hook script | registered in `.claude/settings.local.json` (below) | One script for SessionStart, UserPromptSubmit, PostToolUse and Stop. Always logs the redacted payload. Delivers items only when configured. |
 | `npm run settings` | prints your settings | Generates the settings JSON and the MCP command with absolute paths, so you never edit harness code |
 | `npm run redact` | before sharing logs | Removes tokens, emails and home paths from any captured text |
+| `npm run scan` | after each run | Searches relay traffic and logs for provider credentials and the relay token, and prints counts by kind, never values |
 
 Delivery modes, all off by default:
 - **Option (a)** `SPIKE_DELIVER_ON=SessionStart,UserPromptSubmit,PostToolUse`: those hooks return pending items as `additionalContext`. Each item is supplied once per session.
@@ -56,7 +57,7 @@ In PowerShell:
 $env:SPIKE_RELAY_HOST = '0.0.0.0'; $env:SPIKE_TOKEN_FILE = "$HOME\consort-spike-token"; npm run relay -w @consort/spike-harness
 ```
 
-On loopback the relay accepts only requests whose `Host` is `127.0.0.1`, `localhost` or `[::1]` on its port, and POSTs only with `content-type: application/json`. This blocks web pages from injecting items. Sender names come from the `x-spike-participant` header and aren't authenticated, which is fine between trusting testers but never for the product.
+On loopback the relay accepts only requests whose `Host` is `127.0.0.1`, `localhost` or `[::1]` on its port, and POSTs only with `content-type: application/json`. This blocks web pages from injecting items. Sender names come from the `x-spike-participant` header and aren't authenticated, which is fine between trusting testers but never for the product. Each question, answer and acknowledgement also carries the sender's session from the SessionStart handshake (`fromSession`, or `sessionId` on an observation), with a note saying how it was bound or why it wasn't. The model never supplies it (#6).
 
 Copy the token file to the other tester over a private channel. Use this only on a network you trust, and stop the relay when the session ends.
 
@@ -105,6 +106,12 @@ Every hook payload, tool call and relay change is appended, already redacted, to
 
 ```bash
 npm run redact -w @consort/spike-harness -- raw/hooks.jsonl excerpt.jsonl
+```
+
+After each run, check that no credential reached the relay or the logs. Set `SPIKE_TOKEN_FILE` so the relay token is checked too. The scan exits 1 if anything matched:
+
+```bash
+npm run scan -w @consort/spike-harness
 ```
 
 Write results in `docs/capability/` using [TEMPLATE.md](../docs/capability/TEMPLATE.md). Record Observed, Not observed or Inconclusive for each question, never an expected result.

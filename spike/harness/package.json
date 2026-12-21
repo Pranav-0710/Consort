@@ -15,7 +15,8 @@
     "test": "vitest run --passWithNoTests --dir src",
     "relay": "node dist/relay/server.js",
     "settings": "node dist/print-settings.js",
-    "redact": "node dist/redact-cli.js"
+    "redact": "node dist/redact-cli.js",
+    "scan": "node dist/scan-cli.js"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
