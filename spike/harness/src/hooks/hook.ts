@@ -8,6 +8,8 @@
 // At SessionStart it also writes the session-binding handshake (#100): the payload's session_id
 // and source plus this hook's process chain. Reading the chain takes 0.3 to 8 s on Windows, so it
 // runs alongside delivery and is waited for only at SessionStart, after the output is written.
+// A placeholder record goes first, so a hook killed at its timeout still tells the MCP server that
+// a SessionStart happened whose client it cannot name.
 import { isHookEvent, loadConfig, type HarnessConfig, type HookEvent } from '../config.js';
 import { HANDSHAKE_STREAM } from '../handshake/handshake.js';
 import { chainFrom, readProcessTable, type ProcessEntry } from '../handshake/process-chain.js';
@@ -60,6 +62,7 @@ async function main(): Promise<void> {
   }
   const relay = new RelayClient(cfg, cfg.hookDeadlineMs);
   const chainStarted = Date.now();
+  if (event === 'SessionStart') writePlaceholder(cfg);
   const chain =
     event === 'SessionStart'
       ? readProcessTable(CHAIN_TIMEOUT_MS).then(
@@ -75,6 +78,18 @@ async function main(): Promise<void> {
   } finally {
     if (chain) await writeHandshake(cfg, chain, chainStarted);
   }
+}
+
+function writePlaceholder(cfg: HarnessConfig): void {
+  logEvent(cfg, HANDSHAKE_STREAM, {
+    sessionId: 'unknown',
+    source: 'unknown',
+    hookPid: process.pid,
+    hookPpid: process.ppid,
+    chain: null,
+    chainMs: 0,
+    pending: true,
+  });
 }
 
 async function writeHandshake(

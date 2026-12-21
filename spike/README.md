@@ -101,7 +101,7 @@ Then delete `.claude/settings.local.json`, and stop the relay.
 
 ## Logs and records
 
-Every hook payload, tool call and relay change is appended, already redacted, to `raw/{hooks,mcp,relay,errors}.jsonl`. Raw files never leave your machine. Before quoting anything in a record, run it through the redactor and read it yourself:
+Every hook payload, tool call and relay change is appended, already redacted, to `raw/{hooks,mcp,relay,errors}.jsonl`. Each `SessionStart` also appends its session-binding handshake (#100), a placeholder and then the record with the hook's process chain, to `raw/handshakes.jsonl`. Raw files never leave your machine. Before quoting anything in a record, run it through the redactor and read it yourself:
 
 ```bash
 npm run redact -w @consort/spike-harness -- raw/hooks.jsonl excerpt.jsonl

@@ -22,19 +22,24 @@ export interface HandshakeRecord {
   chain: ProcessEntry[] | null;
   chainError?: string;
   chainMs: number;
+  /**
+   * Written before the chain is read, so a hook killed at its timeout still leaves a record. The
+   * same hook's record with a chain supersedes it.
+   */
+  pending?: true;
 }
 
 export interface Binding {
   sessionId: string;
   source: string;
   recordAt: string;
-  /** The nearest process both chains share. */
+  /** The server's own client: the nearest `claude` above both the server and the hook. */
   shared: ProcessEntry;
-  /** How many steps up from the MCP server the shared process is (1 = its parent). */
+  /** How many steps up from the MCP server the client is (1 = its parent). */
   distance: number;
-  /** Whether the shared process is a `claude` executable. When false the match is weak. */
+  /** Always true: only the server's own `claude` can vouch for it. Kept for the log's shape. */
   sharedIsClaude: boolean;
-  /** Other records that matched at the same distance: more than zero means a tie, settled by time. */
+  /** Other records from the same client, older than the one chosen. */
   ties: number;
 }
 
@@ -64,72 +69,94 @@ export function readHandshakes(cfg: Pick<HarnessConfig, 'logDir'>): HandshakeRec
   return records;
 }
 
-/** PIDs a record can match on: its chain, or the hook and its parent when the chain is missing. */
-function recordPids(record: HandshakeRecord): ProcessEntry[] {
-  if (record.chain && record.chain.length > 0) return record.chain;
-  return [
-    { pid: record.hookPid, ppid: record.hookPpid, name: '' },
-    { pid: record.hookPpid, ppid: 0, name: '' },
-  ];
+/** The record's chain, or none when the hook could not read it in time. */
+function chainOf(record: HandshakeRecord): ProcessEntry[] | undefined {
+  return record.chain && record.chain.length > 0 ? record.chain : undefined;
+}
+
+/** The nearest `claude` above the hook: the client whose SessionStart wrote the record. */
+function clientOf(record: HandshakeRecord): ProcessEntry | undefined {
+  return chainOf(record)?.find(isClaudeProcess);
+}
+
+/** For a refusal: the nearest process any record shares with the server, if one does. */
+function nearestMatch(records: readonly HandshakeRecord[], ancestors: readonly ProcessEntry[]): string {
+  let nearest = -1;
+  for (const record of records) {
+    const pids = new Set((chainOf(record) ?? []).map((e) => e.pid));
+    const index = ancestors.findIndex((e) => pids.has(e.pid));
+    if (index >= 0 && (nearest < 0 || index < nearest)) nearest = index;
+  }
+  if (nearest < 0) return '';
+  const shared = ancestors[nearest] as ProcessEntry;
+  return `; nearest match was ${shared.name || 'pid'} ${shared.pid}, ${nearest + 1} levels up`;
 }
 
 /**
- * Picks the record whose chain shares the process nearest to the MCP server. The server's own
- * PID is skipped: a hook is never its descendant. Ties at the same distance go to the newest
- * record, which is how /clear in a running session is told apart from the session it replaced.
+ * Picks the handshake for the MCP server whose ancestry, nearest first, is `serverChain`.
+ *
+ * Only the server's own client may vouch for it, so a record counts only when the nearest
+ * `claude` in its chain is the nearest `claude` above the server. Sharing a process further up is
+ * not enough: an outer claude.exe or a terminal names some other session (#100's headless
+ * --continue run), and so does a `claude -p` started from inside this session, whose chain passes
+ * through this client on the way up. Among this client's records the newest wins, which is how
+ * /clear and /resume are told apart from the session they replaced.
+ *
+ * Unbound is the honest answer when the evidence is missing: no record from this client, a newer
+ * record whose chain was never read (it may be this client's /clear), or no session_id.
  */
 export function chooseHandshake(
   records: readonly HandshakeRecord[],
   serverChain: readonly ProcessEntry[],
 ): BindingResult {
+  const candidates = records.length;
+  const unbound = (reason: string): BindingResult => ({ bound: false, reason, candidates });
   const ancestors = serverChain.slice(1);
-  if (ancestors.length === 0)
-    return { bound: false, reason: 'the MCP server has no known ancestors', candidates: records.length };
-  let best: { record: HandshakeRecord; shared: ProcessEntry; distance: number } | undefined;
-  let ties = 0;
+  if (ancestors.length === 0) return unbound('the MCP server has no known ancestors');
+  const ownIndex = ancestors.findIndex(isClaudeProcess);
+  if (ownIndex < 0) return unbound('no claude process among the MCP server ancestors');
+  const ownClient = ancestors[ownIndex] as ProcessEntry;
+
+  let best: HandshakeRecord | undefined;
+  let matches = 0;
   for (const record of records) {
-    const pids = new Set(recordPids(record).map((p) => p.pid));
-    const index = ancestors.findIndex((p) => pids.has(p.pid));
-    if (index < 0) continue;
-    const distance = index + 1;
-    const shared = ancestors[index] as ProcessEntry;
-    if (!best || distance < best.distance) {
-      best = { record, shared, distance };
-      ties = 0;
-    } else if (distance === best.distance) {
-      ties += 1;
-      if (record.at >= best.record.at) best = { record, shared, distance };
-    }
+    if (clientOf(record)?.pid !== ownClient.pid) continue;
+    matches += 1;
+    if (!best || record.at >= best.at) best = record;
   }
   if (!best)
-    return {
-      bound: false,
-      reason: 'no handshake shares an ancestor with this MCP server',
-      candidates: records.length,
-    };
-  // Only the server's own client may vouch for it. A match further up (an outer claude.exe, a
-  // terminal) names some other session's record: in #100's headless --continue run it picked an
-  // older interactive session. Unbound is the honest answer there, not a guess.
-  const ownClient = ancestors.find(isClaudeProcess);
-  if (!ownClient || best.shared.pid !== ownClient.pid)
-    return {
-      bound: false,
-      reason: ownClient
-        ? `no handshake from this server's own client (claude ${ownClient.pid}); nearest match was ${best.shared.name || 'pid'} ${best.shared.pid}, ${best.distance} levels up`
-        : 'no claude process among the MCP server ancestors',
-      candidates: records.length,
-    };
+    return unbound(
+      `no handshake from this server's own client (claude ${ownClient.pid})${nearestMatch(records, ancestors)}`,
+    );
+
+  // A record without a chain names no client, so it could be this one's. If it is newer than the
+  // best match and its hook never went on to write a chain, this client may have moved to another
+  // session: keeping the old one would be a wrong answer reported as a right one.
+  const since = best.at;
+  const unread = records.find(
+    (record) =>
+      !chainOf(record) &&
+      record.at > since &&
+      !records.some((other) => other.hookPid === record.hookPid && other.at >= record.at && chainOf(other)),
+  );
+  if (unread)
+    return unbound(
+      `a newer handshake (hook ${unread.hookPid} at ${unread.at}) has no process chain, so this client may have changed session`,
+    );
+  if (!best.sessionId || best.sessionId === 'unknown')
+    return unbound(`the handshake from claude ${ownClient.pid} at ${best.at} has no session_id`);
+
   return {
     bound: true,
-    candidates: records.length,
+    candidates,
     binding: {
-      sessionId: best.record.sessionId,
-      source: best.record.source,
-      recordAt: best.record.at,
-      shared: best.shared,
-      distance: best.distance,
-      sharedIsClaude: isClaudeProcess(best.shared),
-      ties,
+      sessionId: best.sessionId,
+      source: best.source,
+      recordAt: best.at,
+      shared: ownClient,
+      distance: ownIndex + 1,
+      sharedIsClaude: true,
+      ties: matches - 1,
     },
   };
 }
