@@ -33,6 +33,12 @@ export const EXAMPLE_PAYLOADS: { readonly [T in CommandType]: Record<string, unk
       acceptance_criteria: [{ id: 'AC1', text: 'A retried charge returns the first result.' }],
     },
   },
+  'agreement.revise': {
+    package_id: id('package'),
+    goal: 'Idempotent charge endpoint',
+    requirements: [{ id: 'R1', text: 'Retries carry a request ID.' }, { text: 'Retries are logged.' }],
+    acceptance_criteria: [{ id: 'AC1', text: 'A retried charge returns the first result.' }],
+  },
   'contract.create': { title: 'Money units', body: 'Amounts are integer cents.', owner_id: id('user') },
   'change_request.propose': {
     target: { kind: 'contract', contract_id: id('contract') },

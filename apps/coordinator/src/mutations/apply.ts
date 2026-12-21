@@ -97,6 +97,7 @@ export const RECORD_TYPE_OF_KIND: Partial<Record<IdKind, RecordType>> = {
   user: 'member',
   feature: 'feature',
   package: 'package',
+  agreement: 'agreement',
   contract: 'contract',
   change_request: 'change_request',
   question: 'question',

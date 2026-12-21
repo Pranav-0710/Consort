@@ -252,6 +252,61 @@ export const MIGRATIONS: readonly Migration[] = [
       )`,
     ],
   },
+  {
+    version: 7,
+    name: 'rooms',
+    statements: [
+      // Feature rooms (#23). `criteria` is a JSON list of {id, text}. A room holds no copy of
+      // its packages' scope: the room view reads the packages and their agreements.
+      `CREATE TABLE features (
+        feature_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        goal TEXT NOT NULL,
+        criteria TEXT NOT NULL,
+        responsible_owner TEXT NOT NULL,
+        created_by TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      )`,
+      // Work packages. `owner_version` is raised by every ownership change (rule H03, #45). Each
+      // package has exactly one agreement, whose `records` version is its current revision.
+      `CREATE TABLE packages (
+        package_id TEXT PRIMARY KEY,
+        feature_id TEXT NOT NULL REFERENCES features (feature_id),
+        title TEXT NOT NULL,
+        owner_user_id TEXT NOT NULL,
+        owner_version INTEGER NOT NULL CHECK (owner_version >= 1),
+        agreement_id TEXT NOT NULL UNIQUE,
+        created_by TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      )`,
+      'CREATE INDEX packages_by_feature ON packages (feature_id, created_at)',
+      // Every revision of every agreement. Only ever inserted: no code updates or deletes a row,
+      // and the primary key stops an insert from overwriting one. Reverting is a new revision.
+      // The list columns are JSON.
+      `CREATE TABLE agreement_revisions (
+        agreement_id TEXT NOT NULL,
+        revision INTEGER NOT NULL CHECK (revision >= 1),
+        goal TEXT NOT NULL,
+        requirements TEXT NOT NULL,
+        exclusions TEXT NOT NULL,
+        acceptance_criteria TEXT NOT NULL,
+        contract_versions TEXT NOT NULL,
+        reason TEXT,
+        revised_by TEXT NOT NULL,
+        revised_at TEXT NOT NULL,
+        PRIMARY KEY (agreement_id, revision)
+      )`,
+      // Every requirement and criterion key an agreement has ever used, so a dropped key is never
+      // issued or accepted again.
+      `CREATE TABLE agreement_keys (
+        agreement_id TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('requirement', 'criterion')),
+        key TEXT NOT NULL,
+        first_revision INTEGER NOT NULL,
+        PRIMARY KEY (agreement_id, kind, key)
+      )`,
+    ],
+  },
 ];
 
 export type MigrationState =

@@ -8,6 +8,7 @@ export const ID_PREFIXES = {
   project: 'prj',
   feature: 'feat',
   package: 'pkg',
+  agreement: 'agr',
   contract: 'ctr',
   change_request: 'cr',
   question: 'q',

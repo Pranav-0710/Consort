@@ -12,6 +12,8 @@ import { DIRECTORY_NAME } from '../directory/name.js';
 import type { Principal } from '../mutations/principal.js';
 import { PRODUCTION_REGISTRY } from '../mutations/production.js';
 import type { AlarmPort } from '../outbox/ports.js';
+import type { Overview, RoomView } from '@consort/protocol';
+
 import type { Replay, Snapshot } from '../replay/replay.js';
 import { errorResponse } from '../worker/routes/commands.js';
 import { IDENTITY_HEADER, isUpgrade } from '../worker/routes/ws.js';
@@ -102,6 +104,16 @@ export class ProjectCoordinator extends DurableObject<ProjectEnv> {
   /** The project's name, remote and the caller's role (#20). */
   summary(principal: Principal): ReadResult<ProjectSummaryValue> {
     return this.#core.summary(principal);
+  }
+
+  /** A feature room from its stored records (#23). */
+  room(principal: Principal, featureId: string): ReadResult<RoomView> {
+    return this.#core.room(principal, featureId);
+  }
+
+  /** Every feature room in the project (#23). */
+  overview(principal: Principal): ReadResult<Overview> {
+    return this.#core.overview(principal);
   }
 
   /** What an invitation offers. The Worker passes the token's hash, never the token. */

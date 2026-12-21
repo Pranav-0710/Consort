@@ -1,6 +1,7 @@
 // @consort/protocol: the command shape, catalogue and validator (#8), the shape of
-// everything the coordinator sends out (#9), command windows and receipts (#11), and HTTP
-// response bodies (#13). Shared by the web client, the adapter and the coordinator.
+// everything the coordinator sends out (#9), command windows and receipts (#11), HTTP response
+// bodies (#13), and room and overview reads (#23). Shared by the web client, the adapter and the
+// coordinator.
 // Runtime-neutral: no Node built-ins, DOM or Cloudflare.
 //
 // Cursor claims are deliberately absent: clients see only the opaque `Cursor` string. The
@@ -24,6 +25,7 @@ export * from './limits.js';
 export * from './projects.js';
 export * from './receipts.js';
 export * from './responses.js';
+export * from './rooms.js';
 export * from './sanitize.js';
 export * from './secrets.js';
 export * from './status.js';

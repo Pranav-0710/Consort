@@ -4,6 +4,7 @@ import { formatId, type CommandType, type Role } from '@consort/protocol';
 
 import { newSession } from '../../src/auth/crypto.js';
 import { MEMBERSHIP_HANDLERS } from '../../src/commands/membership.js';
+import { ROOM_HANDLERS } from '../../src/commands/rooms.js';
 import { CoordinatorCore, type IndexBatch } from '../../src/do/core.js';
 import { MEMBERSHIP_AUTHORITY, invitationTokenHash, policyVersion } from '../../src/membership/store.js';
 import type { Principal } from '../../src/mutations/principal.js';
@@ -12,7 +13,7 @@ import { handleRequest, type CoordinatorStub, type RouterDeps } from '../../src/
 import type { ProjectDirectory } from '../../src/worker/routes/projects.js';
 
 import { clock, directory, T0, WORKER } from './directory.js';
-import { commandText, featureHandler, requestId } from './harness.js';
+import { commandText, requestId } from './harness.js';
 import { testHost } from './sockets.js';
 import { memoryStorage, type TestStorage } from './sqlite.js';
 
@@ -70,7 +71,7 @@ export function world() {
       const core = new CoordinatorCore(storage, {
         registry: createRegistry({
           authority: MEMBERSHIP_AUTHORITY,
-          handlers: [...MEMBERSHIP_HANDLERS, featureHandler],
+          handlers: [...MEMBERSHIP_HANDLERS, ...ROOM_HANDLERS],
         }),
         sockets: host,
         now: () => new Date(time.now()),
@@ -183,6 +184,8 @@ export function world() {
           return result;
         }),
       summary: (who) => guard(() => p.core.summary(who)),
+      room: (who, feature) => guard(() => p.core.room(who, feature)),
+      overview: (who) => guard(() => p.core.overview(who)),
       previewInvitation: (hash) => guard(() => p.core.previewInvitation(hash)),
       acceptInvitation: (who, input) => guard(() => p.core.acceptInvitation(who, input)),
       fetch: () => Promise.reject(new Error('unused')),

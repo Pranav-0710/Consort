@@ -52,6 +52,11 @@ export const ERROR_MESSAGES = {
     'This invitation link is not valid for this project, or it has expired, been revoked or been used.',
   already_a_member: 'You are already a member of this project. Nothing was changed.',
   last_admin: 'This would leave the project without an active admin. Name another member to become an admin.',
+  // Rooms, packages and agreements (#23)
+  owner_ineligible: 'The named owner is not a current contributor or admin of this project.',
+  key_reused:
+    'This requirement or criterion ID was used before and removed, and IDs are never reused. Leave the ID out to get a new one.',
+  duplicate_key: 'The same requirement or criterion ID appears twice in one list.',
   outcome_unknown: 'The outcome is not known yet. Query the request before retrying any external action.',
 
   // Raised by the coordinator's content-safety step (#26).
