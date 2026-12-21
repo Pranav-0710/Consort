@@ -12,10 +12,17 @@
 // back as results.
 import {
   CreateProjectRequestSchema,
+  displayUserCode,
   isId,
   protocolError,
+  StartPairingRequestSchema,
   validateCommandJson,
   type Overview,
+  type PairingKind,
+  type PairingReview,
+  type PollPairingResponse,
+  type StartPairingRequest,
+  type StartPairingResponse,
   type Role,
   type RoomView,
   type CommandCommitted,
@@ -53,6 +60,8 @@ import { roomView } from '../read/room.js';
 import type { Authority, MutationRegistry } from '../mutations/registry.js';
 import { DEFAULT_RETRY_CONFIG, issueWindow, windowScope, type RetryConfig } from '../mutations/windows.js';
 import { DEFAULT_OUTBOX_CONFIG, type OutboxConfig } from '../outbox/config.js';
+import { DEFAULT_PAIRING_CONFIG, type PairingConfig } from '../pairing/config.js';
+import { activeCredential, newCredential, newPairingCodes, stillEntitled } from '../pairing/store.js';
 import { Outbox } from '../outbox/outbox.js';
 import { NO_ALARM, type AlarmPort, type RunTransport } from '../outbox/ports.js';
 import type { AckResult, CancelReason, CarriedInbox, OutboxStatus, ResyncResult } from '../outbox/store.js';
@@ -199,6 +208,15 @@ export interface CoordinatorOptions {
    * logging the error's name only, since messages can carry command content.
    */
   readonly reportError?: (error: unknown) => void;
+  /** Pairing code lifetime, poll interval and pending bound (#21). Provisional. */
+  readonly pairing?: Partial<PairingConfig>;
+}
+
+/** Who a paired credential belongs to, for the Worker's bearer authentication (#21). */
+export interface CredentialIdentity {
+  readonly kind: PairingKind;
+  readonly credential_id: string;
+  readonly user_id: string;
 }
 
 type Standing = { readonly meta: ProjectMeta; readonly authority: Authority };
@@ -660,6 +678,267 @@ export class CoordinatorCore {
   }
 
   /**
+   * Starts pairing a device (#21). Needs no credential: the device has none yet, and the Worker
+   * rate-limits the route. Writes the request with its codes hashed and returns the codes once.
+   * Writes no event, so an unauthenticated caller cannot add to the project's history.
+   */
+  startPairing(input: unknown): ReadResult<StartPairingResponse> {
+    const parsed = StartPairingRequestSchema.safeParse(input);
+    if (!parsed.success) return { ok: false, error: protocolError('invalid_payload', { field: 'body' }) };
+    const { kind, ...details } = parsed.data;
+    const config = this.#pairingConfig;
+    return this.#guarded((sql, now) => {
+      const nowIso = now.toISOString();
+      const pending = sql
+        .exec<{ n: number }>(
+          "SELECT count(*) AS n FROM pairings WHERE state = 'pending' AND expires_at > ?",
+          nowIso,
+        )
+        .one().n;
+      if (pending >= config.maxPending) throw new Rejection(protocolError('limit_exceeded'));
+      const codes = newPairingCodes(sql);
+      const id = newId('pairing');
+      const expiresAt = new Date(now.getTime() + config.codeLifetimeMs).toISOString();
+      sql.exec(
+        "INSERT INTO records (id, type, version, created_at, updated_at) VALUES (?, 'pairing', 1, ?, ?)",
+        id,
+        nowIso,
+        nowIso,
+      );
+      sql.exec(
+        `INSERT INTO pairings (pairing_id, kind, device_code_hash, user_code_hash, details, state, created_at,
+           expires_at)
+         VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)`,
+        id,
+        kind,
+        codes.deviceHash,
+        codes.userHash,
+        JSON.stringify(details),
+        nowIso,
+        expiresAt,
+      );
+      return {
+        ok: true as const,
+        value: {
+          pairing_id: id,
+          device_code: codes.deviceCode,
+          user_code: displayUserCode(codes.userCode),
+          expires_at: expiresAt,
+          interval_seconds: config.pollIntervalSeconds,
+        },
+      };
+    });
+  }
+
+  /**
+   * What a pending request reported about itself, for a signed-in member about to confirm or
+   * deny it (#21). The Worker passes the user code's hash, never the code.
+   */
+  reviewPairing(principal: unknown, userCodeHash: unknown): ReadResult<PairingReview> {
+    if (typeof userCodeHash !== 'string' || !SHA256_HEX.test(userCodeHash))
+      return refuseCode('pairing_invalid');
+    return this.#withStanding(principal, (sql, acting) => {
+      if (acting.kind !== 'human') throw new Rejection(protocolError('principal_not_allowed'));
+      const row = sql
+        .exec<{
+          pairing_id: string;
+          kind: PairingKind;
+          details: string;
+          created_at: string;
+          expires_at: string;
+          version: number;
+        }>(
+          `SELECT p.pairing_id, p.kind, p.details, p.created_at, p.expires_at, r.version
+           FROM pairings p JOIN records r ON r.id = p.pairing_id
+           WHERE p.user_code_hash = ? AND p.state = 'pending' AND p.expires_at > ?`,
+          userCodeHash,
+          this.#nowIso(),
+        )
+        .toArray()[0];
+      if (row === undefined) throw new Rejection(protocolError('pairing_invalid'));
+      // Written by startPairing from the validated request, without its `kind`.
+      const details = JSON.parse(row.details) as Omit<StartPairingRequest, 'kind'>;
+      return {
+        ok: true as const,
+        value: {
+          pairing_id: row.pairing_id,
+          record_version: row.version,
+          kind: row.kind,
+          machine_label: details.machine_label,
+          client: details.client,
+          adapter_version: details.adapter_version,
+          reported_by: 'adapter' as const,
+          checkout: details.checkout ?? null,
+          requested_at: row.created_at,
+          expires_at: row.expires_at,
+        },
+      };
+    });
+  }
+
+  /**
+   * The decision on a request, for the device that holds its code (#21). The first poll after
+   * it was confirmed creates the credential, stores its hash and returns it; every later poll
+   * says `consumed`. The confirming person's standing is checked again here, so removing them or
+   * moving a package in between denies the request instead of issuing it.
+   */
+  pollPairing(deviceCodeHash: unknown): ReadResult<PollPairingResponse> {
+    if (typeof deviceCodeHash !== 'string' || !SHA256_HEX.test(deviceCodeHash)) {
+      return refuseCode('pairing_invalid');
+    }
+    const config = this.#pairingConfig;
+    let events: EventRecord[] = [];
+    const result = this.#guarded((sql, now, meta) => {
+      const nowIso = now.toISOString();
+      const row = sql
+        .exec<{
+          pairing_id: string;
+          kind: PairingKind;
+          state: string;
+          expires_at: string;
+          decided_by: string | null;
+          decision_request_id: string | null;
+          package_ids: string | null;
+        }>(
+          `SELECT pairing_id, kind, state, expires_at, decided_by, decision_request_id, package_ids
+           FROM pairings WHERE device_code_hash = ?`,
+          deviceCodeHash,
+        )
+        .toArray()[0];
+      if (row === undefined) throw new Rejection(protocolError('pairing_invalid'));
+      if (row.state === 'denied') return { ok: true as const, value: { status: 'denied' as const } };
+      if (row.state === 'consumed') return { ok: true as const, value: { status: 'consumed' as const } };
+      if (row.expires_at <= nowIso) return { ok: true as const, value: { status: 'expired' as const } };
+      if (row.state === 'pending') {
+        return {
+          ok: true as const,
+          value: {
+            status: 'pending' as const,
+            expires_at: row.expires_at,
+            interval_seconds: config.pollIntervalSeconds,
+          },
+        };
+      }
+      // Confirmed: issue the credential now, or deny if the confirmation no longer holds.
+      const userId = row.decided_by!;
+      const packageIds = JSON.parse(row.package_ids ?? '[]') as string[];
+      const origin = {
+        actor: { kind: 'system' } as const,
+        source: 'coordinator' as const,
+        request_id: row.decision_request_id!,
+        now: nowIso,
+      };
+      const bump = () =>
+        sql
+          .exec<{ version: number }>(
+            'UPDATE records SET version = version + 1, updated_at = ? WHERE id = ? RETURNING version',
+            nowIso,
+            row.pairing_id,
+          )
+          .one().version;
+      if (!stillEntitled(sql, userId, packageIds)) {
+        sql.exec(
+          "UPDATE pairings SET state = 'denied', deny_reason = 'confirmation_no_longer_valid' WHERE pairing_id = ?",
+          row.pairing_id,
+        );
+        events = [
+          writeEvent(
+            sql,
+            meta,
+            {
+              type: 'pairing.denied',
+              record: { type: 'pairing', id: row.pairing_id, version: bump() },
+              payload: { kind: row.kind, reason: 'confirmation_no_longer_valid' },
+            },
+            origin,
+          ),
+        ];
+        return { ok: true as const, value: { status: 'denied' as const } };
+      }
+      const credential = newCredential(row.kind);
+      sql.exec(
+        "INSERT INTO records (id, type, version, created_at, updated_at) VALUES (?, 'credential', 1, ?, ?)",
+        credential.id,
+        nowIso,
+        nowIso,
+      );
+      sql.exec(
+        `INSERT INTO credentials (credential_id, kind, credential_hash, user_id, package_ids, pairing_id, state,
+           created_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'active', ?)`,
+        credential.id,
+        row.kind,
+        credential.hash,
+        userId,
+        JSON.stringify(packageIds),
+        row.pairing_id,
+        nowIso,
+      );
+      sql.exec(
+        "UPDATE pairings SET state = 'consumed', credential_id = ? WHERE pairing_id = ?",
+        credential.id,
+        row.pairing_id,
+      );
+      events = [
+        writeEvent(
+          sql,
+          meta,
+          {
+            type: 'credential.issued',
+            record: { type: 'credential', id: credential.id, version: 1 },
+            payload: { kind: row.kind, user_id: userId, package_ids: packageIds, pairing_id: row.pairing_id },
+          },
+          origin,
+        ),
+        writeEvent(
+          sql,
+          meta,
+          { type: 'pairing.consumed', record: { type: 'pairing', id: row.pairing_id, version: bump() } },
+          origin,
+        ),
+      ];
+      return {
+        ok: true as const,
+        value: {
+          status: 'issued' as const,
+          project_id: meta.project_id,
+          kind: row.kind,
+          credential_id: credential.id,
+          credential: credential.token,
+          package_ids: packageIds,
+        },
+      };
+    });
+    if (result.ok) this.#afterCommit(events);
+    return result;
+  }
+
+  /**
+   * Who an active paired credential belongs to, for the Worker's bearer authentication (#21).
+   * A revoked credential, or one whose confirming person may no longer act for its packages, is
+   * `unauthenticated`. The Worker passes the credential's hash, never the credential.
+   */
+  authenticateCredential(credentialHash: unknown): ReadResult<CredentialIdentity> {
+    if (typeof credentialHash !== 'string' || !SHA256_HEX.test(credentialHash)) {
+      return refuseCode('unauthenticated');
+    }
+    return this.#guarded((sql) => {
+      const credential = activeCredential(sql, { hash: credentialHash });
+      if (credential === undefined || !stillEntitled(sql, credential.user_id, credential.package_ids)) {
+        throw new Rejection(protocolError('unauthenticated'));
+      }
+      return {
+        ok: true as const,
+        value: {
+          kind: credential.kind,
+          credential_id: credential.credential_id,
+          user_id: credential.user_id,
+        },
+      };
+    });
+  }
+
+  /**
    * A feature room built from its stored records (#23). Any current member may read it; an
    * unknown feature, or one in another project, is `unknown_reference`.
    */
@@ -1019,6 +1298,38 @@ export class CoordinatorCore {
     } catch (failure) {
       // The refusal still stands; without its receipt a retry is checked afresh.
       this.#report(failure);
+    }
+  }
+
+  get #pairingConfig(): PairingConfig {
+    return { ...DEFAULT_PAIRING_CONFIG, ...this.#options.pairing };
+  }
+
+  /**
+   * Runs `body` in one transaction for a request that has no principal yet (pairing). A
+   * Rejection becomes the refusal it carries; anything else rolls back and is internal_error.
+   */
+  #guarded<T extends { readonly ok: boolean }>(
+    body: (sql: SqlPort, now: Date, meta: ProjectMeta) => T,
+  ): T | { readonly ok: false; readonly error: ProtocolError } {
+    if (this.#state.status === 'failed') return refuse('project_unavailable');
+    if (this.#state.status === 'empty') return refuse('project_not_found');
+    let refused: ProtocolError | undefined;
+    try {
+      return this.#storage.transactionSync(() => {
+        try {
+          const sql = this.#storage.sql;
+          const meta = loadMeta(sql);
+          if (meta === undefined) throw new Rejection(protocolError('project_not_found'));
+          return body(sql, this.#now(), meta);
+        } catch (error) {
+          if (error instanceof Rejection) refused = error.error;
+          throw error;
+        }
+      });
+    } catch (error) {
+      if (refused !== undefined) return { ok: false, error: refused };
+      return this.#internalError(error);
     }
   }
 

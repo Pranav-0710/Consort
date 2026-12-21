@@ -12,7 +12,13 @@ import { DIRECTORY_NAME } from '../directory/name.js';
 import type { Principal } from '../mutations/principal.js';
 import { PRODUCTION_REGISTRY } from '../mutations/production.js';
 import type { AlarmPort } from '../outbox/ports.js';
-import type { Overview, RoomView } from '@consort/protocol';
+import type {
+  Overview,
+  PairingReview,
+  PollPairingResponse,
+  RoomView,
+  StartPairingResponse,
+} from '@consort/protocol';
 
 import type { Replay, Snapshot } from '../replay/replay.js';
 import { errorResponse } from '../worker/routes/commands.js';
@@ -23,6 +29,7 @@ import {
   CoordinatorCore,
   type AcceptResult,
   type ApplyResult,
+  type CredentialIdentity,
   type InvitationPreviewValue,
   type ProjectSummaryValue,
   type InitInput,
@@ -104,6 +111,26 @@ export class ProjectCoordinator extends DurableObject<ProjectEnv> {
   /** The project's name, remote and the caller's role (#20). */
   summary(principal: Principal): ReadResult<ProjectSummaryValue> {
     return this.#core.summary(principal);
+  }
+
+  /** Starts pairing a device. Called only by the unauthenticated, rate-limited route (#21). */
+  startPairing(input: unknown): ReadResult<StartPairingResponse> {
+    return this.#core.startPairing(input);
+  }
+
+  /** A pending pairing request for a member. The Worker passes the user code's hash (#21). */
+  reviewPairing(principal: Principal, userCodeHash: string): ReadResult<PairingReview> {
+    return this.#core.reviewPairing(principal, userCodeHash);
+  }
+
+  /** A pairing decision for the device. The Worker passes the device code's hash (#21). */
+  pollPairing(deviceCodeHash: string): ReadResult<PollPairingResponse> {
+    return this.#core.pollPairing(deviceCodeHash);
+  }
+
+  /** Who a paired credential belongs to. The Worker passes the credential's hash (#21). */
+  authenticateCredential(credentialHash: string): ReadResult<CredentialIdentity> {
+    return this.#core.authenticateCredential(credentialHash);
   }
 
   /** A feature room from its stored records (#23). */

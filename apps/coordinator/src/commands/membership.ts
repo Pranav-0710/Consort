@@ -169,7 +169,7 @@ const removeMember = defineHandler({
       { user_id: target, membership_version: version, listed: false },
       context.now,
     );
-    revokeMemberCredentials(context.sql, target);
+    revokeMemberCredentials(context.sql, target, context.now);
     revokeInvitationsBy(context, target);
     keepAnAdmin(context, target);
     return { result: { membership_policy_version: raisePolicy(context.sql) } };

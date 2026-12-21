@@ -307,6 +307,48 @@ export const MIGRATIONS: readonly Migration[] = [
       )`,
     ],
   },
+  {
+    version: 8,
+    name: 'pairings',
+    statements: [
+      // Device-code pairing requests (#21). Codes are kept only as SHA-256 hashes. `details` is
+      // the JSON the adapter reported: machine label, client, adapter version and checkout.
+      // `package_ids` (JSON) and the decision columns are set when someone confirms or denies.
+      `CREATE TABLE pairings (
+        pairing_id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL CHECK (kind IN ('adapter', 'evidence_collector')),
+        device_code_hash TEXT NOT NULL UNIQUE,
+        user_code_hash TEXT NOT NULL UNIQUE,
+        details TEXT NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ('pending', 'confirmed', 'denied', 'consumed')),
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        decided_by TEXT,
+        decided_at TEXT,
+        decision_request_id TEXT,
+        deny_reason TEXT,
+        package_ids TEXT,
+        credential_id TEXT
+      )`,
+      'CREATE INDEX pairings_by_state ON pairings (state, expires_at)',
+      // Platform credentials issued by pairing, stored only as SHA-256 hashes. An adapter's ID is
+      // `cred_`, a collector's `col_`. `user_id` is the person who confirmed it; a collector is
+      // bound to them and to no run. Revocation (#22) keeps the row.
+      `CREATE TABLE credentials (
+        credential_id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL CHECK (kind IN ('adapter', 'evidence_collector')),
+        credential_hash TEXT NOT NULL UNIQUE,
+        user_id TEXT NOT NULL,
+        package_ids TEXT NOT NULL,
+        pairing_id TEXT NOT NULL UNIQUE,
+        state TEXT NOT NULL CHECK (state IN ('active', 'revoked')),
+        created_at TEXT NOT NULL,
+        revoked_at TEXT,
+        revoked_reason TEXT
+      )`,
+      'CREATE INDEX credentials_by_user ON credentials (user_id, state)',
+    ],
+  },
 ];
 
 export type MigrationState =

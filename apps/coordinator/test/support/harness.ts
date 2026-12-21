@@ -49,12 +49,25 @@ export const aliceAgent: Principal = { kind: 'agent_run', user_id: ALICE, connec
 /** The project methods that only creation, the project list and invitations call (#20). */
 export const NO_PROJECT_CALLS: Pick<
   CoordinatorStub,
-  'init' | 'summary' | 'room' | 'overview' | 'previewInvitation' | 'acceptInvitation'
+  | 'init'
+  | 'summary'
+  | 'room'
+  | 'overview'
+  | 'previewInvitation'
+  | 'acceptInvitation'
+  | 'startPairing'
+  | 'reviewPairing'
+  | 'pollPairing'
+  | 'authenticateCredential'
 > = {
   init: () => Promise.reject(new Error('must not be called')),
   summary: () => Promise.reject(new Error('must not be called')),
   room: () => Promise.reject(new Error('must not be called')),
   overview: () => Promise.reject(new Error('must not be called')),
+  startPairing: () => Promise.reject(new Error('must not be called')),
+  reviewPairing: () => Promise.reject(new Error('must not be called')),
+  pollPairing: () => Promise.reject(new Error('must not be called')),
+  authenticateCredential: () => Promise.reject(new Error('must not be called')),
   previewInvitation: () => Promise.reject(new Error('must not be called')),
   acceptInvitation: () => Promise.reject(new Error('must not be called')),
 };
@@ -70,6 +83,10 @@ export const NO_READS: Pick<
   | 'overview'
   | 'previewInvitation'
   | 'acceptInvitation'
+  | 'startPairing'
+  | 'reviewPairing'
+  | 'pollPairing'
+  | 'authenticateCredential'
 > = {
   replay: () => Promise.reject(new Error('must not be called')),
   snapshot: () => Promise.reject(new Error('must not be called')),

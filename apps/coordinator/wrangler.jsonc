@@ -28,5 +28,8 @@
   // Provisional: #69's load tests set the real figure. The namespace ID is unique per account.
   "ratelimits": [
     { "name": "AUTH_RATE_LIMITER", "namespace_id": "1901", "simple": { "limit": 20, "period": 60 } },
+    // Per client, on the unauthenticated pairing routes (#21): starting and polling. Polling every
+    // 5 seconds uses 12 a minute. Provisional, like the one above.
+    { "name": "PAIRING_RATE_LIMITER", "namespace_id": "1902", "simple": { "limit": 60, "period": 60 } },
   ],
 }

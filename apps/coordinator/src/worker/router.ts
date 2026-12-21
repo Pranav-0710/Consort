@@ -5,11 +5,22 @@
 // actor fields in the body are never read as identity: the body's are rejected by validation,
 // and headers are simply not consulted. Browsers authenticate with the session cookie (#19,
 // auth/authenticator.ts); adapters will authenticate with credentials from pairing (#21).
-import { isId, protocolError, type Overview, type ProtocolError, type RoomView } from '@consort/protocol';
+import {
+  isId,
+  protocolError,
+  type Overview,
+  type PairingReview,
+  type PollPairingResponse,
+  type ProtocolError,
+  type RoomView,
+  type StartPairingResponse,
+} from '@consort/protocol';
 
+import { clientKey } from '../auth/routes.js';
 import type {
   AcceptResult,
   ApplyResult,
+  CredentialIdentity,
   InitInput,
   InitResult,
   InvitationPreviewValue,
@@ -25,6 +36,7 @@ import type { SocketIdentity } from '../ws/sockets.js';
 import { errorResponse, getReceipt, postCommand, postCommandWindow } from './routes/commands.js';
 import { getEvents } from './routes/events.js';
 import { postInvitationAccept, postInvitationPreview } from './routes/invitations.js';
+import { postPairingPoll, postPairingReview, postPairingStart } from './routes/pairings.js';
 import { getMyProjects, postProject, type ProjectDirectory } from './routes/projects.js';
 import { getOverview, getRoom } from './routes/rooms.js';
 import { getSnapshot } from './routes/snapshot.js';
@@ -40,6 +52,10 @@ export interface CoordinatorStub {
   summary(principal: Principal): Promise<ReadResult<ProjectSummaryValue>>;
   room(principal: Principal, featureId: string): Promise<ReadResult<RoomView>>;
   overview(principal: Principal): Promise<ReadResult<Overview>>;
+  startPairing(input: unknown): Promise<ReadResult<StartPairingResponse>>;
+  reviewPairing(principal: Principal, userCodeHash: string): Promise<ReadResult<PairingReview>>;
+  pollPairing(deviceCodeHash: string): Promise<ReadResult<PollPairingResponse>>;
+  authenticateCredential(credentialHash: string): Promise<ReadResult<CredentialIdentity>>;
   previewInvitation(tokenHash: string): Promise<ReadResult<InvitationPreviewValue>>;
   acceptInvitation(
     principal: Principal,
@@ -87,10 +103,15 @@ export interface RouterDeps {
    * because adapters send none; a cookie-based authenticator must refuse it (#19, ADR 0002).
    */
   readonly allowedOrigins: readonly string[];
+  /**
+   * Counts a request against a limit, false once it is reached. The unauthenticated pairing
+   * routes (#21) use it; without it they answer 503, so they are never left unlimited.
+   */
+  rateLimit?(key: string): Promise<boolean>;
 }
 
 const PROJECT_ROUTE =
-  /^\/v1\/projects\/([^/]+)\/(commands|command-windows|events|snapshot|ws|invitations|rooms|overview)(?:\/([^/]+))?$/;
+  /^\/v1\/projects\/([^/]+)\/(commands|command-windows|events|snapshot|ws|invitations|rooms|overview|pairings)(?:\/([^/]+))?$/;
 
 /** Routes outside any one project, and the one method each accepts. */
 const TOP_ROUTES: Readonly<Record<string, { kind: 'create' | 'list'; method: string }>> = {
@@ -107,7 +128,11 @@ type Route =
   | { readonly kind: 'ws'; readonly endpoint: SocketEndpoint }
   | { readonly kind: 'invitation'; readonly action: 'preview' | 'accept' }
   | { readonly kind: 'room'; readonly featureId: string }
-  | { readonly kind: 'overview' };
+  | { readonly kind: 'overview' }
+  | { readonly kind: 'pairing'; readonly action: 'start' | 'poll' | 'review' };
+
+/** Routes a device without a credential calls: rate-limited instead of authenticated (#21). */
+const UNAUTHENTICATED: ReadonlySet<string> = new Set(['start', 'poll']);
 
 /** The route and the one method it accepts, or undefined for anything else. */
 function route(name: string, rest: string | undefined): { route: Route; method: string } | undefined {
@@ -125,6 +150,9 @@ function route(name: string, rest: string | undefined): { route: Route; method: 
     return { route: { kind: 'room', featureId: rest }, method: 'GET' };
   }
   if (name === 'overview' && rest === undefined) return { route: { kind: 'overview' }, method: 'GET' };
+  if (name === 'pairings' && (rest === undefined || rest === 'poll' || rest === 'review')) {
+    return { route: { kind: 'pairing', action: rest ?? 'start' }, method: 'POST' };
+  }
   if (name === 'ws' && (rest === 'web' || rest === 'adapter')) {
     return { route: { kind: 'ws', endpoint: rest }, method: 'GET' };
   }
@@ -148,6 +176,16 @@ export async function handleRequest(request: Request, deps: RouterDeps): Promise
   const browserOnly = found.route.kind === 'ws' && found.route.endpoint === 'web';
   if ((origin !== null || browserOnly) && !deps.allowedOrigins.includes(origin ?? '')) {
     return errorResponse(protocolError('origin_refused'));
+  }
+
+  // Starting and polling a pairing come from a device with no credential yet (#21).
+  if (found.route.kind === 'pairing' && UNAUTHENTICATED.has(found.route.action)) {
+    if (deps.rateLimit === undefined) return errorResponse(protocolError('project_unavailable'));
+    if (!(await deps.rateLimit(`pairing:${clientKey(request)}`))) {
+      return errorResponse(protocolError('limit_exceeded'));
+    }
+    const stub = deps.coordinatorFor(projectId);
+    return found.route.action === 'start' ? postPairingStart(request, stub) : postPairingPoll(request, stub);
   }
 
   // Before authentication too, so checking a socket's session, which records it (#19), only
@@ -179,6 +217,8 @@ export async function handleRequest(request: Request, deps: RouterDeps): Promise
       return getRoom(stub, principal, found.route.featureId);
     case 'overview':
       return getOverview(stub, principal);
+    case 'pairing':
+      return postPairingReview(request, stub, principal);
     case 'invitation':
       return found.route.action === 'preview'
         ? postInvitationPreview(request, stub, deps.projects)

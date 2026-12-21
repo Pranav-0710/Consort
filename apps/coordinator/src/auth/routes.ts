@@ -175,7 +175,8 @@ const now = (deps: AuthDeps) => (deps.now ?? Date.now)();
 const redirectUri = (url: URL) => `${url.origin}/auth/github/callback`;
 
 /** Cloudflare sets `CF-Connecting-IP` on every request; it is the key, never logged. */
-const clientKey = (request: Request) => request.headers.get('cf-connecting-ip') ?? 'unknown';
+/** Who a rate limit counts against: the connecting address Cloudflare reports. */
+export const clientKey = (request: Request) => request.headers.get('cf-connecting-ip') ?? 'unknown';
 
 function noStore(cookies: readonly string[] = []): Headers {
   const headers = new Headers({ 'cache-control': 'no-store' });

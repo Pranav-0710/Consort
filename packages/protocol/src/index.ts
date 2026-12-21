@@ -1,6 +1,6 @@
 // @consort/protocol: the command shape, catalogue and validator (#8), the shape of
 // everything the coordinator sends out (#9), command windows and receipts (#11), HTTP response
-// bodies (#13), and room and overview reads (#23). Shared by the web client, the adapter and the
+// bodies (#13), room and overview reads (#23), and device-code pairing (#21). Shared by the web client, the adapter and the
 // coordinator.
 // Runtime-neutral: no Node built-ins, DOM or Cloudflare.
 //
@@ -22,6 +22,7 @@ export * from './identity.js';
 export * from './ids.js';
 export * from './inbox.js';
 export * from './limits.js';
+export * from './pairings.js';
 export * from './projects.js';
 export * from './receipts.js';
 export * from './responses.js';
