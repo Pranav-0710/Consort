@@ -7,20 +7,30 @@
 import { DurableObject } from 'cloudflare:workers';
 
 import type { StoragePort } from '../db/sql.js';
+import type { Directory } from '../directory/directory.js';
+import { DIRECTORY_NAME } from '../directory/name.js';
 import type { Principal } from '../mutations/principal.js';
 import { PRODUCTION_REGISTRY } from '../mutations/production.js';
 import type { AlarmPort } from '../outbox/ports.js';
+import type { Replay, Snapshot } from '../replay/replay.js';
+import { errorResponse } from '../worker/routes/commands.js';
+import { IDENTITY_HEADER, isUpgrade } from '../worker/routes/ws.js';
+import type { WebClosure, WebClosureResult } from '../ws/sessions.js';
 
 import {
   CoordinatorCore,
+  type AcceptResult,
   type ApplyResult,
+  type InvitationPreviewValue,
+  type ProjectSummaryValue,
   type InitInput,
   type InitResult,
+  type ReadResult,
   type ReceiptResult,
   type WindowResult,
 } from './core.js';
 
-function storagePort(storage: DurableObjectStorage): StoragePort {
+export function storagePort(storage: DurableObjectStorage): StoragePort {
   return {
     sql: storage.sql,
     transactionSync: (fn) => storage.transactionSync(fn),
@@ -31,7 +41,7 @@ function storagePort(storage: DurableObjectStorage): StoragePort {
  * The object's one alarm. Setting it is a storage write, so it commits like one. A failed write
  * calls `onFailure`, so the core forgets the value it thought it set and writes it again.
  */
-function alarmPort(storage: DurableObjectStorage, onFailure: () => void): AlarmPort {
+export function alarmPort(storage: DurableObjectStorage, onFailure: () => void): AlarmPort {
   const failed = (error: unknown) => {
     console.error('alarm update failed', error instanceof Error ? error.name : 'unknown');
     onFailure();
@@ -42,14 +52,19 @@ function alarmPort(storage: DurableObjectStorage, onFailure: () => void): AlarmP
   };
 }
 
-export class ProjectCoordinator extends DurableObject {
+/** A project reaches the Directory only to keep its project index current (#20). */
+export interface ProjectEnv {
+  readonly DIRECTORY: DurableObjectNamespace<Directory>;
+}
+
+export class ProjectCoordinator extends DurableObject<ProjectEnv> {
   readonly #core: CoordinatorCore;
 
-  constructor(ctx: DurableObjectState, env: Cloudflare.Env) {
+  constructor(ctx: DurableObjectState, env: ProjectEnv) {
     super(ctx, env);
-    // No transport until #13 adds adapter sockets: every run is offline, so nothing is sent.
     this.#core = new CoordinatorCore(storagePort(ctx.storage), {
       registry: PRODUCTION_REGISTRY,
+      sockets: { sockets: (tag) => ctx.getWebSockets(tag) },
       alarm: alarmPort(ctx.storage, () => this.#core.alarmWriteFailed()),
     });
     void ctx.blockConcurrencyWhile(async () => {
@@ -57,9 +72,21 @@ export class ProjectCoordinator extends DurableObject {
     });
   }
 
-  /** Outbox retries (#12). Delivery never throws, so the runtime never retries this handler. */
-  override alarm(): void {
+  /**
+   * Outbox retries (#12), session expiry (#19) and index updates (#20). Never throws, so the
+   * runtime never retries it: a failed delivery is retried from the object's own schedule.
+   */
+  override async alarm(): Promise<void> {
     this.#core.deliver();
+    const batch = this.#core.claimIndexUpdates();
+    if (batch === undefined) return;
+    try {
+      const directory = this.env.DIRECTORY.get(this.env.DIRECTORY.idFromName(DIRECTORY_NAME));
+      const result = await directory.applyIndexUpdates(batch);
+      this.#core.indexDelivered(batch, result.ok ? undefined : new Error(result.code));
+    } catch (error) {
+      this.#core.indexDelivered(batch, error);
+    }
   }
 
   /** Creates the project. Called only by the project-creation route (#20). */
@@ -70,6 +97,20 @@ export class ProjectCoordinator extends DurableObject {
     if (name !== undefined && name !== input.project_id)
       throw new TypeError('init: wrong object for project');
     return this.#core.init(input);
+  }
+
+  /** The project's name, remote and the caller's role (#20). */
+  summary(principal: Principal): ReadResult<ProjectSummaryValue> {
+    return this.#core.summary(principal);
+  }
+
+  /** What an invitation offers. The Worker passes the token's hash, never the token. */
+  previewInvitation(tokenHash: string): ReadResult<InvitationPreviewValue> {
+    return this.#core.previewInvitation(tokenHash);
+  }
+
+  acceptInvitation(principal: Principal, input: { request_id: string; token_hash: string }): AcceptResult {
+    return this.#core.acceptInvitation(principal, input);
   }
 
   /** The principal is derived by the Worker from authentication, never read from the command. */
@@ -85,5 +126,52 @@ export class ProjectCoordinator extends DurableObject {
   /** The principal's own receipt for a request (#11). */
   readReceipt(principal: Principal, requestId: string): ReceiptResult {
     return this.#core.readReceipt(principal, requestId);
+  }
+
+  /** The next batch after a cursor (#13). */
+  replay(principal: Principal, cursor: string | null): ReadResult<Replay> {
+    return this.#core.replay(principal, cursor);
+  }
+
+  /** The principal's current view (#13). */
+  snapshot(principal: Principal): ReadResult<Snapshot> {
+    return this.#core.snapshot(principal);
+  }
+
+  /** Ends web sessions here. Called only by the Directory (#19, ADR 0002 "Closing sockets"). */
+  closeSubscriptions(closure: WebClosure): WebClosureResult {
+    return this.#core.endWebSessions(closure);
+  }
+
+  /** WebSocket upgrades from the Worker (worker/routes/ws.ts), and nothing else. */
+  override fetch(request: Request): Response {
+    if (!isUpgrade(request)) return new Response(null, { status: 426 });
+    const opened = this.#core.openSocket(parseJson(request.headers.get(IDENTITY_HEADER)));
+    if (!opened.ok) return errorResponse(opened.error);
+    const { 0: client, 1: server } = new WebSocketPair();
+    // Hibernation: the object may leave memory while the socket stays open.
+    this.ctx.acceptWebSocket(server, [...opened.tags]);
+    server.serializeAttachment(opened.attachment);
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  override webSocketMessage(socket: WebSocket, message: string | ArrayBuffer): void {
+    this.#core.socketMessage(socket, message);
+  }
+
+  override webSocketClose(socket: WebSocket): void {
+    this.#core.socketClosed(socket);
+  }
+
+  override webSocketError(socket: WebSocket): void {
+    this.#core.socketClosed(socket);
+  }
+}
+
+function parseJson(text: string | null): unknown {
+  try {
+    return text === null ? undefined : JSON.parse(text);
+  } catch {
+    return undefined;
   }
 }

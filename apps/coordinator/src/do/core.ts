@@ -11,10 +11,14 @@
 // Every public method is synchronous and never throws: refusals and rolled-back failures come
 // back as results.
 import {
+  CreateProjectRequestSchema,
   isId,
   protocolError,
   validateCommandJson,
+  type Role,
+  type CommandCommitted,
   type CommandWindow,
+  type ErrorCode,
   type EventRecord,
   type ProtocolError,
   type ReceiptStatus,
@@ -30,6 +34,15 @@ import {
   type MutationOptions,
   type ProjectMeta,
 } from '../mutations/apply.js';
+import {
+  activeMember,
+  admit,
+  INDEX_BATCH,
+  INDEX_RETRY_MAX_MS,
+  INDEX_RETRY_MS,
+  queueIndexUpdate,
+  raisePolicy,
+} from '../membership/store.js';
 import { newId } from '../mutations/ids.js';
 import { isPrincipal, principalKey, type Principal } from '../mutations/principal.js';
 import { pruneExpired, receiptStatus, writeReceipt } from '../mutations/receipts.js';
@@ -37,19 +50,41 @@ import type { Authority, MutationRegistry } from '../mutations/registry.js';
 import { DEFAULT_RETRY_CONFIG, issueWindow, windowScope, type RetryConfig } from '../mutations/windows.js';
 import { DEFAULT_OUTBOX_CONFIG, type OutboxConfig } from '../outbox/config.js';
 import { Outbox } from '../outbox/outbox.js';
-import { NO_ALARM, NO_TRANSPORT, type AlarmPort, type RunTransport } from '../outbox/ports.js';
-import type { AckResult, CancelReason, OutboxStatus, ResyncResult } from '../outbox/store.js';
+import { NO_ALARM, type AlarmPort, type RunTransport } from '../outbox/ports.js';
+import type { AckResult, CancelReason, CarriedInbox, OutboxStatus, ResyncResult } from '../outbox/store.js';
+import { viewFor, type View } from '../replay/cursor.js';
+import {
+  DEFAULT_REPLAY_CONFIG,
+  replay,
+  takeSnapshot,
+  type Replay,
+  type ReplayConfig,
+  type Snapshot,
+} from '../replay/replay.js';
+import {
+  isSocketIdentity,
+  NO_SOCKETS,
+  type Socket,
+  type SocketHost,
+  type SubscriptionFilter,
+} from '../ws/sockets.js';
+import {
+  earliestRevokedExpiry,
+  isWebClosure,
+  pruneRevoked,
+  recordClosure,
+  type WebClosureResult,
+} from '../ws/sessions.js';
+import { Subscriptions, type ClosingReason, type OpenResult } from '../ws/subscriptions.js';
 
+import { SharedAlarm } from './alarms.js';
+
+/**
+ * `POST /commands`. Its shape lives in the protocol (CommandResponseSchema); the refusal keeps
+ * `ProtocolError`, which the schema's `ProtocolErrorSchema` describes.
+ */
 export type ApplyResult =
-  | {
-      readonly ok: true;
-      readonly request_id: string;
-      readonly outcome: 'committed';
-      readonly events: readonly { readonly seq: number; readonly type: string }[];
-      readonly result: Record<string, unknown>;
-      /** True when this is the retained outcome of an earlier identical request. */
-      readonly replayed: boolean;
-    }
+  | (Omit<CommandCommitted, 'events'> & { readonly events: readonly CommandCommitted['events'][number][] })
   | { readonly ok: false; readonly error: ProtocolError; readonly replayed?: true };
 
 export type WindowResult =
@@ -60,17 +95,77 @@ export type ReceiptResult =
   | { readonly ok: true; readonly receipt: ReceiptStatus }
   | { readonly ok: false; readonly error: ProtocolError };
 
+export type ReadResult<T> =
+  { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: ProtocolError };
+
 export interface InitInput {
   readonly project_id: string;
-  /** The creating user, who #20 makes the first admin. */
+  /** The creating user, who becomes the first admin. */
   readonly created_by: string;
   /** The creating request, recorded as the cause of `project.created`. */
   readonly request_id: string;
+  /** Required by the creation route (#20). Optional here only for tests of other features. */
+  readonly name?: string;
+  readonly repository_remote?: string;
 }
 
 export type InitResult =
   | { readonly ok: true; readonly project_id: string; readonly recovery_epoch: string }
-  | { readonly ok: false; readonly reason: 'exists' | 'unavailable' };
+  /**
+   * The object already holds a project. `created_by` and `request_id` say who created it and
+   * with which request, so the Directory can tell its own earlier attempt from anything else
+   * (ADR 0002, "What init answers").
+   */
+  | {
+      readonly ok: false;
+      readonly reason: 'exists';
+      readonly created_by: string;
+      readonly request_id: string | null;
+    }
+  /** `deleted` is answered for a tombstoned project once deletion (#73) exists. */
+  | { readonly ok: false; readonly reason: 'deleted' | 'unavailable' };
+
+/** What every member sees of the project, for the project list (#20). */
+export interface ProjectSummaryValue {
+  readonly project_id: string;
+  readonly name: string;
+  readonly repository_remote: string;
+  readonly role: Role;
+}
+
+/** What an invitation link shows before it is accepted: no more than this. */
+export interface InvitationPreviewValue {
+  readonly project_name: string;
+  readonly role: Role;
+  readonly invited_by: string;
+}
+
+export type AcceptResult =
+  | {
+      readonly ok: true;
+      readonly project_id: string;
+      readonly role: Role;
+      readonly replayed: boolean;
+    }
+  | { readonly ok: false; readonly error: ProtocolError };
+
+/** Index updates for the Directory (ADR 0002, "The project index is a hint"). */
+export interface IndexUpdate {
+  readonly user_id: string;
+  readonly membership_version: number;
+  readonly listed: boolean;
+}
+
+export interface IndexBatch {
+  readonly project_id: string;
+  readonly updates: readonly IndexUpdate[];
+}
+
+/** Shown for a project created before names existed (#20). None was ever deployed. */
+const UNNAMED = { name: 'Untitled project', repository_remote: 'unknown/unknown' } as const;
+
+/** A failing index delivery is reported once its oldest update is this old. */
+const INDEX_REPORT_AFTER_MS = 60 * 60 * 1000;
 
 export interface CoordinatorOptions {
   readonly registry: MutationRegistry;
@@ -79,13 +174,17 @@ export interface CoordinatorOptions {
   /** Window duration, receipt grace period and storage limits. Provisional (#69). */
   readonly retry?: Partial<RetryConfig>;
   /**
-   * Called only after a commit, with the events it wrote, for web subscribers (#13). The event
-   * log already holds them, so a failure here loses nothing (stress C03).
+   * Called only after a commit, with the events it wrote, before web subscribers are brought
+   * up to date. The event log already holds them, so a failure here loses nothing (stress C03).
    */
   readonly broadcast?: (events: readonly EventRecord[]) => void;
-  /** Agent adapter connections (#13). Defaults to none, so nothing is sent. */
+  /** The object's WebSockets (#13). Defaults to none. */
+  readonly sockets?: SocketHost;
+  /** Replay batch limits. Provisional (#69). */
+  readonly replay?: Partial<ReplayConfig>;
+  /** Agent adapter connections. Defaults to the adapter sockets. */
   readonly transport?: RunTransport;
-  /** The object's alarm, which drives outbox retries (#12). */
+  /** The object's alarm, which drives outbox retries (#12) and session expiry (#19). */
   readonly alarm?: AlarmPort;
   /** Outbox retry timing and limits. Provisional (#69). */
   readonly outbox?: Partial<OutboxConfig>;
@@ -104,19 +203,45 @@ export class CoordinatorCore {
   readonly #storage: StoragePort;
   readonly #options: CoordinatorOptions;
   readonly #retry: RetryConfig;
+  readonly #replay: ReplayConfig;
+  readonly #outboxConfig: OutboxConfig;
   readonly #outbox: Outbox;
+  readonly #subscriptions: Subscriptions;
+  readonly #alarm: SharedAlarm;
+  readonly #sessionAlarm: AlarmPort;
+  readonly #indexAlarm: AlarmPort;
+  /** The session alarm's current time, so opening a socket only ever brings it forward. */
+  #sessionAlarmAt: number | undefined;
   #state: MigrationState = { status: 'empty' };
 
   constructor(storage: StoragePort, options: CoordinatorOptions) {
     this.#storage = storage;
     this.#options = options;
     this.#retry = { ...DEFAULT_RETRY_CONFIG, ...options.retry };
+    this.#replay = { ...DEFAULT_REPLAY_CONFIG, ...options.replay };
+    this.#subscriptions = new Subscriptions({
+      host: options.sockets ?? NO_SOCKETS,
+      config: this.#replay,
+      now: () => this.#now(),
+      report: (error) => this.#report(error),
+      withStanding: (principal, body) =>
+        this.#withStanding(principal, (sql, _acting, standing) => body(sql, standing)),
+      runs: {
+        connected: (runId) => this.runConnected(runId),
+        acknowledge: (runId, seq) => this.acknowledgeDelivery(runId, seq),
+        resyncCompleted: (runId, boundarySeq, carried) => this.resyncCompleted(runId, boundarySeq, carried),
+      },
+    });
+    this.#alarm = new SharedAlarm(options.alarm ?? NO_ALARM);
+    this.#sessionAlarm = this.#alarm.slot('sessions');
+    this.#indexAlarm = this.#alarm.slot('index');
+    this.#outboxConfig = { ...DEFAULT_OUTBOX_CONFIG, ...options.outbox };
     this.#outbox = new Outbox({
       storage,
       authority: options.registry.authority,
-      transport: options.transport ?? NO_TRANSPORT,
-      alarm: options.alarm ?? NO_ALARM,
-      config: { ...DEFAULT_OUTBOX_CONFIG, ...options.outbox },
+      transport: options.transport ?? this.#subscriptions.transport,
+      alarm: this.#alarm.slot('outbox'),
+      config: this.#outboxConfig,
       now: () => this.#now(),
       random: options.random ?? Math.random,
       published: (events) => this.#broadcast(events),
@@ -126,19 +251,158 @@ export class CoordinatorCore {
 
   /**
    * Runs once per object start, inside blockConcurrencyWhile. Writes nothing to a fresh object.
-   * Re-arms the delivery alarm from the outbox, since no timer survives a restart (rule H10).
+   * Re-arms the alarm from the outbox and the open sockets, since no timer survives a restart
+   * (rule H10).
    */
   start(): MigrationState {
     this.#state = tableExists(this.#storage.sql, 'schema_migrations')
       ? applyMigrations(this.#storage, this.#migrations, () => this.#nowIso())
       : { status: 'empty' };
-    if (this.#state.status === 'ready') this.#outbox.rearm();
+    if (this.#state.status === 'ready') {
+      this.#alarm.batch(() => {
+        this.#outbox.rearm();
+        this.#rearmSessions();
+        this.#rearmIndex();
+      });
+    }
     return this.#state;
   }
 
-  /** The alarm handler: sends every due outbox row to its connected run, then re-arms. */
+  /**
+   * The alarm handler: closes sockets whose session expired, forgets revoked sessions that have
+   * expired, sends every due outbox row to its connected run, then re-arms. Never throws.
+   */
   deliver(): void {
-    if (this.#state.status === 'ready') this.#outbox.onAlarm();
+    this.#alarm.fired();
+    if (this.#state.status !== 'ready') return;
+    this.#alarm.batch(() => {
+      try {
+        this.#subscriptions.closeExpired();
+        this.#storage.transactionSync(() => pruneRevoked(this.#storage.sql, this.#now().getTime()));
+      } catch (error) {
+        this.#report(error);
+      }
+      this.#outbox.onAlarm();
+      this.#rearmSessions();
+      this.#rearmIndex();
+    });
+  }
+
+  /**
+   * Takes the index updates that are due, and schedules each one's retry before it is sent, so
+   * a delivery that dies is tried again. The caller sends them to the Directory and then calls
+   * `indexDelivered`. Undefined when there is nothing to send.
+   */
+  claimIndexUpdates(): IndexBatch | undefined {
+    if (this.#state.status !== 'ready') return undefined;
+    try {
+      const now = this.#now().getTime();
+      const batch = this.#storage.transactionSync(() => {
+        const sql = this.#storage.sql;
+        const meta = loadMeta(sql);
+        if (meta === undefined) return undefined;
+        const rows = sql
+          .exec<{ user_id: string; membership_version: number; listed: number; attempts: number }>(
+            `SELECT user_id, membership_version, listed, attempts FROM index_updates
+             WHERE next_attempt_at <= ? ORDER BY next_attempt_at LIMIT ?`,
+            new Date(now).toISOString(),
+            INDEX_BATCH,
+          )
+          .toArray();
+        for (const row of rows) {
+          const delay = Math.min(INDEX_RETRY_MS * 2 ** row.attempts, INDEX_RETRY_MAX_MS);
+          sql.exec(
+            'UPDATE index_updates SET attempts = attempts + 1, next_attempt_at = ? WHERE user_id = ?',
+            new Date(now + delay).toISOString(),
+            row.user_id,
+          );
+        }
+        if (rows.length === 0) return undefined;
+        return {
+          project_id: meta.project_id,
+          updates: rows.map((row) => ({
+            user_id: row.user_id,
+            membership_version: row.membership_version,
+            listed: row.listed === 1,
+          })),
+        };
+      });
+      this.#rearmIndex();
+      return batch;
+    } catch (error) {
+      this.#report(error);
+      return undefined;
+    }
+  }
+
+  /**
+   * The Directory applied these updates. A newer update queued since for the same user stays.
+   * With `failed`, nothing is removed, and a failure lasting an hour is reported.
+   */
+  indexDelivered(batch: IndexBatch, failed?: unknown): void {
+    if (this.#state.status !== 'ready') return;
+    try {
+      if (failed !== undefined) {
+        const oldest = this.#storage.sql
+          .exec<{ at: string | null }>('SELECT min(created_at) AS at FROM index_updates')
+          .one().at;
+        if (oldest !== null && this.#now().getTime() - Date.parse(oldest) >= INDEX_REPORT_AFTER_MS) {
+          this.#report(failed);
+        }
+        return;
+      }
+      this.#storage.transactionSync(() => {
+        for (const update of batch.updates) {
+          this.#storage.sql.exec(
+            'DELETE FROM index_updates WHERE user_id = ? AND membership_version = ?',
+            update.user_id,
+            update.membership_version,
+          );
+        }
+      });
+      // More may be due at once.
+      this.#rearmIndex();
+    } catch (error) {
+      this.#report(error);
+    }
+  }
+
+  #rearmIndex(): void {
+    if (this.#state.status !== 'ready') return;
+    try {
+      const next = this.#storage.sql
+        .exec<{ at: string | null }>('SELECT min(next_attempt_at) AS at FROM index_updates')
+        .one().at;
+      if (next === null) this.#indexAlarm.clear();
+      else {
+        const floor = this.#now().getTime() + this.#outboxConfig.minAlarmDelayMs;
+        this.#indexAlarm.set(Math.max(Date.parse(next), floor));
+      }
+    } catch (error) {
+      this.#report(error);
+    }
+  }
+
+  /** Sets the session alarm for the next socket expiry or revoked session to forget. */
+  #rearmSessions(): void {
+    try {
+      const times = [this.#subscriptions.earliestExpiry(), earliestRevokedExpiry(this.#storage.sql)].filter(
+        (at) => at !== undefined,
+      );
+      this.#sessionAlarmAt = undefined;
+      if (times.length === 0) this.#sessionAlarm.clear();
+      else this.#wakeSessionsBy(Math.min(...times));
+    } catch (error) {
+      this.#report(error);
+    }
+  }
+
+  #wakeSessionsBy(atMs: number): void {
+    // Never sooner than the minimum delay, so a socket that will not close can't make it spin.
+    const at = Math.max(atMs, this.#now().getTime() + this.#outboxConfig.minAlarmDelayMs);
+    if (this.#sessionAlarmAt !== undefined && this.#sessionAlarmAt <= at) return;
+    this.#sessionAlarmAt = at;
+    this.#sessionAlarm.set(at);
   }
 
   /** A run's adapter connected (#13): it is sent everything it has not acknowledged. */
@@ -167,9 +431,10 @@ export class CoordinatorCore {
   /**
    * The run, marked for a resync when its outbox filled, took a snapshot of project state as of
    * event `boundarySeq` (#13). If the snapshot covers every item it was not sent, its backlog up
-   * to the boundary is settled as superseded and items are queued for it again.
+   * to the boundary is settled and items are queued for it again: what the snapshot carried
+   * (`carried`) as acknowledged, the rest as superseded.
    */
-  resyncCompleted(runId: string, boundarySeq: number): ResyncResult | undefined {
+  resyncCompleted(runId: string, boundarySeq: number, carried?: CarriedInbox): ResyncResult | undefined {
     if (
       this.#state.status !== 'ready' ||
       !isId('run', runId) ||
@@ -178,11 +443,12 @@ export class CoordinatorCore {
     ) {
       return undefined;
     }
-    return this.#outbox.resyncCompleted(runId, boundarySeq);
+    return this.#outbox.resyncCompleted(runId, boundarySeq, carried);
   }
 
   /** The runtime could not write the alarm; the next re-arm writes it again. */
   alarmWriteFailed(): void {
+    this.#alarm.forget();
     this.#outbox.forgetAlarm();
   }
 
@@ -192,18 +458,92 @@ export class CoordinatorCore {
     return this.#outbox.status(runId);
   }
 
+  /** The next batch after a cursor, or why the caller needs a snapshot first (#13). */
+  replay(principal: unknown, cursor: unknown): ReadResult<Replay> {
+    const at = typeof cursor === 'string' ? cursor : null;
+    return this.#read(principal, (sql, view) =>
+      replay(sql, view, at, this.#replay, (error) => this.#report(error)),
+    );
+  }
+
+  /** The caller's current view at a recorded event boundary, and the cursor that follows it. */
+  snapshot(principal: unknown): ReadResult<Snapshot> {
+    return this.#read(principal, takeSnapshot);
+  }
+
+  /** Authorizes a new WebSocket. The runtime accepts it with the returned tags and attachment. */
+  openSocket(identity: unknown): OpenResult {
+    if (!isSocketIdentity(identity)) return this.#internalError(new TypeError('malformed socket identity'));
+    const opened = this.#subscriptions.open(identity);
+    // Fencing an older connection may have taken the run offline.
+    if (opened.ok) {
+      this.#outbox.rearm();
+      // The runtime lists the socket only once it is accepted, so its expiry is taken from here.
+      const expiresAt = opened.attachment.session?.expires_at;
+      if (expiresAt !== undefined) this.#wakeSessionsBy(expiresAt);
+    }
+    return opened;
+  }
+
+  socketMessage(socket: Socket, data: unknown): void {
+    this.#subscriptions.message(socket, data);
+  }
+
+  socketClosed(socket: Socket): void {
+    this.#subscriptions.gone(socket);
+    if (this.#state.status === 'ready') this.#outbox.rearm();
+  }
+
+  /**
+   * Closes every matching subscription with a `closing` frame and a close code, and returns how
+   * many. For membership changes (#20) and revocation (#22), after their commit.
+   */
+  closeSubscriptions(filter: SubscriptionFilter, reason: ClosingReason, code?: ErrorCode): number {
+    const closed = this.#subscriptions.close(filter, reason, code);
+    if (this.#state.status === 'ready') this.#outbox.rearm();
+    return closed;
+  }
+
+  /**
+   * Ends web sessions here, for the Directory (#19): records the closure, so an upgrade already
+   * on its way is refused, then closes the matching sockets. Repeating it is harmless. An object
+   * that holds no project has no sockets, and stays empty (rule H11). Never throws.
+   */
+  endWebSessions(closure: unknown): WebClosureResult {
+    if (this.#state.status === 'failed') return { ok: false };
+    if (this.#state.status === 'empty') return { ok: true, closed: 0 };
+    try {
+      if (!isWebClosure(closure)) throw new TypeError('malformed web closure');
+      this.#storage.transactionSync(() => recordClosure(this.#storage.sql, closure, this.#now().getTime()));
+      const filter =
+        'kind' in closure ? { below_epoch: closure.below_epoch } : { credential: closure.credential };
+      const closed = this.#subscriptions.close(filter, 'revoked', 'unauthenticated');
+      if (!('kind' in closure)) this.#wakeSessionsBy(closure.until);
+      return { ok: true, closed };
+    } catch (error) {
+      this.#report(error);
+      return { ok: false };
+    }
+  }
+
   get state(): MigrationState {
     return this.#state;
   }
 
-  /** The only way to create a project. Generates a fresh random recovery epoch. */
+  /**
+   * The only way to create a project. Generates a fresh random recovery epoch and makes the
+   * creator its first admin. Throws on malformed input, which only a bug in the caller sends.
+   */
   init(input: InitInput): InitResult {
     if (
       !isId('project', input.project_id) ||
       !isId('user', input.created_by) ||
-      !isId('request', input.request_id)
+      !isId('request', input.request_id) ||
+      (input.name !== undefined && !CreateProjectRequestSchema.shape.name.safeParse(input.name).success) ||
+      (input.repository_remote !== undefined &&
+        !CreateProjectRequestSchema.shape.repository_remote.safeParse(input.repository_remote).success)
     ) {
-      throw new TypeError('init: malformed project, user or request id');
+      throw new TypeError('init: malformed project, user, request, name or remote');
     }
     if (this.#state.status === 'failed') return { ok: false, reason: 'unavailable' };
     if (this.#state.status === 'empty') {
@@ -213,11 +553,15 @@ export class CoordinatorCore {
     const now = this.#now();
     const nowIso = now.toISOString();
     const creator = principalKey({ kind: 'human', user_id: input.created_by });
-    const created = this.#storage.transactionSync(() => {
+    type Created =
+      | { readonly meta: ProjectMeta; readonly events?: readonly EventRecord[] }
+      | { readonly exists: { readonly created_by: string; readonly request_id: string | null } };
+    const created = this.#storage.transactionSync((): Created => {
       const sql = this.#storage.sql;
       const existing = loadMeta(sql);
       if (existing !== undefined) {
-        // A retry of the creating request learns the original result; anything else is refused.
+        // A retry of the creating request learns the original result; anything else is told
+        // who created the project and with which request.
         const retried = sql
           .exec<{ n: number }>(
             "SELECT count(*) AS n FROM command_receipts WHERE principal_key = ? AND request_id = ? AND command_type = 'project.init'",
@@ -225,15 +569,26 @@ export class CoordinatorCore {
             input.request_id,
           )
           .one().n;
-        return existing.project_id === input.project_id && retried > 0 ? { meta: existing } : undefined;
+        if (existing.project_id === input.project_id && retried > 0) return { meta: existing };
+        const origin = sql
+          .exec<{ created_by: string; creation_request_id: string | null }>(
+            'SELECT created_by, creation_request_id FROM meta WHERE id = 1',
+          )
+          .one();
+        return { exists: { created_by: origin.created_by, request_id: origin.creation_request_id } };
       }
       const meta = { project_id: input.project_id, recovery_epoch: newId('recovery_epoch') };
       sql.exec(
-        'INSERT INTO meta (id, project_id, recovery_epoch, created_by, created_at) VALUES (1, ?, ?, ?, ?)',
+        `INSERT INTO meta (id, project_id, recovery_epoch, created_by, created_at, creation_request_id, name,
+           repository_remote)
+         VALUES (1, ?, ?, ?, ?, ?, ?, ?)`,
         meta.project_id,
         meta.recovery_epoch,
         input.created_by,
         nowIso,
+        input.request_id,
+        input.name ?? null,
+        input.repository_remote ?? null,
       );
       sql.exec(
         "INSERT INTO records (id, type, version, created_at, updated_at) VALUES (?, 'project', 1, ?, ?)",
@@ -241,17 +596,23 @@ export class CoordinatorCore {
         nowIso,
         nowIso,
       );
-      const event = writeEvent(
-        sql,
-        meta,
-        { type: 'project.created', record: { type: 'project', id: meta.project_id, version: 1 } },
-        {
-          actor: { kind: 'human', user_id: input.created_by },
-          source: 'human_action',
-          request_id: input.request_id,
-          now: nowIso,
-        },
-      );
+      const origin = {
+        actor: { kind: 'human', user_id: input.created_by } as const,
+        source: 'human_action' as const,
+        request_id: input.request_id,
+        now: nowIso,
+      };
+      const events = [
+        writeEvent(
+          sql,
+          meta,
+          { type: 'project.created', record: { type: 'project', id: meta.project_id, version: 1 } },
+          origin,
+        ),
+      ];
+      // The creator is the first admin, at member version 1. `project.created` names them, and
+      // the Directory wrote their index row, at the same version, with the reservation.
+      admit(sql, input.created_by, 'admin', nowIso);
       // No window exists before the project does; the receipt is kept as long as one would be.
       writeReceipt(sql, {
         principalKey: creator,
@@ -260,19 +621,192 @@ export class CoordinatorCore {
         contentHash: '',
         outcome: 'committed',
         body: {},
-        firstSeq: event.seq,
-        lastSeq: event.seq,
+        firstSeq: events[0]!.seq,
+        lastSeq: events.at(-1)!.seq,
         windowId: null,
-        // The creator's standing before membership exists: a member with no package scope.
-        scope: windowScope({ role: 'admin', membership_policy_version: 0 }),
+        scope: windowScope({ role: 'admin', membership_policy_version: 1 }),
         now: nowIso,
         retainUntil: new Date(now.getTime() + this.#retry.windowMs + this.#retry.graceMs).toISOString(),
       });
-      return { meta, event };
+      return { meta, events };
     });
-    if (created === undefined) return { ok: false, reason: 'exists' };
-    if ('event' in created) this.#afterCommit([created.event]);
+    if ('exists' in created) return { ok: false, reason: 'exists', ...created.exists };
+    if (created.events !== undefined) this.#afterCommit(created.events);
     return { ok: true, project_id: created.meta.project_id, recovery_epoch: created.meta.recovery_epoch };
+  }
+
+  /** The project's name, remote and the caller's role, after a membership check (#20). */
+  summary(principal: unknown): ReadResult<ProjectSummaryValue> {
+    return this.#withStanding(principal, (sql, _acting, standing) => {
+      const row = sql
+        .exec<{ name: string | null; repository_remote: string | null }>(
+          'SELECT name, repository_remote FROM meta WHERE id = 1',
+        )
+        .one();
+      return {
+        ok: true as const,
+        value: {
+          project_id: standing.meta.project_id,
+          name: row.name ?? UNNAMED.name,
+          repository_remote: row.repository_remote ?? UNNAMED.repository_remote,
+          role: standing.authority.role,
+        },
+      };
+    });
+  }
+
+  /**
+   * What a pending invitation offers, for the person about to accept it. Needs no membership:
+   * holding the token is the permission. Shows only the project's name, the role and who invited.
+   */
+  previewInvitation(tokenHash: unknown): ReadResult<InvitationPreviewValue> {
+    if (typeof tokenHash !== 'string' || !SHA256_HEX.test(tokenHash)) return refuseCode('invitation_invalid');
+    if (this.#state.status === 'failed') return refuse('project_unavailable');
+    if (this.#state.status === 'empty') return refuse('project_not_found');
+    try {
+      const sql = this.#storage.sql;
+      const row = sql
+        .exec<{ role: Role; invited_by: string; name: string | null }>(
+          `SELECT i.role, i.invited_by, m.name FROM invitations i, meta m
+           WHERE i.token_hash = ? AND i.state = 'pending' AND i.expires_at > ?`,
+          tokenHash,
+          this.#nowIso(),
+        )
+        .toArray()[0];
+      if (row === undefined) return refuseCode('invitation_invalid');
+      return {
+        ok: true,
+        value: { project_name: row.name ?? UNNAMED.name, role: row.role, invited_by: row.invited_by },
+      };
+    } catch (error) {
+      return this.#internalError(error);
+    }
+  }
+
+  /**
+   * Accepts an invitation for a signed-in person, in one transaction: they become a member with
+   * the invitation's role, and the invitation is used up. A retry with the same request ID
+   * returns the first answer, while they are still a member. A token from another project, or
+   * one that has expired, been revoked or been used, is `invitation_invalid`.
+   */
+  acceptInvitation(principal: unknown, input: unknown): AcceptResult {
+    if (!isPrincipal(principal)) return this.#internalError(new TypeError('malformed principal'));
+    const { request_id: requestId, token_hash: tokenHash } = (input ?? {}) as Record<string, unknown>;
+    if (!isId('request', requestId)) {
+      return { ok: false, error: protocolError('invalid_envelope', { field: 'request_id' }) };
+    }
+    if (typeof tokenHash !== 'string' || !SHA256_HEX.test(tokenHash)) return refuseCode('invitation_invalid');
+    if (principal.kind !== 'human') return refuseCode('principal_not_allowed');
+    if (this.#state.status === 'failed') return refuse('project_unavailable');
+    if (this.#state.status === 'empty') return refuse('project_not_found');
+    const user = principal.user_id;
+    const key = principalKey(principal);
+    const now = this.#now();
+    const nowIso = now.toISOString();
+    this.#prune(nowIso);
+    let refused: ProtocolError | undefined;
+    const fail = (code: ErrorCode): never => {
+      refused = protocolError(code);
+      throw new Rejection(refused);
+    };
+    try {
+      const outcome = this.#storage.transactionSync(() => {
+        const sql = this.#storage.sql;
+        const meta = loadMeta(sql) ?? fail('project_not_found');
+        const earlier = sql
+          .exec<{ command_type: string; result: string }>(
+            'SELECT command_type, result FROM command_receipts WHERE principal_key = ? AND request_id = ? AND retain_until > ?',
+            key,
+            requestId,
+            nowIso,
+          )
+          .toArray()[0];
+        if (earlier !== undefined) {
+          if (earlier.command_type !== 'invitation.accept') fail('request_id_conflict');
+          // A retained outcome is returned only to a current member (rule H04).
+          const member = activeMember(sql, user) ?? fail('not_a_member');
+          return { meta, role: member.role, events: [] as EventRecord[], replayed: true };
+        }
+        const invitation = sql
+          .exec<{ invitation_id: string; role: Role }>(
+            `SELECT invitation_id, role FROM invitations
+             WHERE token_hash = ? AND state = 'pending' AND expires_at > ?`,
+            tokenHash,
+            nowIso,
+          )
+          .toArray()[0];
+        if (invitation === undefined) fail('invitation_invalid');
+        if (activeMember(sql, user) !== undefined) fail('already_a_member');
+        const version = admit(sql, user, invitation!.role, nowIso);
+        const policy = raisePolicy(sql);
+        sql.exec(
+          "UPDATE invitations SET state = 'accepted', accepted_by = ?, settled_at = ? WHERE invitation_id = ?",
+          user,
+          nowIso,
+          invitation!.invitation_id,
+        );
+        const invitationVersion = sql
+          .exec<{ version: number }>(
+            'UPDATE records SET version = version + 1, updated_at = ? WHERE id = ? RETURNING version',
+            nowIso,
+            invitation!.invitation_id,
+          )
+          .one().version;
+        const origin = {
+          actor: { kind: 'human', user_id: user } as const,
+          source: 'human_action' as const,
+          request_id: requestId,
+          now: nowIso,
+        };
+        const events = [
+          writeEvent(
+            sql,
+            meta,
+            {
+              type: 'member.joined',
+              record: { type: 'member', id: user, version },
+              payload: { role: invitation!.role, invitation_id: invitation!.invitation_id },
+            },
+            origin,
+          ),
+          writeEvent(
+            sql,
+            meta,
+            {
+              type: 'invitation.accepted',
+              record: { type: 'invitation', id: invitation!.invitation_id, version: invitationVersion },
+            },
+            origin,
+          ),
+        ];
+        queueIndexUpdate(sql, { user_id: user, membership_version: version, listed: true }, nowIso);
+        writeReceipt(sql, {
+          principalKey: key,
+          requestId,
+          commandType: 'invitation.accept',
+          contentHash: tokenHash,
+          outcome: 'committed',
+          body: { role: invitation!.role },
+          firstSeq: events[0]!.seq,
+          lastSeq: events.at(-1)!.seq,
+          windowId: null,
+          scope: windowScope({ role: invitation!.role, membership_policy_version: policy }),
+          now: nowIso,
+          retainUntil: new Date(now.getTime() + this.#retry.windowMs + this.#retry.graceMs).toISOString(),
+        });
+        return { meta, role: invitation!.role, events, replayed: false };
+      });
+      this.#afterCommit(outcome.events);
+      return {
+        ok: true,
+        project_id: outcome.meta.project_id,
+        role: outcome.role,
+        replayed: outcome.replayed,
+      };
+    } catch (error) {
+      if (refused !== undefined) return { ok: false, error: refused };
+      return this.#internalError(error);
+    }
   }
 
   /** Issues a command window bound to the caller, its current scope and the recovery epoch. */
@@ -370,9 +904,17 @@ export class CoordinatorCore {
       request_id: outcome.request_id,
       outcome: 'committed',
       events: outcome.events.map((event) => ({ seq: event.seq, type: event.type })),
-      result: outcome.result,
+      result: { ...outcome.result, ...outcome.revealed },
       replayed: false,
     };
+  }
+
+  #read<T>(principal: unknown, read: (sql: SqlPort, view: View) => T): ReadResult<T> {
+    return this.#withStanding(principal, (sql, acting, standing) => {
+      const view = viewFor(acting, standing.authority, standing.meta);
+      if (view === undefined) throw new Rejection(protocolError('principal_not_allowed'));
+      return { ok: true as const, value: read(sql, view) };
+    });
   }
 
   /** Runs a read or window request after the same project and membership checks as a command. */
@@ -476,21 +1018,39 @@ export class CoordinatorCore {
     return { ok: false, error: protocolError('internal_error') };
   }
 
-  /** After a commit: tell web subscribers, then send whatever the commit queued for runs. */
+  /**
+   * After a commit: close the sockets of anyone it removed, tell web subscribers, send whatever
+   * it queued for runs, and set the alarm for any index update it queued.
+   */
   #afterCommit(events: readonly EventRecord[]): void {
+    for (const event of events) {
+      if (event.type === 'member.removed') {
+        // Their next command would be refused anyway; this stops what is already streaming.
+        this.#subscriptions.close({ user_id: event.record.id }, 'revoked', 'not_a_member');
+      }
+    }
     this.#broadcast(events);
-    if (this.#state.status === 'ready') this.#outbox.deliver();
+    if (this.#state.status !== 'ready') return;
+    this.#outbox.deliver();
+    this.#rearmIndex();
   }
 
   #broadcast(events: readonly EventRecord[]): void {
-    if (events.length === 0 || this.#options.broadcast === undefined) return;
+    if (events.length === 0) return;
     try {
-      this.#options.broadcast(events);
+      this.#options.broadcast?.(events);
     } catch (error) {
-      // The event log is the durable record; subscribers catch up from it by cursor (#13).
       console.error('broadcast after commit failed', error instanceof Error ? error.name : 'unknown');
     }
+    // Reads the event log, which is the durable record, so a lost broadcast loses nothing.
+    this.#subscriptions.refresh();
   }
+}
+
+const SHA256_HEX = /^[0-9a-f]{64}$/;
+
+function refuseCode(code: ErrorCode): { readonly ok: false; readonly error: ProtocolError } {
+  return { ok: false, error: protocolError(code) };
 }
 
 function refuse(code: 'project_unavailable' | 'project_not_found'): {

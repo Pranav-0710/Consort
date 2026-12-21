@@ -7,6 +7,8 @@ import { z } from 'zod';
 
 import { loadConfig } from '../config.js';
 import { UNTRUSTED_NOTE } from '../format.js';
+import { chooseHandshake, readHandshakes, type BindingResult } from '../handshake/handshake.js';
+import { chainFrom, readProcessTable, type ProcessEntry } from '../handshake/process-chain.js';
 import { logEvent } from '../log.js';
 import { RelayClient } from '../relay/client.js';
 import type { Item } from '../relay/store.js';
@@ -19,6 +21,30 @@ function claudeEnvNames(): string[] {
   return Object.keys(process.env)
     .filter((name) => name.startsWith('CLAUDE'))
     .sort();
+}
+
+/**
+ * This server's ancestry, read once: its parents don't change while it runs. Read in the
+ * background at start so the first tool call rarely waits for it.
+ */
+const serverChain: Promise<{ chain: ProcessEntry[]; error?: string }> = readProcessTable(10_000).then(
+  (table) => ({ chain: chainFrom(table, process.pid) }),
+  (error: unknown) => ({ chain: [], error: error instanceof Error ? error.message : String(error) }),
+);
+
+/**
+ * The session this server belongs to, by handshake (#100), worked out again on every call:
+ * a /clear or /resume inside the same client writes a new handshake without restarting the server.
+ * Logged beside CLAUDE_CODE_SESSION_ID so the record can compare the two.
+ */
+async function binding(): Promise<BindingResult & { chainError?: string; envSessionId: string | null }> {
+  const { chain, error } = await serverChain;
+  const result = chooseHandshake(readHandshakes(cfg), chain);
+  return {
+    ...result,
+    ...(error ? { chainError: error } : {}),
+    envSessionId: process.env['CLAUDE_CODE_SESSION_ID'] ?? null,
+  };
 }
 
 function whoami() {
@@ -39,7 +65,7 @@ type ToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: bo
 async function run(tool: string, args: unknown, fn: () => Promise<unknown>): Promise<ToolResult> {
   try {
     const result = await fn();
-    logEvent(cfg, 'mcp', { tool, args, result });
+    logEvent(cfg, 'mcp', { tool, args, result, binding: await binding() });
     return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -63,9 +89,14 @@ const server = new McpServer({ name: 'consort-spike', version: '0.0.0' });
 server.registerTool(
   'spike_whoami',
   {
-    description: 'Report this MCP server process: pid, ppid, cwd and whether CLAUDE_CODE_SESSION_ID is set.',
+    description:
+      'Report this MCP server process: pid, ppid, cwd, whether CLAUDE_CODE_SESSION_ID is set, and the session the SessionStart handshake binds it to.',
   },
-  () => run('spike_whoami', {}, () => Promise.resolve(whoami())),
+  () =>
+    run('spike_whoami', {}, async () => {
+      const { chain } = await serverChain;
+      return { ...whoami(), chain, handshake: await binding() };
+    }),
 );
 
 server.registerTool(
@@ -129,7 +160,18 @@ server.registerTool(
       const detail = `version ${args.version}${args.version === item.version ? '' : ` (current is ${item.version})`}${
         args.note ? `: ${args.note}` : ''
       }`;
-      return summary(await relay.observe(args.item_id, { type: 'acked', detail }));
+      // Attribute the acknowledgement to the session the handshake found, never to a value the model
+      // supplied. Unbound, it carries no session, and the log says why.
+      const bound = await binding();
+      return summary(
+        await relay.observe(args.item_id, {
+          type: 'acked',
+          ...(bound.bound ? { sessionId: bound.binding.sessionId } : {}),
+          detail: bound.bound
+            ? `${detail} [bound by handshake via ${bound.binding.shared.name || 'pid'} ${bound.binding.shared.pid}]`
+            : `${detail} [unbound: ${bound.reason}]`,
+        }),
+      );
     }),
 );
 
@@ -154,4 +196,7 @@ if (cfg.listenEnabled) {
 }
 
 logEvent(cfg, 'mcp', { event: 'server_start', whoami: whoami() });
+void serverChain.then(({ chain, error }) =>
+  logEvent(cfg, 'mcp', { event: 'server_chain', chain, ...(error ? { error } : {}) }),
+);
 await server.connect(new StdioServerTransport());

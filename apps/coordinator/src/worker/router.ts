@@ -3,33 +3,106 @@
 //
 // The principal comes only from `authenticate`. Headers such as `X-Consort-Principal` and any
 // actor fields in the body are never read as identity: the body's are rejected by validation,
-// and headers are simply not consulted. Until sign-in (#19) and pairing (#21) land, the deployed
-// Worker's authenticator accepts nobody, so no unauthenticated route can reach a project.
-import { isId } from '@consort/protocol';
+// and headers are simply not consulted. Browsers authenticate with the session cookie (#19,
+// auth/authenticator.ts); adapters will authenticate with credentials from pairing (#21).
+import { isId, protocolError, type ProtocolError } from '@consort/protocol';
 
-import type { ApplyResult, ReceiptResult, WindowResult } from '../do/core.js';
+import type {
+  AcceptResult,
+  ApplyResult,
+  InitInput,
+  InitResult,
+  InvitationPreviewValue,
+  ProjectSummaryValue,
+  ReadResult,
+  ReceiptResult,
+  WindowResult,
+} from '../do/core.js';
 import type { Principal } from '../mutations/principal.js';
+import type { Replay, Snapshot } from '../replay/replay.js';
+import type { SocketIdentity } from '../ws/sockets.js';
 
-import { getReceipt, postCommand, postCommandWindow } from './routes/commands.js';
+import { errorResponse, getReceipt, postCommand, postCommandWindow } from './routes/commands.js';
+import { getEvents } from './routes/events.js';
+import { postInvitationAccept, postInvitationPreview } from './routes/invitations.js';
+import { getMyProjects, postProject, type ProjectDirectory } from './routes/projects.js';
+import { getSnapshot } from './routes/snapshot.js';
+import { isUpgrade, openSocket, type SocketEndpoint } from './routes/ws.js';
 
 export interface CoordinatorStub {
   applyCommand(principal: Principal, commandText: string): Promise<ApplyResult>;
   issueCommandWindow(principal: Principal): Promise<WindowResult>;
   readReceipt(principal: Principal, requestId: string): Promise<ReceiptResult>;
+  replay(principal: Principal, cursor: string | null): Promise<ReadResult<Replay>>;
+  snapshot(principal: Principal): Promise<ReadResult<Snapshot>>;
+  init(input: InitInput): Promise<InitResult>;
+  summary(principal: Principal): Promise<ReadResult<ProjectSummaryValue>>;
+  previewInvitation(tokenHash: string): Promise<ReadResult<InvitationPreviewValue>>;
+  acceptInvitation(
+    principal: Principal,
+    input: { readonly request_id: string; readonly token_hash: string },
+  ): Promise<AcceptResult>;
+  /** WebSocket upgrades only. */
+  fetch(request: Request): Promise<Response>;
 }
+
+/** What a request is for, so the authenticator can apply the rules for it. */
+export interface AuthTarget {
+  /** Absent for routes outside any one project: creating one, and the project list. */
+  readonly projectId?: string;
+  /** Set for a WebSocket upgrade: the endpoint it asks for. */
+  readonly socket?: SocketEndpoint;
+}
+
+/** The authenticator found a credential but refuses the request, with this error. */
+export interface AuthRefusal {
+  readonly refused: ProtocolError;
+}
+
+/** What a socket remembers about how it was authenticated. */
+export type SocketCredential = Omit<SocketIdentity, 'principal'>;
 
 export interface RouterDeps {
-  /** Derives the principal from the session or credential. Null means not authenticated. */
-  authenticate(request: Request): Promise<Principal | null>;
+  /**
+   * Derives the principal from the session or credential. Null means no credential, or one that
+   * is not valid, and is answered `unauthenticated`.
+   */
+  authenticate(request: Request, target: AuthTarget): Promise<Principal | AuthRefusal | null>;
+  /**
+   * The session or credential behind an authenticated request, so a socket can be closed when it
+   * is revoked or expires (#19, #21). Without one, no socket opens.
+   */
+  credentialOf?(request: Request, principal: Principal): Promise<SocketCredential | null>;
   coordinatorFor(projectId: string): CoordinatorStub;
+  /** Project creation and listing (#20). Without it, those routes answer 503. */
+  readonly projects?: ProjectDirectory;
+  /**
+   * The web app's origins, such as `https://consort.example`. Browsers send cookies on
+   * cross-site requests, WebSocket upgrades included, so a request whose `Origin` header names
+   * any other site is refused before it is authenticated, and a web socket upgrade must name
+   * one of these. Empty refuses every browser. A request with no `Origin` is not refused here,
+   * because adapters send none; a cookie-based authenticator must refuse it (#19, ADR 0002).
+   */
+  readonly allowedOrigins: readonly string[];
 }
 
-const PROJECT_ROUTE = /^\/v1\/projects\/([^/]+)\/(commands|command-windows)(?:\/([^/]+))?$/;
+const PROJECT_ROUTE =
+  /^\/v1\/projects\/([^/]+)\/(commands|command-windows|events|snapshot|ws|invitations)(?:\/([^/]+))?$/;
+
+/** Routes outside any one project, and the one method each accepts. */
+const TOP_ROUTES: Readonly<Record<string, { kind: 'create' | 'list'; method: string }>> = {
+  '/v1/projects': { kind: 'create', method: 'POST' },
+  '/v1/me/projects': { kind: 'list', method: 'GET' },
+};
 
 type Route =
   | { readonly kind: 'command' }
   | { readonly kind: 'window' }
-  | { readonly kind: 'receipt'; readonly requestId: string };
+  | { readonly kind: 'receipt'; readonly requestId: string }
+  | { readonly kind: 'events' }
+  | { readonly kind: 'snapshot' }
+  | { readonly kind: 'ws'; readonly endpoint: SocketEndpoint }
+  | { readonly kind: 'invitation'; readonly action: 'preview' | 'accept' };
 
 /** The route and the one method it accepts, or undefined for anything else. */
 function route(name: string, rest: string | undefined): { route: Route; method: string } | undefined {
@@ -38,11 +111,22 @@ function route(name: string, rest: string | undefined): { route: Route; method: 
   if (name === 'commands' && rest !== undefined && isId('request', rest)) {
     return { route: { kind: 'receipt', requestId: rest }, method: 'GET' };
   }
+  if (name === 'events' && rest === undefined) return { route: { kind: 'events' }, method: 'GET' };
+  if (name === 'snapshot' && rest === undefined) return { route: { kind: 'snapshot' }, method: 'GET' };
+  if (name === 'invitations' && (rest === 'preview' || rest === 'accept')) {
+    return { route: { kind: 'invitation', action: rest }, method: 'POST' };
+  }
+  if (name === 'ws' && (rest === 'web' || rest === 'adapter')) {
+    return { route: { kind: 'ws', endpoint: rest }, method: 'GET' };
+  }
   return undefined;
 }
 
 export async function handleRequest(request: Request, deps: RouterDeps): Promise<Response> {
-  const match = PROJECT_ROUTE.exec(new URL(request.url).pathname);
+  const pathname = new URL(request.url).pathname;
+  const top = Object.hasOwn(TOP_ROUTES, pathname) ? TOP_ROUTES[pathname] : undefined;
+  if (top !== undefined) return handleTopRoute(request, deps, top);
+  const match = PROJECT_ROUTE.exec(pathname);
   const projectId = match?.[1] ?? '';
   const found = match === null ? undefined : route(match[2] ?? '', match[3]);
   if (found === undefined || !isId('project', projectId)) return new Response(null, { status: 404 });
@@ -50,9 +134,25 @@ export async function handleRequest(request: Request, deps: RouterDeps): Promise
     return new Response(null, { status: 405, headers: { allow: found.method } });
   }
 
-  const principal = await deps.authenticate(request);
-  // The authenticated error body arrives with sign-in (#19).
-  if (principal === null) return new Response(null, { status: 401 });
+  // Before authentication, so a cross-site request never reaches a session lookup.
+  const origin = request.headers.get('origin');
+  const browserOnly = found.route.kind === 'ws' && found.route.endpoint === 'web';
+  if ((origin !== null || browserOnly) && !deps.allowedOrigins.includes(origin ?? '')) {
+    return errorResponse(protocolError('origin_refused'));
+  }
+
+  // Before authentication too, so checking a socket's session, which records it (#19), only
+  // happens for a real upgrade.
+  if (found.route.kind === 'ws' && !isUpgrade(request)) {
+    return new Response(null, { status: 426, headers: { upgrade: 'websocket' } });
+  }
+  const socket = found.route.kind === 'ws' ? found.route.endpoint : undefined;
+  const principal = await deps.authenticate(request, {
+    projectId,
+    ...(socket === undefined ? {} : { socket }),
+  });
+  if (principal === null) return errorResponse(protocolError('unauthenticated'));
+  if ('refused' in principal) return errorResponse(principal.refused);
 
   const stub = deps.coordinatorFor(projectId);
   switch (found.route.kind) {
@@ -62,5 +162,38 @@ export async function handleRequest(request: Request, deps: RouterDeps): Promise
       return postCommandWindow(stub, principal);
     case 'receipt':
       return getReceipt(stub, principal, found.route.requestId);
+    case 'events':
+      return getEvents(request, stub, principal);
+    case 'snapshot':
+      return getSnapshot(stub, principal);
+    case 'invitation':
+      return found.route.action === 'preview'
+        ? postInvitationPreview(request, stub, deps.projects)
+        : postInvitationAccept(request, stub, principal);
+    case 'ws': {
+      const credential = (await deps.credentialOf?.(request, principal)) ?? null;
+      if (credential === null) return errorResponse(protocolError('unauthenticated'));
+      return openSocket(stub, found.route.endpoint, { principal, ...credential });
+    }
   }
+}
+
+async function handleTopRoute(
+  request: Request,
+  deps: RouterDeps,
+  top: { readonly kind: 'create' | 'list'; readonly method: string },
+): Promise<Response> {
+  if (request.method !== top.method)
+    return new Response(null, { status: 405, headers: { allow: top.method } });
+  const origin = request.headers.get('origin');
+  if (origin !== null && !deps.allowedOrigins.includes(origin)) {
+    return errorResponse(protocolError('origin_refused'));
+  }
+  const principal = await deps.authenticate(request, {});
+  if (principal === null) return errorResponse(protocolError('unauthenticated'));
+  if ('refused' in principal) return errorResponse(principal.refused);
+  if (deps.projects === undefined) return errorResponse(protocolError('project_unavailable'));
+  return top.kind === 'create'
+    ? postProject(request, principal, deps.projects, deps.coordinatorFor)
+    : getMyProjects(principal, deps.projects, deps.coordinatorFor);
 }

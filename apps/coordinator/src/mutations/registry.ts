@@ -96,6 +96,11 @@ export interface MutationContext<T extends CommandType> extends CheckInput<T> {
 
 export interface HandlerResult {
   readonly result?: Record<string, unknown>;
+  /**
+   * Returned to the caller with the result, but never stored, so a retry doesn't get it again.
+   * For a secret the caller must see once, such as an invitation's token.
+   */
+  readonly revealed?: Record<string, unknown>;
 }
 
 export interface HandlerDefinition<T extends CommandType> {

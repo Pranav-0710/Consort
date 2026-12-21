@@ -159,6 +159,99 @@ export const MIGRATIONS: readonly Migration[] = [
       )`,
     ],
   },
+  {
+    version: 4,
+    name: 'replay',
+    statements: [
+      // One row (#13). `cursor_key` signs this project's cursors and is created on first use.
+      // `retention_floor` is the oldest event still kept.
+      `CREATE TABLE replay_state (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        cursor_key TEXT,
+        retention_floor INTEGER NOT NULL DEFAULT 1 CHECK (retention_floor >= 1)
+      )`,
+      'INSERT INTO replay_state (id) VALUES (1)',
+      // Each run's latest connection generation. A new connection fences the older ones (H07).
+      `CREATE TABLE run_connections (
+        run_id TEXT PRIMARY KEY,
+        generation INTEGER NOT NULL CHECK (generation >= 1)
+      )`,
+    ],
+  },
+  {
+    version: 5,
+    name: 'web_sessions',
+    statements: [
+      // Sessions and credentials that ended before they expired (#19, ADR 0002). An upgrade
+      // naming one is refused. Times here are integer milliseconds, as the Directory sends them.
+      // A row is removed once `until` passes, when the session could no longer authenticate.
+      `CREATE TABLE revoked_credentials (
+        credential TEXT PRIMARY KEY,
+        until INTEGER NOT NULL
+      )`,
+      'CREATE INDEX revoked_credentials_by_until ON revoked_credentials (until)',
+      // One row. An upgrade from a session older than this epoch is refused. Never lowered.
+      `CREATE TABLE web_sessions (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        min_web_epoch INTEGER NOT NULL DEFAULT 0 CHECK (min_web_epoch >= 0)
+      )`,
+      'INSERT INTO web_sessions (id) VALUES (1)',
+    ],
+  },
+  {
+    version: 6,
+    name: 'membership',
+    statements: [
+      // Raised by every membership change (#20). Commands that name it are refused once it moves.
+      'ALTER TABLE meta ADD COLUMN membership_policy_version INTEGER NOT NULL DEFAULT 1',
+      // What creation was asked for, so a retry can be told from another request (ADR 0002).
+      'ALTER TABLE meta ADD COLUMN creation_request_id TEXT',
+      `UPDATE meta SET creation_request_id = (
+        SELECT causal_request_id FROM events WHERE type = 'project.created' ORDER BY seq LIMIT 1
+      )`,
+      'ALTER TABLE meta ADD COLUMN name TEXT',
+      'ALTER TABLE meta ADD COLUMN repository_remote TEXT',
+      // Current members. A removed member's row stays, so a later invitation re-admits them with
+      // a higher member version. The version itself is the `member` record's, in `records`.
+      `CREATE TABLE members (
+        user_id TEXT PRIMARY KEY,
+        role TEXT NOT NULL CHECK (role IN ('reader', 'contributor', 'admin')),
+        state TEXT NOT NULL CHECK (state IN ('active', 'removed')),
+        joined_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )`,
+      // Projects created before this migration were never deployed. Their creator becomes the
+      // admin, as init now makes them.
+      `INSERT INTO members (user_id, role, state, joined_at, updated_at)
+        SELECT created_by, 'admin', 'active', created_at, created_at FROM meta`,
+      `INSERT OR IGNORE INTO records (id, type, version, created_at, updated_at)
+        SELECT created_by, 'member', 1, created_at, created_at FROM meta`,
+      // Invitations. The token is shown once, when created, and only its SHA-256 is kept.
+      `CREATE TABLE invitations (
+        invitation_id TEXT PRIMARY KEY,
+        token_hash TEXT NOT NULL UNIQUE,
+        role TEXT NOT NULL CHECK (role IN ('reader', 'contributor', 'admin')),
+        note TEXT,
+        invited_by TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ('pending', 'accepted', 'revoked')),
+        accepted_by TEXT,
+        settled_at TEXT
+      )`,
+      // Changes still to deliver to the Directory's project index, a hint for listing projects
+      // (ADR 0002). Written in the same transaction as the change. Only the newest per user is
+      // kept: the Directory ignores anything older than what it holds.
+      `CREATE TABLE index_updates (
+        user_id TEXT PRIMARY KEY,
+        membership_version INTEGER NOT NULL CHECK (membership_version >= 1),
+        listed INTEGER NOT NULL CHECK (listed IN (0, 1)),
+        attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+        next_attempt_at TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      )`,
+    ],
+  },
 ];
 
 export type MigrationState =
@@ -176,28 +269,34 @@ export function schemaVersion(sql: SqlPort): number {
  * Applies every pending migration in order. Returns `failed` instead of throwing, with the
  * schema left at the last migration that committed.
  */
+export interface MigrationOptions {
+  /**
+   * Whether this build can still serve a schema newer than it knows. Projects never can. The
+   * Directory can when its stored `min_reader_version` is at most this build's version, because
+   * its migrations are additive (ADR 0002, "Migrations").
+   */
+  readonly readsNewer?: (sql: SqlPort, known: number) => boolean;
+}
+
 export function applyMigrations(
   storage: StoragePort,
   migrations: readonly Migration[] = MIGRATIONS,
   now: () => string = () => new Date().toISOString(),
+  options: MigrationOptions = {},
 ): MigrationState {
   const problem = checkList(migrations);
   if (problem !== undefined)
     return { status: 'failed', version: schemaVersion(storage.sql), reason: problem };
   const known = migrations.length;
   let version = schemaVersion(storage.sql);
-  if (version > known) {
-    return {
-      status: 'failed',
-      version,
-      reason: `storage is at schema ${version}, this build knows ${known}`,
-    };
-  }
   // A released migration that was renamed or reordered means this build and the stored schema
   // disagree about history: refuse rather than guess.
   if (version > 0) {
     const stored = storage.sql
-      .exec<{ version: number; name: string }>('SELECT version, name FROM schema_migrations ORDER BY version')
+      .exec<{ version: number; name: string }>(
+        'SELECT version, name FROM schema_migrations WHERE version <= ? ORDER BY version',
+        known,
+      )
       .toArray();
     const mismatch = stored.find((row) => migrations[row.version - 1]?.name !== row.name);
     if (mismatch !== undefined) {
@@ -207,6 +306,14 @@ export function applyMigrations(
         reason: `stored migration ${mismatch.version} does not match this build`,
       };
     }
+  }
+  if (version > known) {
+    if (options.readsNewer?.(storage.sql, known) === true) return { status: 'ready', version, applied: [] };
+    return {
+      status: 'failed',
+      version,
+      reason: `storage is at schema ${version}, this build knows ${known}`,
+    };
   }
   const applied: number[] = [];
   for (const migration of migrations) {

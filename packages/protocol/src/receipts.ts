@@ -35,8 +35,11 @@ export const CommandWindowSchema = z.strictObject({
 });
 export type CommandWindow = z.infer<typeof CommandWindowSchema>;
 
-/** Command types a receipt can record: every catalogue command, plus project creation. */
-export const RECEIPT_COMMAND_TYPES = [...COMMAND_TYPES, 'project.init'] as const;
+/**
+ * Command types a receipt can record: every catalogue command, plus project creation and
+ * accepting an invitation, which run outside the command path.
+ */
+export const RECEIPT_COMMAND_TYPES = [...COMMAND_TYPES, 'project.init', 'invitation.accept'] as const;
 
 const recorded = {
   request_id: idSchema('request'),

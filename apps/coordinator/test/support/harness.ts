@@ -23,6 +23,8 @@ import {
   type AuthorityPort,
 } from '../../src/mutations/registry.js';
 
+import type { CoordinatorStub } from '../../src/worker/router.js';
+
 import { expect } from 'vitest';
 
 import { memoryStorage, snapshot, type TestStorage } from './sqlite.js';
@@ -36,10 +38,34 @@ export const RUN = formatId('run', 'runAAAAAAA01');
 export const CHECKOUT = formatId('checkout', 'checkoutAA01');
 /** Named by commands built for a principal that holds no window, such as a removed member. */
 export const NO_WINDOW = formatId('command_window', 'noWindowIssued');
+/** The web app's origin, as the router is configured with it. */
+export const WEB_ORIGIN = 'https://consort.test';
 
 export const alice: Principal = { kind: 'human', user_id: ALICE };
 export const blair: Principal = { kind: 'human', user_id: BLAIR };
 export const aliceAgent: Principal = { kind: 'agent_run', user_id: ALICE, connection_id: CONNECTION };
+
+/** The stub's read methods, for tests of routes that must never reach them. */
+/** The project methods that only creation, the project list and invitations call (#20). */
+export const NO_PROJECT_CALLS: Pick<
+  CoordinatorStub,
+  'init' | 'summary' | 'previewInvitation' | 'acceptInvitation'
+> = {
+  init: () => Promise.reject(new Error('must not be called')),
+  summary: () => Promise.reject(new Error('must not be called')),
+  previewInvitation: () => Promise.reject(new Error('must not be called')),
+  acceptInvitation: () => Promise.reject(new Error('must not be called')),
+};
+
+export const NO_READS: Pick<
+  CoordinatorStub,
+  'replay' | 'snapshot' | 'fetch' | 'init' | 'summary' | 'previewInvitation' | 'acceptInvitation'
+> = {
+  replay: () => Promise.reject(new Error('must not be called')),
+  snapshot: () => Promise.reject(new Error('must not be called')),
+  fetch: () => Promise.reject(new Error('must not be called')),
+  ...NO_PROJECT_CALLS,
+};
 
 let counter = 0;
 export function requestId(): string {
@@ -142,6 +168,8 @@ export function setup(
     /** False for members who cannot hold a window, such as an agent with no verified run. */
     issueWindows?: boolean;
     transport?: CoordinatorOptions['transport'];
+    sockets?: CoordinatorOptions['sockets'];
+    replay?: CoordinatorOptions['replay'];
     alarm?: CoordinatorOptions['alarm'];
     outbox?: CoordinatorOptions['outbox'];
     random?: CoordinatorOptions['random'];
@@ -162,6 +190,8 @@ export function setup(
     ...(options.migrations === undefined ? {} : { migrations: options.migrations }),
     ...(options.broadcast === undefined ? {} : { broadcast: options.broadcast }),
     ...(options.transport === undefined ? {} : { transport: options.transport }),
+    ...(options.sockets === undefined ? {} : { sockets: options.sockets }),
+    ...(options.replay === undefined ? {} : { replay: options.replay }),
     ...(options.alarm === undefined ? {} : { alarm: options.alarm }),
     ...(options.outbox === undefined ? {} : { outbox: options.outbox }),
     ...(options.random === undefined ? {} : { random: options.random }),

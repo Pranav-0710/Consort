@@ -2,7 +2,7 @@
 
 **Area:** Coordinator and protocol (`coordinator`). Reviewers are listed in [CODEOWNERS](../../.github/CODEOWNERS).
 
-Cloudflare Worker ingress plus one SQLite-backed Durable Object per project: authorization, transactional mutations, command receipts, the event log and the run outbox.
+Cloudflare Worker ingress plus one SQLite-backed Durable Object per project: authorization, transactional mutations, command receipts, the event log and the run outbox. One more Durable Object, the Directory, holds GitHub users, web sessions and each person's project list (ADR 0002).
 
 **May import:** `@consort/protocol`. ESLint enforces this (`eslint.config.mjs`).
 
@@ -10,13 +10,19 @@ Cloudflare Worker ingress plus one SQLite-backed Durable Object per project: aut
 
 | Path | What it holds |
 | --- | --- |
-| `src/index.ts` | Worker entry. Exports `ProjectCoordinator`. Its authenticator accepts nobody until sign-in (#19) and pairing (#21) exist. |
-| `src/worker/` | `router.ts` routes and authenticates; `routes/commands.ts` handles `POST .../commands` (bounded body read, `validateAtIngress`, RPC), `POST .../command-windows` and `GET .../commands/:requestId`. |
-| `src/do/` | `project-coordinator.ts` is the thin Durable Object; `core.ts` is its logic (startup migrations, `init`, `applyCommand`, outbox delivery). The object's `alarm()` runs outbox retries. |
+| `src/index.ts` | Worker entry. Exports `ProjectCoordinator` and `Directory`. Browsers authenticate with the session cookie; adapters can't authenticate until pairing (#21). If a sign-in secret is missing or malformed, nobody is authenticated. |
+| `src/auth/` | Sign-in (#19): `routes.ts` serves the OAuth, logout and `/v1/me` routes; `authenticator.ts` turns the session cookie into a principal for project routes; `cookies.ts`, `crypto.ts` and `github.ts` are the cookie, hashing and GitHub pieces; `session.ts` reads the Worker's secrets. |
+| `src/directory/` | The Directory: `directory.ts` is the thin Durable Object, `core.ts` its logic, `schema.ts` its own additive migrations, `closer.ts` its alarm, which ends revoked sessions in the projects they used, and `creation.ts`, which applies what a project's `init` answered and finishes abandoned creations from the same alarm. |
+| `src/membership/` | `store.ts`: members, invitation tokens, the policy version, the production authority and the index-update queue (#20). |
+| `src/commands/` | Command handlers by area. `membership.ts` handles `invitation.create`, `invitation.revoke`, `member.set_role` and `member.remove`. |
+| `src/worker/` | `router.ts` routes and authenticates; `routes/commands.ts` handles `POST .../commands` (bounded body read, `validateAtIngress`, RPC), `POST .../command-windows` and `GET .../commands/:requestId`; `routes/events.ts`, `routes/snapshot.ts` and `routes/ws.ts` serve catching up (#13); `routes/projects.ts` and `routes/invitations.ts` serve creation, the project list and invitation links (#20). |
+| `src/do/` | `project-coordinator.ts` is the thin Durable Object; `core.ts` is its logic (startup migrations, `init`, `applyCommand`, invitations, outbox delivery). The object's `alarm()` runs outbox retries, session expiry and index-update delivery, which share it through `alarms.ts`. |
 | `src/db/` | `sql.ts` is the storage port (the subset of the Durable Object SQL API used); `migrations.ts` holds the ordered migrations. |
-| `src/outbox/` | `store.ts` queues inbox items for runs and keeps their delivery state; `outbox.ts` delivers them after commit, on the alarm and when a run connects; `ports.ts` is the transport and alarm boundary with #13; `config.ts` holds the provisional retry timing. |
-| `src/mutations/` | `apply.ts` is the single mutation path; `windows.ts` issues and checks command windows; `receipts.ts` keeps and reads retained outcomes; `registry.ts` defines what a handler declares; `production.ts` is the deployed registry (empty for now). |
-| `wrangler.jsonc` | Worker and Durable Object binding. No routes are configured. |
+| `src/outbox/` | `store.ts` queues inbox items for runs and keeps their delivery state; `outbox.ts` delivers them after commit, on the alarm and when a run connects; `ports.ts` is the transport and alarm boundary; `config.ts` holds the provisional retry timing. |
+| `src/replay/` | `cursor.ts` signs and checks cursors; `replay.ts` reads replay batches and takes snapshots. |
+| `src/ws/` | `subscriptions.ts` runs live subscriptions and is the outbox's transport; `sockets.ts` is the WebSocket boundary: attachments, tags and close filters; `sessions.ts` remembers which web sessions ended. |
+| `src/mutations/` | `apply.ts` is the single mutation path; `windows.ts` issues and checks command windows; `receipts.ts` keeps and reads retained outcomes; `registry.ts` defines what a handler declares; `production.ts` is the deployed registry: membership as the authority, and the membership handlers. |
+| `wrangler.jsonc` | Worker, both Durable Object bindings, the sign-in rate limiter, and the names of the secrets sign-in needs. No routes are configured. |
 
 ## The mutation path
 
@@ -56,21 +62,99 @@ Receipts are kept until their window expires plus a grace period, and expired re
 Web clients follow the event log by cursor (#13). Agent runs get inbox items through the outbox, because their receipt must be durable:
 
 - An item is queued with `enqueueInboxItem` inside the transaction of the change that caused it. It gets a fixed position in its run's inbox and a `delivery` record. Its scope names the package it concerns: a package-scoped run receives only items for its packages, and `'project'` reaches only project-scoped runs.
-- When a run's outbox is full, the item is not queued and the run is marked for a resync. The causing command still commits, so one abandoned run never blocks anyone else. Nothing more is queued for that run until it has taken a snapshot of current state. #13 then calls `resyncCompleted(run, boundarySeq)` with the snapshot's event boundary. A snapshot older than an item that was not queued is refused. Otherwise the run's unsettled items from events up to the boundary are cancelled as superseded, which frees its outbox, and queuing resumes.
+- When a run's outbox is full, the item is not queued and the run is marked for a resync. The causing command still commits, so one abandoned run never blocks anyone else. Nothing more is queued for that run until it has taken a snapshot of current state. The subscription then calls `resyncCompleted(run, boundarySeq, carried)` with the snapshot's event boundary. A snapshot older than an item that was not queued is refused. Otherwise the run's unsettled items from events up to the boundary are settled, which frees its outbox, and queuing resumes. Items the snapshot carried are settled as acknowledged, because the run holds them. The rest, such as items outside its scope, are cancelled as superseded.
 - After each commit, on each alarm and when a run connects, every due item for a connected run is recorded as sent with its next retry time, then handed to the transport. A send is never an acknowledgement: a row stays `sent` until the run's cursor acknowledgement (`acknowledgeDelivery`) reaches its position. An acknowledgement beyond the last position actually sent is refused.
 - Each frame's `prev_seq` names the previous position in the run's stream, skipping positions cancelled before they were ever sent, so a client following the protocol's gap rules never waits for a position that will not be served.
 - Retries back off exponentially with jitter, up to a cap. After the attempt limit a row becomes `stalled` with a `delivery.stalled` event, and it is never deleted. A stalled row is not retried on the same connection; a new connection sends it again with fresh attempts, and if it stalls again no second event is written. A cursor acknowledgement is cumulative, so one that passes a stalled row settles it too.
-- Rows for a run with no live connection are not touched, so an offline adapter consumes no attempts and never wakes the object. If a connection closes part-way through a batch, the rows that never left get their attempts back. If one item fails to send while the connection stays up, that item's attempt counts, so it stalls visibly rather than blocking the run silently. The items after it are still sent, but a client following the gap rules cannot apply them until #13's gap fetch resolves the failed one. The alarm is set only from connected runs' retry times, never sooner than a minimum delay, is written only when its time changes, and is re-armed from storage at startup. A run whose delivery pass fails is retried after the longest retry delay.
+- Rows for a run with no live connection are not touched, so an offline adapter consumes no attempts and never wakes the object. If a connection closes part-way through a batch, the rows that never left get their attempts back. If one item fails to send while the connection stays up, that item's attempt counts, so it stalls visibly rather than blocking the run silently. The items after it are still sent, but a client following the gap rules cannot apply them until a gap fetch resolves the failed one. The alarm is set only from connected runs' retry times, never sooner than a minimum delay, is written only when its time changes, and is re-armed from storage at startup. A run whose delivery pass fails is retried after the longest retry delay.
 - Before sending, the run's current standing is resolved. A refused credential cancels the run's rows, a row outside the credential's scope is cancelled, a row from an earlier recovery epoch is cancelled rather than replayed, and a stored item that no longer reads as an inbox item is cancelled with a `delivery.cancelled` event.
 - A resend carries the same item ID and position, so the adapter deduplicates it (#14).
 
-`deliveryStatus` gives the unsettled count, the stalled count, the oldest unsettled age and any pending resync, for the run's status (#25). Sockets, frames, cursor signing and cursor verification belong to #13; until then the deployed object has no transport and sends nothing. The timing and limits in `outbox/config.ts` are provisional until #69.
+`deliveryStatus` gives the unsettled count, the stalled count, the oldest unsettled age and any pending resync, for the run's status (#25). The timing and limits in `outbox/config.ts` are provisional until #69.
+
+## Catching up (#13)
+
+| Route | Returns |
+| --- | --- |
+| `GET /v1/projects/:id/snapshot` | The caller's current view, the event it was taken at (`boundary_seq`) and the cursor that follows it. |
+| `GET /v1/projects/:id/events?cursor=…` | The next `batch` after a cursor, or `snapshot_required` with the reason. Use it to fill a gap. |
+| `GET /v1/projects/:id/ws/web` | A person's WebSocket: the project's events. |
+| `GET /v1/projects/:id/ws/adapter` | An agent run's WebSocket: that run's inbox, never events. |
+
+The bodies are defined in `packages/protocol` (`SnapshotSchema`, `ReplayResponseSchema`, `CommandResponseSchema`, `ErrorResponseSchema`), and the coordinator's types come from them.
+
+How a client follows a project:
+
+1. Open the socket and send `hello` with the last cursor it stored, or null.
+2. On `snapshot_required`, fetch the snapshot, then send `hello` again with its cursor, on the same socket or a new one. Nothing is sent in between. A socket that has not said `hello` within `helloTimeoutMs` is closed.
+3. Store each frame, then send `cursor_ack` with its cursor. **Web clients must do this too:** a web socket is sent at most `maxUnacked` events beyond the last one acknowledged, so one that never acknowledges stops receiving. The rule is written next to `CursorAckFrameSchema`.
+
+What the coordinator guarantees:
+
+- **A cursor is never access.** Every read resolves the caller's current standing first, then checks the cursor against it. Cursors are signed with a random key that stays in the project's object, and name the project, principal, view, membership-policy version, recovery epoch and retention floor.
+- **One path for live and replayed events.** A web socket is a position in the event log. After each commit, `hello` and `cursor_ack`, the log is read from that position in batches, and each batch resolves the principal's standing in the same transaction. A broadcast lost in a crash is read from the log later.
+- **Losing access closes the socket** with a `closing` frame and a close code (`CLOSE_CODES`). `closeSubscriptions(filter, reason)` does it at once, for membership changes (#20) and revocation (#22); otherwise it happens at the next commit. A changed membership policy or credential scope sends `snapshot_required` instead.
+- **A run's new connection fences its older ones.** The coordinator counts a generation per run when the socket opens. Checking the generation on commands belongs to #24.
+- **Sockets hibernate.** Everything about a socket lives in its attachment and tags, so the object can leave memory while it stays open.
+- **Open sockets are bounded (rule H10).** Each commit costs work per open socket, so a person may hold at most `maxSocketsPerUser` web sockets in a project, and one session at most `maxSocketsPerCredential`. A further upgrade gets 429 `limit_exceeded`, naming the limit. After a commit, standing is resolved once per principal, and only a live socket with something new to send reads the log.
+- **An event that no longer parses is never skipped silently.** A reader that reaches it, over HTTP or a socket, gets the events before it, and then `snapshot_required` (`gap_unavailable`). The snapshot's cursor lies past it. The event is reported each time, as an error for the operator.
+
+A run's snapshot holds its own run, the packages its credential names and, if its outbox filled, the unsettled items its cursor moves past. Presenting that snapshot's cursor settles those items as acknowledged, because the run now holds them. Issues that own a record type add its contents to `takeSnapshot`. `compactEvents` raises the retention floor; nothing calls it until the retention policy (#73).
+
+No socket opens without an `authenticate` and a `credentialOf` that names the session or credential behind a request. Browsers send cookies on cross-site requests, WebSocket upgrades included, so the router refuses any request whose `Origin` is not in `allowedOrigins`, and any web socket upgrade without one, before authenticating. Adapters send no `Origin`, so the router can't refuse a cookie request that lacks one: the session authenticator does (see "Sign-in").
+
+Standing is resolved per principal, not per session. So revoking a credential must also close its sockets: the Directory does it for web sessions (see "Sign-in"), and #22 must for adapter credentials.
+
+## Sign-in (#19)
+
+The decision behind this is [ADR 0002](../../docs/decisions/0002-pre-project-identity-store.md).
+
+| Route | What it does |
+| --- | --- |
+| `GET /auth/github/start` | Sets a signed state cookie (state, PKCE verifier, time; 10 minutes, path `/auth/github`) and redirects to GitHub. Stores nothing. |
+| `GET /auth/github/callback` | Checks the cookie's signature, age and state, has the Directory mark the state used, exchanges the code, derives the user ID, starts a session and redirects to the web app. |
+| `POST /auth/logout` | Revokes this session and clears the cookie. Succeeds without a session too. |
+| `POST /auth/sign-out-everywhere` | Revokes every session of this user. |
+| `GET /v1/me` | The user and their project index: project IDs only, a hint for listing, never consulted for access. |
+
+- **Users** are keyed by GitHub's numeric ID. `user_id` is `usr_` and 32 hex characters of HMAC-SHA-256 over it, keyed by `USER_ID_KEY`, so it survives a Directory restore. The login is display data.
+- **Sessions** last 7 days from sign-in and are never extended. The cookie is `__Host-consort_session`, `HttpOnly`, `Secure`, `SameSite=Lax`, and its value is `consort_web_` and 32 random bytes, which the secret scanner recognises. The Directory stores only its SHA-256 hash, plus a random `session_id` that tags the session's sockets.
+- **The GitHub token** stays inside `github.ts`: it reads the profile once and is dropped.
+- **Cookie requests that change state** need `Origin` set to `WEB_ORIGIN` and the header `X-Consort-Client: web`; a socket upgrade needs the `Origin`. Reads may omit `Origin`. A refusal is 403 `origin_refused`.
+- **The session epoch.** Every Worker call to the Directory carries `SESSION_EPOCH`. A higher one ends every older session; a lower one is refused with 503 `sign_in_unavailable` and logged at error level, so a rollback past an epoch raise is visible.
+- **A socket upgrade** has the Directory record `(session_id, project_id)` before it opens, at most 200 projects per session.
+- **Logging out closes the session's sockets.** The revocation and a `socket_closes` row per recorded project are one transaction. The Directory's alarm then calls each project's `closeSubscriptions`, 6 at a time and 60 a run, and retries failures with a growing delay until the session would have expired. One still failing after an hour is logged at error level as `directory.socket_close_failing`.
+- **Raising the epoch closes every web socket.** The alarm walks every project in the Directory's `session_projects` and `projects` tables, so it doesn't depend on #20 filling `projects`. A project that fails is set aside in `project_epoch_closes` and retried, so it doesn't hold up the rest.
+- **A project remembers what ended.** `closeSubscriptions` records the session (`revoked_credentials`) or the epoch (`min_web_epoch`) before closing sockets, so an upgrade the Worker authenticated just before is refused as `unauthenticated`.
+- **No socket outlives its session.** Each web socket carries its session's expiry, and the project closes it then, from its alarm if nothing else happens first.
+
+## Projects and membership (#20)
+
+The project coordinator is the only authority on membership. The Directory's index is a hint for listing (ADR 0002, "The project index is a hint").
+
+| Route | What it does |
+| --- | --- |
+| `POST /v1/projects` | `{request_id, name, repository_remote}`. Reserves an ID in the Directory, calls the project's `init`, marks the project active and answers 201 with its summary. A retry with the same request ID and body returns the same project; a different body is 409 `request_id_conflict`. |
+| `GET /v1/me/projects` | Reads the caller's index and asks each listed project for its summary, 6 at a time. A project that answers `not_a_member` or `project_not_found` is left out, with no name. One that can't be reached is left out too, and the answer carries `incomplete: true`. |
+| `POST /v1/projects/:id/invitations/preview` | `{token}`. The project's name, the role offered and the inviter (ID and GitHub login). Changes nothing. |
+| `POST /v1/projects/:id/invitations/accept` | `{request_id, token}`. Makes the caller a member with the invitation's role. A retry with the same request ID answers the same, with `replayed: true`. |
+
+- **The creator is the first admin.** `init` writes the member row and record in its own transaction. The Directory wrote the creator's index row with the reservation.
+- **Membership commands** go through the single mutation path and need `admin`. `invitation.create`, `member.set_role` and `member.remove` name `membership_policy_version`. Every change raises it once, so every member's cursor needs a fresh snapshot (#13).
+- **Invitation tokens** are `consort_invite_` and 32 random bytes. The token is in the response to `invitation.create` and nowhere else: not in the receipt, an event or storage, which keep only its SHA-256. Tokens travel in request bodies, and the Worker hashes them, so the object never sees one. They expire after 7 days (provisional, #69) and work once. The secret scanner recognises them, so a command that carries one is refused.
+- **The project always has an active admin (rule H03).** Removing or demoting the last one is refused with 409 `last_admin` unless the command names `successor_user_id`, another active member, who becomes an admin in the same change.
+- **Removal** closes the person's sockets at once (`closing`, reason `revoked`, code `not_a_member`), and calls `revokeMemberCredentials`, empty until pairing (#22) adds credentials.
+- **Invitations end with their admin.** Removing an admin, or demoting one, revokes every pending invitation they created in the same change, each with an `invitation.revoked` event, so a kept token can't undo it. Command responses are sent with `cache-control: no-store`, because `invitation.create` returns its token once.
+- **Index updates.** Each change writes the person's newest member version and whether the project is listed for them to `index_updates`, in the same transaction. The project's alarm sends up to 50 at a time to the Directory, which applies only versions newer than its own. A failure is retried, starting at 5 seconds and doubling up to 15 minutes, and logged as an error once the oldest update is an hour old. A removed member's index row stays, unlisted, so a late older update can't list the project again.
+- **Abandoned creations.** The Directory's alarm finishes a project still `creating` an hour after its reservation, calling `init` with the row's own request ID and payload, and tries again every 15 minutes if that fails.
+- **Only people are members.** An agent or evidence collector gets `not_a_member` until pairing (#21) and run binding (#24) give it standing.
 
 ## Adding to it
 
 - Add a numbered migration to the end of `MIGRATIONS`. Never edit a released one.
+- Directory migrations go at the end of `DIRECTORY_MIGRATIONS` and must be additive. One that can't be must raise `meta.min_reader_version`, and its pull request must say that rolling back past it disables sign-in.
 - Register handlers in `src/mutations/production.ts`. `createRegistry` refuses a handler for a command with an ownership rule but no `authorize`, one that non-human principals may send but that declares no `scope`, and one that cannot check a version its command requires.
 
 ## Tests
 
-`npm test` runs on Node against `node:sqlite` through the same storage port. Nothing runs in workerd yet: `@cloudflare/vitest-pool-workers` 0.23.0 requires vitest 4, and this repo uses vitest 5. Behaviour specific to the Cloudflare runtime (RPC serialization, `blockConcurrencyWhile`, the real SQLite build) is therefore not covered by these tests.
+`npm test` runs on Node against `node:sqlite` through the same storage port. Nothing runs in workerd yet: `@cloudflare/vitest-pool-workers` 0.23.0 requires vitest 4, and this repo uses vitest 5. Behaviour specific to the Cloudflare runtime (RPC serialization, `blockConcurrencyWhile`, WebSocket hibernation, the real SQLite build) is therefore not covered by these tests.

@@ -1,12 +1,21 @@
-// The coordinator Worker: ingress for every project, plus the per-project Durable Object class.
+// The coordinator Worker: sign-in, ingress for every project, the per-project Durable Object
+// class and the Directory (ADR 0002).
 //
-// No route is reachable without authentication, and no authenticator exists until sign-in
-// (#19) and pairing (#21): `authenticate` refuses everyone, so the deployed Worker writes
-// nothing. Projects are created only through `init`, which #20 exposes.
+// No project route is reachable without authentication. Browsers authenticate with the session
+// cookie from GitHub sign-in (#19); adapters will authenticate once pairing (#21) lands. If any
+// sign-in secret is missing or malformed, the Worker authenticates nobody and sign-in answers
+// 503. Projects are created only through `POST /v1/projects` (#20), which calls `init`.
+import { sessionAuthenticator } from './auth/authenticator.js';
+import { githubOAuth } from './auth/github.js';
+import { handleAuth, isAuthPath } from './auth/routes.js';
+import { authConfig, type AuthDeps, type AuthEnv, type DirectoryStub } from './auth/session.js';
+import { DIRECTORY_NAME, Directory } from './directory/directory.js';
 import { ProjectCoordinator } from './do/project-coordinator.js';
+import { createLogger } from './log/log.js';
 import { handleRequest, type CoordinatorStub } from './worker/router.js';
+import type { ProjectDirectory } from './worker/routes/projects.js';
 
-export { ProjectCoordinator };
+export { Directory, ProjectCoordinator };
 
 // The RPC stub is cast to CoordinatorStub below; this fails to compile if any of the object's
 // methods stops matching what the routes call.
@@ -17,17 +26,85 @@ type StubMatches = {
     ? true
     : never;
 };
-const stubMatches: StubMatches = { applyCommand: true, issueCommandWindow: true, readReceipt: true };
+const stubMatches: StubMatches = {
+  applyCommand: true,
+  issueCommandWindow: true,
+  readReceipt: true,
+  replay: true,
+  snapshot: true,
+  init: true,
+  summary: true,
+  previewInvitation: true,
+  acceptInvitation: true,
+  fetch: true,
+};
 void stubMatches;
 
-interface Env {
+// The same check for the Directory's methods.
+type DirectoryMatches = {
+  [K in keyof DirectoryStub]: Directory[K] extends (
+    ...args: Parameters<DirectoryStub[K]>
+  ) => Awaited<ReturnType<DirectoryStub[K]>>
+    ? true
+    : never;
+};
+const directoryMatches: DirectoryMatches = {
+  consumeOAuthState: true,
+  signIn: true,
+  authenticate: true,
+  logout: true,
+  signOutEverywhere: true,
+  reserveProject: true,
+  finishCreation: true,
+  listProjects: true,
+  logins: true,
+  me: true,
+};
+void directoryMatches;
+
+interface Env extends AuthEnv {
   readonly PROJECT_COORDINATOR: DurableObjectNamespace<ProjectCoordinator>;
+  readonly DIRECTORY: DurableObjectNamespace<Directory>;
+  readonly AUTH_RATE_LIMITER: RateLimit;
+  readonly GITHUB_CLIENT_ID?: string;
+  readonly GITHUB_CLIENT_SECRET?: string;
+}
+
+const log = createLogger();
+
+function authDeps(env: Env): AuthDeps | undefined {
+  const config = authConfig(env);
+  if (config === undefined || !env.GITHUB_CLIENT_ID || !env.GITHUB_CLIENT_SECRET) return undefined;
+  return {
+    config,
+    directory: env.DIRECTORY.get(env.DIRECTORY.idFromName(DIRECTORY_NAME)) as unknown as DirectoryStub,
+    github: githubOAuth({ client_id: env.GITHUB_CLIENT_ID, client_secret: env.GITHUB_CLIENT_SECRET }),
+    rateLimit: async (key) => (await env.AUTH_RATE_LIMITER.limit({ key })).success,
+    log,
+  };
+}
+
+/** The Directory's project methods, with the Worker's session epoch applied (#20). */
+function projectDirectory(auth: AuthDeps): ProjectDirectory {
+  const { directory, config } = auth;
+  const epoch = config.epoch;
+  return {
+    reserve: (input) => directory.reserveProject({ epoch, ...input }),
+    finish: (project_id, answer) => directory.finishCreation({ epoch, project_id, answer }),
+    list: (user_id) => directory.listProjects({ epoch, user_id }),
+    logins: (user_ids) => directory.logins({ epoch, user_ids }),
+  };
 }
 
 export default {
   fetch(request, env): Promise<Response> {
+    const auth = authDeps(env);
+    if (isAuthPath(new URL(request.url).pathname)) return handleAuth(request, auth);
     return handleRequest(request, {
-      authenticate: () => Promise.resolve(null),
+      ...(auth === undefined ? { authenticate: () => Promise.resolve(null) } : sessionAuthenticator(auth)),
+      // Without configuration no browser is allowed in.
+      allowedOrigins: auth === undefined ? [] : [auth.config.webOrigin],
+      ...(auth === undefined ? {} : { projects: projectDirectory(auth) }),
       coordinatorFor: (projectId) =>
         env.PROJECT_COORDINATOR.get(
           env.PROJECT_COORDINATOR.idFromName(projectId),

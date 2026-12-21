@@ -2,6 +2,13 @@
 // and show the default message, or their own, to people. Messages never echo submitted content.
 
 export const ERROR_MESSAGES = {
+  // Raised by the Worker before anything reaches a project (#19).
+  unauthenticated: 'You are not signed in, or your session has ended. Sign in again.',
+  origin_refused:
+    'This request did not come from the Consort web app, so it was refused. Nothing was changed.',
+  sign_in_unavailable: 'Sign-in is temporarily unavailable. Nothing was changed. Try again later.',
+  account_deleting: 'This account is being deleted, so it cannot sign in.',
+
   // Raised by validateCommand.
   malformed_json: 'The command is not valid JSON.',
   unsupported_protocol_version:
@@ -40,7 +47,16 @@ export const ERROR_MESSAGES = {
   connection_fenced:
     'A newer connection for this run exists. This connection can no longer change run state.',
   cross_project_reference: 'The command refers to a record in another project.',
+  // Membership (#20)
+  invitation_invalid:
+    'This invitation link is not valid for this project, or it has expired, been revoked or been used.',
+  already_a_member: 'You are already a member of this project. Nothing was changed.',
+  last_admin: 'This would leave the project without an active admin. Name another member to become an admin.',
   outcome_unknown: 'The outcome is not known yet. Query the request before retrying any external action.',
+
+  // Raised by the coordinator's content-safety step (#26).
+  secret_detected:
+    'Part of the command looks like a credential, so it was not stored or sent. Remove it, and rotate it if it was real.',
 } as const satisfies Record<string, string>;
 
 export type ErrorCode = keyof typeof ERROR_MESSAGES;
