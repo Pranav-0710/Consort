@@ -1,7 +1,17 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
-import { CoordinatorClient, fetchTransport, type Credentials, type FetchLike } from '../src/index.js';
+import {
+  CoordinatorClient,
+  EventStream,
+  fetchTransport,
+  MemoryStore,
+  type Credentials,
+  type FetchLike,
+  type StreamStatus,
+  type WebSocketConstructor,
+} from '../src/index.js';
 import { FakeCoordinator, PROJECT } from './fake-coordinator.js';
+import { FakeStream, USER } from './fake-stream.js';
 
 interface Captured {
   url: string;
@@ -84,6 +94,67 @@ describe('transports', () => {
       expect(c.credentials).toBe('omit');
       expect(c.headers['authorization']).toBe('Bearer platform-credential-for-test');
     }
+  });
+
+  it('browser (session) and tool (bearer) transports share the same stream logic', async () => {
+    const run = async (credentials: Credentials) => {
+      const server = new FakeStream();
+      server.commit(2);
+      const opened: { url: string; headers: Record<string, string> | undefined }[] = [];
+      const WebSocket = class {
+        onopen: (() => void) | null = null;
+        onmessage: ((event: { readonly data: unknown }) => void) | null = null;
+        onerror: (() => void) | null = null;
+        onclose: ((event: { readonly code?: number }) => void) | null = null;
+        readonly #connection;
+        constructor(url: string, options?: { readonly headers: Record<string, string> }) {
+          opened.push({ url, headers: options?.headers });
+          this.#connection = server.connect(url.replace('wss://coordinator.example', ''), {
+            open: () => this.onopen?.(),
+            message: (data) => this.onmessage?.({ data }),
+            closed: (code) => this.onclose?.(code === undefined ? {} : { code }),
+          });
+        }
+        send(text: string): void {
+          void this.#connection.then((c) => c.send(text));
+        }
+        close(): void {
+          void this.#connection.then((c) => c.close());
+        }
+      } satisfies WebSocketConstructor;
+      const statuses: StreamStatus[] = [];
+      const stream = new EventStream({
+        transport: fetchTransport({
+          baseUrl: 'https://coordinator.example/',
+          credentials,
+          webSocket: WebSocket,
+          fetch: async (url, init) => {
+            const path = url.replace('https://coordinator.example', '');
+            const response = await server.send({ method: init.method as 'GET', path });
+            return { status: response.status, text: () => Promise.resolve(JSON.stringify(response.body)) };
+          },
+        }),
+        projectId: PROJECT,
+        principal: { kind: 'human', id: USER },
+        store: new MemoryStore(),
+        onStatus: (status) => statuses.push(status),
+      });
+      const done = stream.start();
+      await vi.waitFor(() => expect(stream.status.state).toBe('current'));
+      server.socket.push({ kind: 'closing', reason: 'revoked', retry: false });
+      await done;
+      return { statuses, requests: server.requests, frames: server.socket.received, opened };
+    };
+    const browser = await run({ kind: 'session' });
+    const tool = await run({ kind: 'bearer', token: () => 'platform-credential-for-test' });
+
+    expect(tool.statuses).toEqual(browser.statuses);
+    expect(tool.requests).toEqual(browser.requests);
+    expect(tool.frames).toEqual(browser.frames);
+
+    const url = `wss://coordinator.example/v1/projects/${PROJECT}/ws/web`;
+    expect(browser.opened).toEqual([{ url, headers: undefined }]);
+    expect(tool.opened).toEqual([{ url, headers: { authorization: 'Bearer platform-credential-for-test' } }]);
   });
 
   it('never puts the credential in a command body', async () => {

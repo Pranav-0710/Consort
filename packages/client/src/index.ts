@@ -1,7 +1,7 @@
 // @consort/client: one coordinator client for the web app and the tools (#27).
 //
-// This first part covers commands: stable request IDs, command windows, and honest outcomes
-// after a timeout. Following events from a cursor arrives with the event stream (#13).
+// Commands: stable request IDs, command windows, and honest outcomes after a timeout.
+// The event stream: resuming from an opaque cursor, and never showing a gap as current.
 import { PROTOCOL_VERSION } from '@consort/protocol';
 
 /** The protocol version this client speaks. */
@@ -16,12 +16,27 @@ export {
   type CommandStatus,
   type Intent,
 } from './client.js';
+export { EventStream, type StreamOptions, type StreamStatus } from './stream.js';
+export {
+  MemoryStore,
+  type EventFrame,
+  type InboxFrame,
+  type RecordVersion,
+  type StreamFrame,
+  type StreamOwner,
+  type StreamPosition,
+  type StreamStore,
+} from './store.js';
 export {
   fetchTransport,
   type Credentials,
   type FetchLike,
   type FetchTransportOptions,
+  type SocketConnection,
+  type SocketHandlers,
+  type StreamTransport,
   type Transport,
   type TransportRequest,
   type TransportResponse,
+  type WebSocketConstructor,
 } from './transport.js';

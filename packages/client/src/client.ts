@@ -18,6 +18,7 @@ import {
   type CommandPayload,
   type CommandType,
   type CommandWindow,
+  type ErrorCode,
   type ExpectedVersions,
   type PrincipalKind,
   type ProtocolError,
@@ -76,6 +77,9 @@ const FINAL: ReadonlySet<CommandStatus> = new Set([
   'conflict',
   'reconcile_required',
 ]);
+
+/** Refusals the Worker gives before a command reaches its project. */
+const UNSETTLING: ReadonlySet<ErrorCode> = new Set(['unauthenticated', 'origin_refused', 'account_deleting']);
 
 /** One user intent. Its request ID never changes. */
 export interface Intent<T extends CommandType = CommandType> {
@@ -304,7 +308,12 @@ export class CoordinatorClient {
     if (window === undefined || this.#now() + this.#timeoutMs >= Date.parse(window.expires_at)) {
       return { status: 'reconcile_required', request_id: record.request_id, reason: 'window_expired' };
     }
-    return this.#post(record);
+    const outcome = await this.#post(record);
+    // Refused before it reached the project, so this says nothing about the earlier send.
+    if (outcome.status === 'rejected' && UNSETTLING.has(outcome.error.code)) {
+      return { status: 'outcome_unknown', request_id: record.request_id, reason: 'coordinator_unsure' };
+    }
+    return outcome;
   }
 
   /** The receipt's outcome, `'unknown'` when none is held, or undefined if it could not be read. */

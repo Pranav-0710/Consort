@@ -1,4 +1,4 @@
-import { isId } from '@consort/protocol';
+import { isId, protocolError } from '@consort/protocol';
 import { describe, expect, it } from 'vitest';
 
 import { CoordinatorClient, OutcomeUnknownError } from '../src/index.js';
@@ -53,10 +53,29 @@ describe('commands', () => {
     expect(accept().request_id).not.toBe(intent.request_id);
   });
 
+  it('a sign-in refusal of a resend does not settle the earlier send', async () => {
+    const { coordinator, client, accept } = setup();
+    const intent = accept();
+    coordinator.nextCommandAnswer = { status: 502, body: undefined };
+    expect(await client.send(intent)).toMatchObject({ status: 'outcome_unknown' });
+
+    // The first send may still arrive and commit, so this refusal is not its outcome.
+    coordinator.nextCommandAnswer = {
+      status: 401,
+      body: { ok: false, error: protocolError('unauthenticated') },
+    };
+    expect(await client.send(intent)).toMatchObject({ status: 'outcome_unknown' });
+    expect(() => accept()).toThrow(OutcomeUnknownError);
+    expect(await client.send(intent)).toMatchObject({ status: 'committed' });
+  });
+
   it('a lost request with no receipt is resent with the same ID and identical bytes', async () => {
     const { coordinator, client, accept } = setup();
     const intent = accept();
-    coordinator.nextCommandAnswer = { status: 503, body: { ok: false, error: { code: 'outcome_unknown' } } };
+    coordinator.nextCommandAnswer = {
+      status: 503,
+      body: { ok: false, error: protocolError('outcome_unknown') },
+    };
 
     expect(await client.send(intent)).toMatchObject({
       status: 'outcome_unknown',
@@ -94,7 +113,7 @@ describe('commands', () => {
       const intent = accept();
       coordinator.nextCommandAnswer = {
         status: 409,
-        body: { ok: false, error: { code: 'command_window_invalid' } },
+        body: { ok: false, error: protocolError('command_window_invalid') },
       };
       expect(await client.send(intent)).toMatchObject({
         status: 'reconcile_required',
@@ -198,7 +217,10 @@ describe('commands', () => {
   it('a refusal is final for that request ID', async () => {
     const { coordinator, client, accept } = setup();
     const intent = accept();
-    coordinator.nextCommandAnswer = { status: 409, body: { ok: false, error: { code: 'stale_version' } } };
+    coordinator.nextCommandAnswer = {
+      status: 409,
+      body: { ok: false, error: protocolError('stale_version') },
+    };
     const outcome = await client.send(intent);
     expect(outcome).toMatchObject({ status: 'rejected', sent: true, error: { code: 'stale_version' } });
     expect(await client.send(intent)).toBe(outcome);
@@ -218,7 +240,10 @@ describe('commands', () => {
   it('query reads the receipt but never resends', async () => {
     const { coordinator, client, accept } = setup();
     const intent = accept();
-    coordinator.nextCommandAnswer = { status: 503, body: { ok: false, error: { code: 'outcome_unknown' } } };
+    coordinator.nextCommandAnswer = {
+      status: 503,
+      body: { ok: false, error: protocolError('outcome_unknown') },
+    };
     await client.send(intent);
     expect(await client.query(intent)).toMatchObject({ status: 'outcome_unknown' });
     expect(coordinator.commandPosts).toHaveLength(1);
