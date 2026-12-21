@@ -6,7 +6,7 @@ import path from 'node:path';
 import type { HarnessConfig } from './config.js';
 import { redact } from './redact.js';
 
-export type LogStream = 'hooks' | 'mcp' | 'relay' | 'errors';
+export type LogStream = 'hooks' | 'mcp' | 'relay' | 'errors' | 'handshakes';
 
 export function logEvent(cfg: HarnessConfig, stream: LogStream, record: Record<string, unknown>): void {
   try {

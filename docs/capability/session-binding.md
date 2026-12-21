@@ -98,7 +98,7 @@ It's in the table because it shows that **any `claude -p` started in the folder,
 | Does Claude Code's own compaction start a separate session? | Not observed. The only extra process during `/compact` was ECC's. | Row at 15:33:14 |
 | IDE extension | Not observed. The tester doesn't use it. | — |
 | Automatic compaction | Not observed. It didn't happen during the run. | — |
-| A fallback where the variable is absent | Not observed. The variable was never absent, so the runbook's trigger for trying one never fired. It was wrong instead, which is the case that needs one. | — |
+| A fallback where the variable is absent | Not observed in this run. The variable was never absent; it was wrong instead, which is the case that needs one. The `SessionStart` handshake was tested afterwards: see [Handshake follow-up (#100)](#handshake-follow-up-100). | — |
 
 ## Limitations
 
@@ -106,7 +106,7 @@ It's in the table because it shows that **any `claude -p` started in the folder,
 - **ECC was active throughout.** Its hooks run beside the harness's, and the harness doesn't log what they add to the agent's context. So which session-start context the agent saw is only partly known.
 - Steps 6 and 7 were headless, which isn't representative of interactive use. The interactive and headless `--continue` disagreed, so the difference matters.
 - The `--resume` step was run once, picking the most recent session. Picking an older one wasn't tried.
-- No fallback binding was tried. Both fallbacks from #5, the handshake file and the echoed nonce, are untested.
+- No fallback binding was tried in this run. The handshake was tested later, in [Handshake follow-up (#100)](#handshake-follow-up-100); the echoed nonce is still untested.
 
 ## Consequence for the product
 
@@ -115,5 +115,39 @@ It's in the table because it shows that **any `claude -p` started in the folder,
 - **The hook payload's `session_id` is the binding to trust.** It was right in every context observed.
 - **The MCP side must learn its session from the hooks, not the environment.** #16 should record the variable as "present, not reliable". A follow-up should test a handshake that `SessionStart` writes and the MCP server reads at each tool call, in exactly the contexts that failed here: `/clear`, `--resume` and headless `--continue`. A handshake per folder can't tell two concurrent sessions apart. In this run each MCP server's `ppid` stayed fixed for its client process, so keying the handshake to the parent `claude` process is worth testing.
 - **A model-supplied identifier must still never be the only binding,** as #5's notes require. Nothing here changes that.
-- **An acknowledgement needs the run the hooks report.** One that arrives through an MCP server whose ID disagrees with the hooks must not move the run to "Current task acknowledged" (FIRST_RELEASE_SPEC §4); it stays at "Connected; task acknowledgement pending". The spike relay's `acked` observation carries no session ID at all, so the harness can't make this check yet.
+- **An acknowledgement needs the run the hooks report.** One that arrives through an MCP server whose ID disagrees with the hooks must not move the run to "Current task acknowledged" (FIRST_RELEASE_SPEC §4); it stays at "Connected; task acknowledgement pending". In this run the spike relay's `acked` observation carried no session ID; since #100 it carries the session the handshake found.
 - **Any `claude -p` in the checkout is a session of its own,** whether a person, a script or another plugin starts it. The adapter must not treat it as the person's run. See [T4-recovery.md](T4-recovery.md) for what it did with a pending item.
+
+## Handshake follow-up (#100)
+
+**Question:** can the MCP server learn its session from a record that the `SessionStart` hook writes, instead of from `CLAUDE_CODE_SESSION_ID`?
+
+**Method.** At every `SessionStart` the harness hook appends a record to `raw/handshakes.jsonl`: the payload's `session_id` and `source`, the time, and the hook's process chain (PIDs and executable names only, no command lines). The hook writes a placeholder record first, before reading the chain, so a hook killed at its 10 s timeout still leaves one. At each tool call the MCP server compares its own chain with the records. It accepts only a record whose nearest `claude.exe` is the server's **own** nearest `claude.exe`, and if one client wrote several, the newest. It binds to nothing, and logs why, when no record qualifies, when a newer record has no chain (unless the same hook later wrote one with a chain), or when the chosen record has no `session_id`. `spike_whoami` and every tool log show the binding next to the environment variable, and `spike_ack` tags its acknowledgement with the bound session.
+
+**Environment.** 2026-12-20, Windows 11, Claude Code 2.1.347, one tester. ECC was turned off in the scratch checkout, so no plugin hooks ran beside the harness. IDs are shortened to 8 characters; times are UTC.
+
+| Context | Hook `session_id` (`source`) | `CLAUDE_CODE_SESSION_ID` | Handshake |
+|---|---|---|---|
+| New interactive session (control), 03:13 | `aa3f1f27` (`startup`) | Right | Right |
+| `/clear` in that session, 03:32 | `8c6a3c61` (`clear`) | **Wrong** (kept `aa3f1f27`) | Right, newest of 2 records from the same client |
+| `/resume` with the picker in that session, 03:33 | `aa3f1f27` (`resume`) | Right, but only because the tester picked the session the variable was stuck on | Right, newest of 3 |
+| Headless `--resume <id>`, 03:24 | `aa3f1f27` (`resume`) | Right | Right |
+| Headless `--continue`, 03:28 | `7111c4a8` (`resume`) | **Wrong** (`3af40305`) | Right |
+| Two concurrent headless sessions, 03:24 | `16456349`, `7111c4a8` (`startup`) | Right, both | Right, both, each to its own |
+| A `claude -p` started from another Claude session's shell, 03:23 | `aa3f1f27` (`resume`) | Wrong (`f4ef06e1`) | **Wrong** before the own-client rule; refused after it (see below) |
+
+**Process chains.** Every hook ran as `node.exe` ← `bash.exe` ← `bash.exe` ← `claude.exe`; every MCP server was a direct child of `claude.exe`. So the hook's parent PID never equals the server's, and matching has to use the whole chain. Within one client, `/clear` and `/resume` kept the same `claude.exe` and MCP server (PID 10368 throughout).
+
+**The `claude -p` case.** The first headless `--continue` ran from inside another Claude session, and its hook timed out before reading its chain. With no record from its own client, the first version matched an older record through the *outer* `claude.exe`, seven levels up, and bound to the wrong session. The own-client rule fixes that: such a server is now unbound, with the reason logged. Every `claude -p` got its own `SessionStart` and `session_id`, so the handshake does tell it apart, and an acknowledgement made from it is tagged with its own session, not the person's. Whether that session belongs to the person's run is still the adapter's decision ([T4-recovery.md](T4-recovery.md)). Being nested under another `claude.exe` is not a usable tell: here the person's own interactive session ran in a terminal hosted by the Claude desktop app, so it had `claude.exe` ancestors too. The `PreCompact`-started child from #5 wasn't rerun, since ECC was off.
+
+**A `claude -p` started from inside the session.** Found in review of #103, not in these runs: Goutam reproduced it with the built hook and MCP server under a stand-in `claude` process on macOS. The child's hook chain passes through the parent session's `claude` on its way up, so the first own-client rule, which only asked that the server's client appear somewhere in the record's chain, let the child's newer record win. The parent session's next `spike_ack` was tagged with the child's session, reported as bound. Now a record counts only if the *nearest* `claude` above its hook is the server's own client. So the parent session keeps its own binding, and the child's MCP server binds to the child's session. A unit test covers both; a real client hasn't been rerun.
+
+**Timing.** Reading the process list on Windows starts PowerShell. It took 0.5–1.7 s when the machine was quiet and 6.5–8.2 s while Claude Code was starting, with one timeout. Delivery doesn't wait for it, but `SessionStart` takes that much longer. A timeout, or a hook killed before it finishes, leaves a record with no chain. The first version of the server ignored such a record: at a client's first `SessionStart` that left it unbound, but after `/clear` or `/resume` it kept the session it had before, which is wrong and looks right. Now a record with no chain that is newer than the best match leaves the server unbound.
+
+**Can the handshake be relied on?** For the spike, yes, in every context above, once the own-client rule is in. It can't be relied on:
+
+- when the hook can't read its process chain in time. A record with no chain names no client, so it could belong to any session, and every MCP server that sees it as newer than its own record goes unbound until its client's next `SessionStart`. That is safe but useless, and it spreads to sessions that had nothing to do with the timeout. A product adapter needs a native process query instead of PowerShell;
+- for deciding whether a session belongs to the person's run. It names the session, not its owner;
+- against PID reuse. A record from a `claude.exe` that exited could match a new process with the same PID. Not observed, but not ruled out.
+
+A model-supplied identifier still never binds on its own. An echoed nonce could only back the handshake up.

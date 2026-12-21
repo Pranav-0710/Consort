@@ -89,12 +89,15 @@ The relay outage. Each hook logged an error 51–80 ms after logging its payload
 
 **In each new generation:**
 
-- **The current snapshot is supplied again,** including items already acknowledged. In this run Q1 was never supplied again after `/clear`, so the agent had no way to know about it.
+- **The current snapshot is supplied again,** including items already acknowledged. An acknowledged item is still part of the current task. In this run Q1 was acknowledged, and after `/clear` the agent no longer had it: it was never supplied again.
 - **Acknowledgements are recorded per generation.** An acknowledgement from an earlier generation shows as "Context supplied; response pending" (FIRST_RELEASE_SPEC §4) until the agent acknowledges again, never as "Current task acknowledged".
 - **Delivery is deduplicated by run, context generation, item and version,** not by session ID. The version part still needs testing.
 
+**Binding comes first.** Per-generation acknowledgement depends on the session binding: an acknowledgement arrives through the MCP server, so it can be tied to a generation only once the server knows its session ([session-binding.md](session-binding.md#handshake-follow-up-100)).
+
+**A relay or adapter reconnect is not a context generation.** It starts a new *connection* generation only. Rule H07 says "Do not infer memory from adapter health", so a reconnect says nothing about what the agent's context holds. What still needs testing is delivery after an outage in the middle of a live interactive session, with an item sent while the relay is down.
+
 **Open questions for #16:**
 
-- **A `claude -p` started by another tool is indistinguishable at `SessionStart`.** ECC's child arrived with `source=startup`, like a person's new session, and was supplied Q2. Its own tells were its MCP server's `CLAUDE_PLUGIN_*` environment and Haiku in its `Stop` payload, which are specific to that plugin. The adapter needs a way to decide which sessions belong to the person's run before it counts a delivery to one. Treating every session in the checkout as the run would count deliveries nobody saw.
-- **Does a relay or adapter reconnect start a new generation?** This run gives no evidence either way. It needs an outage in the middle of a live interactive session, with an item sent while the relay is down.
+- **A `claude -p` started by another tool is indistinguishable at `SessionStart`.** ECC's child arrived with `source=startup`, like a person's new session, and was supplied Q2. Its own tells were its MCP server's `CLAUDE_PLUGIN_*` environment and Haiku in its `Stop` payload, which are specific to that plugin. The adapter needs a way to decide which sessions belong to the person's run before it counts a delivery to one, and before it accepts an acknowledgement from one. Treating every session in the checkout as the run would count deliveries nobody saw and acknowledgements the person never made. The #100 handshake names each such session, but not who it belongs to.
 - **Stress D04, compaction after an acknowledgement, wasn't cleanly exercised.** Q1 was acknowledged before `/compact`, but two `/clear`s came between, so its context was already gone.
