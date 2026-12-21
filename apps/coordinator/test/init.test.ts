@@ -49,9 +49,10 @@ describe('project creation', () => {
     expect(db.prepare('SELECT count(*) AS n FROM outbox').get()).toEqual({ n: 0 });
 
     const before = snapshot(db);
-    expect(one.core.init({ project_id: PROJECT, created_by: ALICE, request_id: requestId() })).toEqual({
+    expect(one.core.init({ project_id: PROJECT, created_by: ALICE, request_id: requestId() })).toMatchObject({
       ok: false,
       reason: 'exists',
+      created_by: ALICE,
     });
     expect(snapshot(db)).toEqual(before);
   });

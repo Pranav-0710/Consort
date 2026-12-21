@@ -121,6 +121,18 @@ export const DIRECTORY_MIGRATIONS: readonly Migration[] = [
       'ALTER TABLE epoch_closes ADD COLUMN raised_at INTEGER NOT NULL DEFAULT 0',
     ],
   },
+  {
+    version: 3,
+    name: 'project_creation',
+    statements: [
+      // A removed member's row stays, unlisted, so a late update older than the removal can't
+      // list the project again (ADR 0002, "The project index is a hint").
+      'ALTER TABLE project_index ADD COLUMN listed INTEGER NOT NULL DEFAULT 1',
+      // When the alarm next tries to finish a project still `creating` (ADR 0002, "Project states").
+      'ALTER TABLE projects ADD COLUMN next_finish_at INTEGER',
+      "CREATE INDEX projects_creating ON projects (next_finish_at) WHERE state = 'creating'",
+    ],
+  },
 ];
 
 /** The schema version this build knows. */

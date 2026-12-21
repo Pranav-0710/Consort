@@ -64,7 +64,9 @@ export function sessionAuthenticator(deps: {
         result = await deps.directory.authenticate({
           epoch: deps.config.epoch,
           session_hash: await sha256Hex(token),
-          ...(target.socket === undefined ? {} : { project_id: target.projectId }),
+          ...(target.socket === undefined || target.projectId === undefined
+            ? {}
+            : { project_id: target.projectId }),
         });
       } catch {
         deps.log.error('auth.directory_failed', { project_id: target.projectId });
@@ -94,6 +96,10 @@ export function refusal(
       return { refused: protocolError('account_deleting') };
     case 'state_reused':
       return null;
+    case 'request_id_conflict':
+      return { refused: protocolError('request_id_conflict', { field: 'request_id' }) };
+    case 'project_closed':
+      return { refused: protocolError('project_not_found') };
     case 'epoch_behind':
     case 'invalid_input':
     case 'unavailable':

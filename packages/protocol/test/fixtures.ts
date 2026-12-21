@@ -108,7 +108,8 @@ export const EXAMPLE_PAYLOADS: { readonly [T in CommandType]: Record<string, unk
   'evidence.attach': observation,
   'evidence.submit_collected': { package_id: id('package'), ...observation },
   'evidence.accept': { evidence_id: id('evidence'), criterion_id: 'AC1' },
-  'member.invite': { role: 'contributor' },
+  'invitation.create': { role: 'contributor' },
+  'invitation.revoke': { invitation_id: id('invitation') },
   'member.set_role': { user_id: id('user', 2), role: 'reader' },
   'member.remove': { user_id: id('user', 2), reason: 'Left the team.' },
 };

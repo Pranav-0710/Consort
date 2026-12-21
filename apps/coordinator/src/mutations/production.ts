@@ -1,8 +1,11 @@
-// The registry the deployed coordinator uses.
-//
-// It is deliberately empty: membership (#20) replaces DENY_ALL with the real authority loader,
-// and each issue that owns a record type adds its handlers here. Until then every command is
-// refused, and the Worker authenticates nobody, so nothing can be written in production.
-import { createRegistry, DENY_ALL } from './registry.js';
+// The registry the deployed coordinator uses: current membership as the authority (#20), and
+// the handlers of every issue that owns a record type. A command with no handler yet is refused.
+import { MEMBERSHIP_HANDLERS } from '../commands/membership.js';
+import { MEMBERSHIP_AUTHORITY } from '../membership/store.js';
 
-export const PRODUCTION_REGISTRY = createRegistry({ authority: DENY_ALL, handlers: [] });
+import { createRegistry } from './registry.js';
+
+export const PRODUCTION_REGISTRY = createRegistry({
+  authority: MEMBERSHIP_AUTHORITY,
+  handlers: MEMBERSHIP_HANDLERS,
+});

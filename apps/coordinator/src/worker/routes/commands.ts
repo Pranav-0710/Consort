@@ -98,6 +98,10 @@ const STATUS: Partial<Record<ErrorCode, number>> = {
   recovery_epoch_mismatch: 409,
   connection_fenced: 409,
   command_window_invalid: 409,
+  invitation_invalid: 404,
+  already_a_member: 409,
+  last_admin: 409,
+  secret_detected: 400,
   limit_exceeded: 429,
   command_unavailable: 501,
   internal_error: 500,
@@ -114,7 +118,7 @@ export function errorResponse(error: ProtocolError, replayed = false): Response 
 }
 
 /** Reads the body as UTF-8, giving up as soon as it passes `limit` bytes. */
-async function readBounded(request: Request, limit: number): Promise<string | undefined> {
+export async function readBounded(request: Request, limit: number): Promise<string | undefined> {
   const declared = Number(request.headers.get('content-length') ?? '0');
   if (declared > limit) return undefined;
   if (request.body === null) return '';

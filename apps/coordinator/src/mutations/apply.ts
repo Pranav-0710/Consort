@@ -57,6 +57,8 @@ export interface Committed {
   readonly request_id: string;
   readonly events: readonly EventRecord[];
   readonly result: Record<string, unknown>;
+  /** Shown to the caller once, and never stored: not in the receipt, so a retry omits it. */
+  readonly revealed?: Record<string, unknown>;
 }
 
 export type MutationOutcome =
@@ -104,6 +106,7 @@ export const RECORD_TYPE_OF_KIND: Partial<Record<IdKind, RecordType>> = {
   evidence: 'evidence',
   // Each inbox item has a delivery record, created when it is queued (src/outbox).
   inbox_item: 'delivery',
+  invitation: 'invitation',
 };
 
 /**
@@ -305,6 +308,7 @@ function run(
   // A handler that catches its own refusal and carries on is still refused.
   if (refusal !== undefined) throw new Rejection(refusal);
   const result = (output as { result?: Record<string, unknown> } | undefined)?.result ?? {};
+  const revealed = (output as { revealed?: Record<string, unknown> } | undefined)?.revealed;
 
   // 7. The receipt, in the same transaction as the change, its events and any outbox rows.
   writeReceipt(sql, {
@@ -315,7 +319,13 @@ function run(
     lastSeq: written.at(-1)?.seq ?? null,
     now,
   });
-  return { kind: 'committed', request_id: envelope.request_id, events: written, result };
+  return {
+    kind: 'committed',
+    request_id: envelope.request_id,
+    events: written,
+    result,
+    ...(revealed === undefined ? {} : { revealed }),
+  };
 }
 
 /**

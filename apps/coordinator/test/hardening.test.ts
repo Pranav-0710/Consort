@@ -342,7 +342,7 @@ describe('ownership and expected versions', () => {
     });
     const { core, storage, epoch } = setup({ handlers: [transfer] });
     seedRecord(storage, 'package', PACKAGE);
-    seedRecord(storage, 'member', ALICE);
+    // Alice's member record exists: init made her, the creator, the first admin.
     const command = (owner: number) =>
       commandText(
         'ownership.transfer',
@@ -451,9 +451,12 @@ describe('transaction details', () => {
     const first = core.init({ project_id: PROJECT, created_by: ALICE, request_id: request });
     expect(first.ok).toBe(true);
     expect(core.init({ project_id: PROJECT, created_by: ALICE, request_id: request })).toEqual(first);
+    // Anything else is told who created the project and with which request (ADR 0002).
     expect(core.init({ project_id: PROJECT, created_by: ALICE, request_id: requestId() })).toEqual({
       ok: false,
       reason: 'exists',
+      created_by: ALICE,
+      request_id: request,
     });
   });
 

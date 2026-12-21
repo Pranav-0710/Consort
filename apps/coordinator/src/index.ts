@@ -4,7 +4,7 @@
 // No project route is reachable without authentication. Browsers authenticate with the session
 // cookie from GitHub sign-in (#19); adapters will authenticate once pairing (#21) lands. If any
 // sign-in secret is missing or malformed, the Worker authenticates nobody and sign-in answers
-// 503. Projects are created only through `init`, which #20 exposes.
+// 503. Projects are created only through `POST /v1/projects` (#20), which calls `init`.
 import { sessionAuthenticator } from './auth/authenticator.js';
 import { githubOAuth } from './auth/github.js';
 import { handleAuth, isAuthPath } from './auth/routes.js';
@@ -13,6 +13,7 @@ import { DIRECTORY_NAME, Directory } from './directory/directory.js';
 import { ProjectCoordinator } from './do/project-coordinator.js';
 import { createLogger } from './log/log.js';
 import { handleRequest, type CoordinatorStub } from './worker/router.js';
+import type { ProjectDirectory } from './worker/routes/projects.js';
 
 export { Directory, ProjectCoordinator };
 
@@ -31,6 +32,10 @@ const stubMatches: StubMatches = {
   readReceipt: true,
   replay: true,
   snapshot: true,
+  init: true,
+  summary: true,
+  previewInvitation: true,
+  acceptInvitation: true,
   fetch: true,
 };
 void stubMatches;
@@ -49,6 +54,10 @@ const directoryMatches: DirectoryMatches = {
   authenticate: true,
   logout: true,
   signOutEverywhere: true,
+  reserveProject: true,
+  finishCreation: true,
+  listProjects: true,
+  logins: true,
   me: true,
 };
 void directoryMatches;
@@ -75,6 +84,18 @@ function authDeps(env: Env): AuthDeps | undefined {
   };
 }
 
+/** The Directory's project methods, with the Worker's session epoch applied (#20). */
+function projectDirectory(auth: AuthDeps): ProjectDirectory {
+  const { directory, config } = auth;
+  const epoch = config.epoch;
+  return {
+    reserve: (input) => directory.reserveProject({ epoch, ...input }),
+    finish: (project_id, answer) => directory.finishCreation({ epoch, project_id, answer }),
+    list: (user_id) => directory.listProjects({ epoch, user_id }),
+    logins: (user_ids) => directory.logins({ epoch, user_ids }),
+  };
+}
+
 export default {
   fetch(request, env): Promise<Response> {
     const auth = authDeps(env);
@@ -83,6 +104,7 @@ export default {
       ...(auth === undefined ? { authenticate: () => Promise.resolve(null) } : sessionAuthenticator(auth)),
       // Without configuration no browser is allowed in.
       allowedOrigins: auth === undefined ? [] : [auth.config.webOrigin],
+      ...(auth === undefined ? {} : { projects: projectDirectory(auth) }),
       coordinatorFor: (projectId) =>
         env.PROJECT_COORDINATOR.get(
           env.PROJECT_COORDINATOR.idFromName(projectId),

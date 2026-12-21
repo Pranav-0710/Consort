@@ -47,6 +47,11 @@ export const ERROR_MESSAGES = {
   connection_fenced:
     'A newer connection for this run exists. This connection can no longer change run state.',
   cross_project_reference: 'The command refers to a record in another project.',
+  // Membership (#20)
+  invitation_invalid:
+    'This invitation link is not valid for this project, or it has expired, been revoked or been used.',
+  already_a_member: 'You are already a member of this project. Nothing was changed.',
+  last_admin: 'This would leave the project without an active admin. Name another member to become an admin.',
   outcome_unknown: 'The outcome is not known yet. Query the request before retrying any external action.',
 
   // Raised by the coordinator's content-safety step (#26).

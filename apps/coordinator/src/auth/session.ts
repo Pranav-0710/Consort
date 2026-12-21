@@ -3,6 +3,9 @@
 import type { Logger } from '../log/log.js';
 import type {
   DirectoryResult,
+  InitAnswer,
+  ProjectState,
+  ReserveInput,
   DirectoryUser,
   SessionInfo,
   SessionInput,
@@ -20,6 +23,22 @@ export interface DirectoryStub {
   ): Promise<DirectoryResult<{ session: SessionInfo }>>;
   logout(input: SessionInput): Promise<DirectoryResult<{ revoked: boolean }>>;
   signOutEverywhere(input: SessionInput): Promise<DirectoryResult<{ revoked: number }>>;
+  reserveProject(
+    input: ReserveInput,
+  ): Promise<DirectoryResult<{ project_id: string; state: 'creating' | 'active' }>>;
+  finishCreation(input: {
+    epoch: number;
+    project_id: string;
+    answer: InitAnswer;
+  }): Promise<DirectoryResult<{ state: ProjectState }>>;
+  listProjects(input: {
+    epoch: number;
+    user_id: string;
+  }): Promise<DirectoryResult<{ projects: readonly { readonly project_id: string }[] }>>;
+  logins(input: {
+    epoch: number;
+    user_ids: readonly string[];
+  }): Promise<DirectoryResult<{ logins: Readonly<Record<string, string>> }>>;
   me(input: SessionInput): Promise<
     DirectoryResult<{
       user: DirectoryUser;
