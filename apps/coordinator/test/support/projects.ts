@@ -184,7 +184,7 @@ export function world() {
       summary: (who) => guard(() => p.core.summary(who)),
       room: (who, feature) => guard(() => p.core.room(who, feature)),
       overview: (who) => guard(() => p.core.overview(who)),
-      startPairing: (input) => guard(() => p.core.startPairing(input)),
+      startPairing: (input, client) => guard(() => p.core.startPairing(input, client)),
       reviewPairing: (who, hash) => guard(() => p.core.reviewPairing(who, hash)),
       pollPairing: (hash) => guard(() => p.core.pollPairing(hash)),
       authenticateCredential: (hash) => guard(() => p.core.authenticateCredential(hash)),

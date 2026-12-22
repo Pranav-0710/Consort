@@ -59,7 +59,7 @@ const confirmPairing = defineHandler({
     const { kind } = requirePending(context);
     context.sql.exec(
       `UPDATE pairings SET state = 'confirmed', decided_by = ?, decided_at = ?, decision_request_id = ?,
-         package_ids = ?
+         package_ids = ?, client_hash = NULL
        WHERE pairing_id = ?`,
       userOf(context.principal),
       context.now,
@@ -85,7 +85,7 @@ const denyPairing = defineHandler({
     const { kind } = requirePending(context);
     context.sql.exec(
       `UPDATE pairings SET state = 'denied', decided_by = ?, decided_at = ?, decision_request_id = ?,
-         deny_reason = ?
+         deny_reason = ?, client_hash = NULL
        WHERE pairing_id = ?`,
       userOf(context.principal),
       context.now,

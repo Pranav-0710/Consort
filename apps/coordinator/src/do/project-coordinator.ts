@@ -114,8 +114,8 @@ export class ProjectCoordinator extends DurableObject<ProjectEnv> {
   }
 
   /** Starts pairing a device. Called only by the unauthenticated, rate-limited route (#21). */
-  startPairing(input: unknown): ReadResult<StartPairingResponse> {
-    return this.#core.startPairing(input);
+  startPairing(input: unknown, clientHash: string): ReadResult<StartPairingResponse> {
+    return this.#core.startPairing(input, clientHash);
   }
 
   /** A pending pairing request for a member. The Worker passes the user code's hash (#21). */

@@ -61,7 +61,13 @@ import type { Authority, MutationRegistry } from '../mutations/registry.js';
 import { DEFAULT_RETRY_CONFIG, issueWindow, windowScope, type RetryConfig } from '../mutations/windows.js';
 import { DEFAULT_OUTBOX_CONFIG, type OutboxConfig } from '../outbox/config.js';
 import { DEFAULT_PAIRING_CONFIG, type PairingConfig } from '../pairing/config.js';
-import { activeCredential, newCredential, newPairingCodes, stillEntitled } from '../pairing/store.js';
+import {
+  activeCredential,
+  deleteExpiredRequests,
+  newCredential,
+  newPairingCodes,
+  stillEntitled,
+} from '../pairing/store.js';
 import { Outbox } from '../outbox/outbox.js';
 import { NO_ALARM, type AlarmPort, type RunTransport } from '../outbox/ports.js';
 import type { AckResult, CancelReason, CarriedInbox, OutboxStatus, ResyncResult } from '../outbox/store.js';
@@ -657,9 +663,10 @@ export class CoordinatorCore {
     return { ok: true, project_id: created.meta.project_id, recovery_epoch: created.meta.recovery_epoch };
   }
 
-  /** The project's name, remote and the caller's role, after a membership check (#20). */
+  /** The project's name, remote and the caller's role, after a membership check (#20). People only. */
   summary(principal: unknown): ReadResult<ProjectSummaryValue> {
-    return this.#withStanding(principal, (sql, _acting, standing) => {
+    return this.#withStanding(principal, (sql, acting, standing) => {
+      requirePerson(acting);
       const row = sql
         .exec<{ name: string | null; repository_remote: string | null }>(
           'SELECT name, repository_remote FROM meta WHERE id = 1',
@@ -680,22 +687,33 @@ export class CoordinatorCore {
   /**
    * Starts pairing a device (#21). Needs no credential: the device has none yet, and the Worker
    * rate-limits the route. Writes the request with its codes hashed and returns the codes once.
-   * Writes no event, so an unauthenticated caller cannot add to the project's history.
+   * Writes no event, so an unauthenticated caller cannot add to the project's history, and first
+   * deletes the requests that expired undecided, so what such callers leave behind stays bounded.
+   *
+   * `clientHash` stands for the caller's network (see `clientNetwork`). It is kept only while the
+   * request is undecided, to stop one client from holding every slot in the project.
    */
-  startPairing(input: unknown): ReadResult<StartPairingResponse> {
+  startPairing(input: unknown, clientHash: unknown): ReadResult<StartPairingResponse> {
+    if (typeof clientHash !== 'string' || !SHA256_HEX.test(clientHash)) {
+      return this.#internalError(new TypeError('malformed client hash'));
+    }
     const parsed = StartPairingRequestSchema.safeParse(input);
     if (!parsed.success) return { ok: false, error: protocolError('invalid_payload', { field: 'body' }) };
     const { kind, ...details } = parsed.data;
     const config = this.#pairingConfig;
     return this.#guarded((sql, now) => {
       const nowIso = now.toISOString();
+      deleteExpiredRequests(sql, nowIso);
       const pending = sql
-        .exec<{ n: number }>(
-          "SELECT count(*) AS n FROM pairings WHERE state = 'pending' AND expires_at > ?",
-          nowIso,
+        .exec<{ total: number; mine: number }>(
+          `SELECT count(*) AS total, count(CASE WHEN client_hash = ? THEN 1 END) AS mine
+           FROM pairings WHERE state = 'pending'`,
+          clientHash,
         )
-        .one().n;
-      if (pending >= config.maxPending) throw new Rejection(protocolError('limit_exceeded'));
+        .one();
+      if (pending.total >= config.maxPending || pending.mine >= config.maxPendingPerClient) {
+        throw new Rejection(protocolError('limit_exceeded'));
+      }
       const codes = newPairingCodes(sql);
       const id = newId('pairing');
       const expiresAt = new Date(now.getTime() + config.codeLifetimeMs).toISOString();
@@ -706,14 +724,15 @@ export class CoordinatorCore {
         nowIso,
       );
       sql.exec(
-        `INSERT INTO pairings (pairing_id, kind, device_code_hash, user_code_hash, details, state, created_at,
-           expires_at)
-         VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)`,
+        `INSERT INTO pairings (pairing_id, kind, device_code_hash, user_code_hash, details, client_hash, state,
+           created_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
         id,
         kind,
         codes.deviceHash,
         codes.userHash,
         JSON.stringify(details),
+        clientHash,
         nowIso,
         expiresAt,
       );
@@ -738,7 +757,7 @@ export class CoordinatorCore {
     if (typeof userCodeHash !== 'string' || !SHA256_HEX.test(userCodeHash))
       return refuseCode('pairing_invalid');
     return this.#withStanding(principal, (sql, acting) => {
-      if (acting.kind !== 'human') throw new Rejection(protocolError('principal_not_allowed'));
+      requirePerson(acting);
       const row = sql
         .exec<{
           pairing_id: string;
@@ -942,13 +961,15 @@ export class CoordinatorCore {
 
   /**
    * A feature room built from its stored records (#23). Any current member may read it; an
-   * unknown feature, or one in another project, is `unknown_reference`.
+   * unknown feature, or one in another project, is `unknown_reference`. It shows every package in
+   * the room, so a device credential, which covers only its own, is refused.
    */
   room(principal: unknown, featureId: unknown): ReadResult<RoomView> {
     if (!isId('feature', featureId)) {
       return { ok: false, error: protocolError('unknown_reference', { field: 'feature_id' }) };
     }
-    return this.#withStanding(principal, (sql, _acting, standing) => {
+    return this.#withStanding(principal, (sql, acting, standing) => {
+      requirePerson(acting);
       const view = roomView(sql, featureId, standing.authority.membership_policy_version);
       if (view === undefined)
         throw new Rejection(protocolError('unknown_reference', { field: 'feature_id' }));
@@ -956,12 +977,12 @@ export class CoordinatorCore {
     });
   }
 
-  /** Every feature room in the project, for any current member (#23). */
+  /** Every feature room in the project, for any current member (#23). People only, as for a room. */
   overview(principal: unknown): ReadResult<Overview> {
-    return this.#withStanding(principal, (sql, _acting, standing) => ({
-      ok: true as const,
-      value: overview(sql, standing.meta.project_id),
-    }));
+    return this.#withStanding(principal, (sql, acting, standing) => {
+      requirePerson(acting);
+      return { ok: true as const, value: overview(sql, standing.meta.project_id) };
+    });
   }
 
   /**
@@ -1389,6 +1410,11 @@ export class CoordinatorCore {
 }
 
 const SHA256_HEX = /^[0-9a-f]{64}$/;
+
+/** Refuses any principal but a person, for reads that are not limited to a credential's packages. */
+function requirePerson(principal: Principal): void {
+  if (principal.kind !== 'human') throw new Rejection(protocolError('principal_not_allowed'));
+}
 
 function refuseCode(code: ErrorCode): { readonly ok: false; readonly error: ProtocolError } {
   return { ok: false, error: protocolError(code) };

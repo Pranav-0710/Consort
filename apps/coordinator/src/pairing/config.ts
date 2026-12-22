@@ -7,10 +7,16 @@ export interface PairingConfig {
   readonly pollIntervalSeconds: number;
   /** Undecided, unexpired requests one project holds at once. More are refused. */
   readonly maxPending: number;
+  /**
+   * The same, for one client network, so one client can't hold every slot. People behind one
+   * shared address share it.
+   */
+  readonly maxPendingPerClient: number;
 }
 
 export const DEFAULT_PAIRING_CONFIG: PairingConfig = {
   codeLifetimeMs: 10 * 60 * 1000,
   pollIntervalSeconds: 5,
   maxPending: 20,
+  maxPendingPerClient: 5,
 };

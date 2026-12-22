@@ -17,7 +17,9 @@ import {
 } from '@consort/protocol';
 
 import { sha256Hex } from '../../auth/crypto.js';
+import { clientKey } from '../../auth/routes.js';
 import type { Principal } from '../../mutations/principal.js';
+import { clientNetwork } from '../../pairing/client.js';
 import type { CoordinatorStub } from '../router.js';
 
 import { errorResponse } from './commands.js';
@@ -53,7 +55,9 @@ export async function postPairingStart(request: Request, stub: CoordinatorStub):
   if (!isSupported(parsed.data.protocol_version)) {
     return errorResponse(protocolError('unsupported_protocol_version', { field: 'body.protocol_version' }));
   }
-  return answer(() => stub.startPairing(parsed.data), 201);
+  // The project sees only a hash of the caller's network, which it needs to count against.
+  const client = await sha256Hex(`pairing-client:${clientNetwork(clientKey(request))}`);
+  return answer(() => stub.startPairing(parsed.data, client), 201);
 }
 
 export async function postPairingPoll(request: Request, stub: CoordinatorStub): Promise<Response> {

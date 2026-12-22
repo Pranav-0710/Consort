@@ -52,7 +52,8 @@ export function newPairingCodes(sql: SqlPort): {
   readonly userHash: string;
 } {
   const deviceCode = platformCredential('device', base64url(crypto.getRandomValues(new Uint8Array(32))));
-  // User codes are unique within the project for all time, so an old one never names a new request.
+  // A code is never one that a stored request already has. Requests that expired undecided are
+  // deleted, but drawing one of their codes again is a chance of about one in 25 billion.
   for (let attempt = 0; attempt < 8; attempt += 1) {
     const userCode = randomUserCode();
     const userHash = secretHash(userCode);
@@ -62,6 +63,19 @@ export function newPairingCodes(sql: SqlPort): {
     if (taken?.n === 0) return { deviceCode, deviceHash: secretHash(deviceCode), userCode, userHash };
   }
   throw new Error('could not draw an unused user code');
+}
+
+/**
+ * Deletes the requests that expired before anyone decided on them, with their records. They have
+ * no event, and nobody can act on them. Decided requests stay: events and credentials name them.
+ */
+export function deleteExpiredRequests(sql: SqlPort, now: string): void {
+  sql.exec(
+    `DELETE FROM records WHERE type = 'pairing' AND id IN
+       (SELECT pairing_id FROM pairings WHERE state = 'pending' AND expires_at <= ?)`,
+    now,
+  );
+  sql.exec("DELETE FROM pairings WHERE state = 'pending' AND expires_at <= ?", now);
 }
 
 /** A new credential of the kind pairing was asked for, with its ID and hash. */

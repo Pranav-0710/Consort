@@ -52,7 +52,7 @@ export interface CoordinatorStub {
   summary(principal: Principal): Promise<ReadResult<ProjectSummaryValue>>;
   room(principal: Principal, featureId: string): Promise<ReadResult<RoomView>>;
   overview(principal: Principal): Promise<ReadResult<Overview>>;
-  startPairing(input: unknown): Promise<ReadResult<StartPairingResponse>>;
+  startPairing(input: unknown, clientHash: string): Promise<ReadResult<StartPairingResponse>>;
   reviewPairing(principal: Principal, userCodeHash: string): Promise<ReadResult<PairingReview>>;
   pollPairing(deviceCodeHash: string): Promise<ReadResult<PollPairingResponse>>;
   authenticateCredential(credentialHash: string): Promise<ReadResult<CredentialIdentity>>;

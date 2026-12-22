@@ -18,6 +18,7 @@ import {
 } from '@consort/protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { clientNetwork } from '../src/pairing/client.js';
 import { DEFAULT_PAIRING_CONFIG } from '../src/pairing/config.js';
 import { secretHash } from '../src/pairing/store.js';
 import type { Principal } from '../src/mutations/principal.js';
@@ -107,8 +108,18 @@ function setup(w: World = world(), id = A) {
   return { w, p, backend: pkg(BEN, 'Backend'), frontend: pkg(ANA, 'Frontend') };
 }
 
-async function start(w: World, body: object = START, project = A) {
-  return w.http(null, 'POST', `/v1/projects/${project}/pairings`, body, IP);
+async function start(w: World, body: object = START, project = A, address = IP['cf-connecting-ip']) {
+  return w.http(null, 'POST', `/v1/projects/${project}/pairings`, body, { 'cf-connecting-ip': address });
+}
+
+/** Pairing requests and their records still stored, whatever their state. */
+function storedRequests(p: Project): { pairings: number; records: number } {
+  return p.storage.db
+    .prepare(
+      `SELECT (SELECT count(*) FROM pairings) AS pairings,
+         (SELECT count(*) FROM records WHERE type = 'pairing') AS records`,
+    )
+    .get() as { pairings: number; records: number };
 }
 
 async function started(w: World, body: object = START, project = A): Promise<StartPairingResponse> {
@@ -214,11 +225,85 @@ describe('starting a pairing', () => {
 
   it('a project holds a bounded number of undecided requests', async () => {
     const { w } = setup();
-    for (let i = 0; i < DEFAULT_PAIRING_CONFIG.maxPending; i += 1) await started(w);
+    for (let i = 0; i < DEFAULT_PAIRING_CONFIG.maxPending; i += 1) {
+      expect((await start(w, START, A, `198.51.100.${i}`)).status).toBe(201);
+    }
     expect(await start(w)).toMatchObject({ status: 429, body: { error: { code: 'limit_exceeded' } } });
     // Expired requests no longer count.
     w.time.advance(DEFAULT_PAIRING_CONFIG.codeLifetimeMs);
     expect((await start(w)).status).toBe(201);
+  });
+
+  it('one client cannot hold every slot, and a decision frees one of its own', async () => {
+    const { w, p } = setup();
+    const first = await started(w);
+    for (let i = 1; i < DEFAULT_PAIRING_CONFIG.maxPendingPerClient; i += 1) await started(w);
+    expect(await start(w)).toMatchObject({ status: 429, body: { error: { code: 'limit_exceeded' } } });
+    // A teammate at another address still pairs.
+    expect((await start(w, START, A, '198.51.100.9')).status).toBe(201);
+    // The address itself is not stored, and its hash goes once the request is decided.
+    expect(storedText(p)).not.toContain(IP['cf-connecting-ip']);
+    const seen = await reviewed(w, BEN, first.user_code);
+    ok(
+      decide(
+        p,
+        BEN,
+        'pairing.deny',
+        { pairing_id: seen.pairing_id },
+        { record_version: seen.record_version },
+      ),
+    );
+    expect(
+      p.storage.db.prepare('SELECT client_hash FROM pairings WHERE pairing_id = ?').get(seen.pairing_id),
+    ).toEqual({ client_hash: null });
+    expect((await start(w)).status).toBe(201);
+  });
+
+  it('an IPv6 client counts as its /64, whichever address in it is used', async () => {
+    const { w } = setup();
+    for (let i = 0; i < DEFAULT_PAIRING_CONFIG.maxPendingPerClient; i += 1) {
+      expect((await start(w, START, A, `2001:db8:0:1::${i + 1}`)).status).toBe(201);
+    }
+    expect((await start(w, START, A, '2001:db8:0:1:ffff::1')).status).toBe(429);
+    expect((await start(w, START, A, '2001:db8:0:2::1')).status).toBe(201);
+    expect(clientNetwork('2001:0DB8::1')).toBe(clientNetwork('2001:db8:0:0:9:9:9:9'));
+    expect(clientNetwork('::1')).toBe('0:0:0:0::/64');
+    expect(clientNetwork('::ffff:203.0.113.7')).toBe('203.0.113.7');
+    expect(clientNetwork('203.0.113.7')).toBe('203.0.113.7');
+  });
+
+  it('requests that expire undecided are deleted when the next one starts', async () => {
+    const { w, p, backend } = setup();
+    // A decided request stays, because its events and credential name it.
+    const { codes } = await paired(w, p, backend, 'adapter');
+    expect(p.storage.db.prepare('SELECT client_hash FROM pairings').all()).toEqual([{ client_hash: null }]);
+    const old = await started(w);
+    for (let round = 0; round < 3; round += 1) {
+      w.time.advance(DEFAULT_PAIRING_CONFIG.codeLifetimeMs);
+      for (let i = 0; i < DEFAULT_PAIRING_CONFIG.maxPendingPerClient; i += 1) await started(w);
+    }
+    const kept = 1 + DEFAULT_PAIRING_CONFIG.maxPendingPerClient;
+    expect(storedRequests(p)).toEqual({ pairings: kept, records: kept });
+    expect((await poll(w, codes.device_code)).body).toEqual({ status: 'consumed' });
+    expect((await poll(w, old.device_code)).body.error?.code).toBe('pairing_invalid');
+  });
+
+  it('a request appears in the snapshot only once someone has decided on it', async () => {
+    const { w, p } = setup();
+    const codes = await started(w);
+    const inSnapshot = () => ok(p.core.snapshot(CAL)).value.records.filter((r) => r.type === 'pairing');
+    expect(inSnapshot()).toEqual([]);
+    const seen = await reviewed(w, BEN, codes.user_code);
+    ok(
+      decide(
+        p,
+        BEN,
+        'pairing.deny',
+        { pairing_id: seen.pairing_id },
+        { record_version: seen.record_version },
+      ),
+    );
+    expect(inSnapshot()).toEqual([{ id: seen.pairing_id, type: 'pairing', version: 2 }]);
   });
 
   it('a start request carrying a credential is refused and nothing is stored', async () => {
@@ -579,6 +664,31 @@ describe('using a paired credential', () => {
       .prepare('SELECT scope FROM command_windows WHERE principal_key = ?')
       .get(`evidence_collector:${issued.credential_id}`) as { scope: string };
     expect(scope.scope).toBe(`scope:${backend}`);
+  });
+
+  it('a collector credential reads no room, overview, summary, snapshot or events', async () => {
+    const { w, p, backend } = setup();
+    const { issued } = await paired(w, p, backend, 'evidence_collector');
+    const bearer = { authorization: `Bearer ${issued.credential}` };
+    const { rooms } = ok(p.core.overview(BEN)).value;
+    const cursor = ok(p.core.snapshot(BEN)).value.cursor;
+    // The room holds Ben's package, which the credential covers, and Ana's, which it does not.
+    for (const path of [
+      `rooms/${rooms[0]!.feature_id}`,
+      'overview',
+      'snapshot',
+      `events?cursor=${encodeURIComponent(cursor)}`,
+    ]) {
+      expect(await w.http(null, 'GET', `/v1/projects/${A}/${path}`, undefined, bearer), path).toEqual({
+        status: 403,
+        body: { ok: false, error: expect.objectContaining({ code: 'principal_not_allowed' }) as unknown },
+      });
+    }
+    const collector: Principal = { kind: 'evidence_collector', collector_id: issued.credential_id };
+    expect(p.core.summary(collector)).toMatchObject({
+      ok: false,
+      error: { code: 'principal_not_allowed' },
+    });
   });
 
   it('a collector credential calling run.register, or any command, is forbidden', async () => {

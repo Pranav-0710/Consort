@@ -314,12 +314,15 @@ export const MIGRATIONS: readonly Migration[] = [
       // Device-code pairing requests (#21). Codes are kept only as SHA-256 hashes. `details` is
       // the JSON the adapter reported: machine label, OS, client, versions and checkout.
       // `package_ids` (JSON) and the decision columns are set when someone confirms or denies.
+      // `client_hash` stands for the network the request came from. It bounds how many undecided
+      // requests one client holds, and is cleared by the decision.
       `CREATE TABLE pairings (
         pairing_id TEXT PRIMARY KEY,
         kind TEXT NOT NULL CHECK (kind IN ('adapter', 'evidence_collector')),
         device_code_hash TEXT NOT NULL UNIQUE,
         user_code_hash TEXT NOT NULL UNIQUE,
         details TEXT NOT NULL,
+        client_hash TEXT,
         state TEXT NOT NULL CHECK (state IN ('pending', 'confirmed', 'denied', 'consumed')),
         created_at TEXT NOT NULL,
         expires_at TEXT NOT NULL,
