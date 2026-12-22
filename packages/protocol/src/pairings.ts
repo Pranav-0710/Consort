@@ -12,6 +12,7 @@
 import { z } from 'zod';
 
 import { commitSha, repositoryRef, shortText, versionNumber } from './commands/common.js';
+import { ProtocolVersionSchema } from './envelope.js';
 import { idSchema } from './ids.js';
 
 /** What can be paired: a local agent adapter, or a check runner that submits evidence. */
@@ -64,8 +65,12 @@ export const StartPairingRequestSchema = z.strictObject({
   kind: z.enum(PAIRING_KINDS),
   /** A name the person recognises, such as the machine's hostname. */
   machine_label: shortText,
+  /** The operating system, as the adapter names it, such as `macOS 27.0`. */
+  os: shortText,
   client: z.strictObject({ name: shortText, version: shortText }),
   adapter_version: shortText,
+  /** The version the adapter speaks. An unsupported one is refused before it pairs. */
+  protocol_version: ProtocolVersionSchema,
   checkout: ReportedCheckoutSchema.optional(),
 });
 export type StartPairingRequest = z.infer<typeof StartPairingRequestSchema>;
@@ -94,8 +99,10 @@ export const PairingReviewSchema = z.strictObject({
   record_version: versionNumber,
   kind: z.enum(PAIRING_KINDS),
   machine_label: shortText,
+  os: shortText,
   client: z.strictObject({ name: shortText, version: shortText }),
   adapter_version: shortText,
+  protocol_version: ProtocolVersionSchema,
   /** Everything above and this checkout come from the adapter itself. */
   reported_by: z.literal('adapter'),
   checkout: ReportedCheckoutSchema.nullable(),

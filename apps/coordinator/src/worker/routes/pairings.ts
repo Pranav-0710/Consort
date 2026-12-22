@@ -8,6 +8,7 @@
 // only SHA-256 hashes of the device and user codes. Every answer is `no-store`, since some carry
 // a secret shown once.
 import {
+  isSupported,
   normalizeUserCode,
   PollPairingRequestSchema,
   protocolError,
@@ -48,6 +49,10 @@ export async function postPairingStart(request: Request, stub: CoordinatorStub):
   if (!read.ok) return errorResponse(read.error);
   const parsed = StartPairingRequestSchema.safeParse(read.body);
   if (!parsed.success) return errorResponse(bodyError(parsed.error.issues));
+  // Refused now, so nobody confirms an adapter that could never send a command (stress G06).
+  if (!isSupported(parsed.data.protocol_version)) {
+    return errorResponse(protocolError('unsupported_protocol_version', { field: 'body.protocol_version' }));
+  }
   return answer(() => stub.startPairing(parsed.data), 201);
 }
 

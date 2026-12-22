@@ -157,7 +157,7 @@ A device without a credential pairs by device code: it starts a request, a membe
 
 | Route                                   | What it does                                                                                                                                                                              |
 | --------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `POST /v1/projects/:id/pairings`        | No credential. `{kind, machine_label, client, adapter_version, checkout?}`. Answers 201 with `pairing_id`, `device_code`, `user_code` (`XXXX-XXXX`), `expires_at` and `interval_seconds`. |
+| `POST /v1/projects/:id/pairings`        | No credential. `{kind, machine_label, os, client, adapter_version, protocol_version, checkout?}`. An unsupported protocol version is refused. Answers 201 with `pairing_id`, `device_code`, `user_code` (`XXXX-XXXX`), `expires_at` and `interval_seconds`. |
 | `POST /v1/projects/:id/pairings/poll`   | No credential. `{device_code}`. `pending`, `denied`, `expired`, `consumed`, or once `issued` with the credential, its ID and its packages.                                                |
 | `POST /v1/projects/:id/pairings/review` | Signed in, a member. `{user_code}`, any case, with or without the dash. What the device reported, labelled `reported_by: "adapter"`, and the record version to confirm against.           |
 

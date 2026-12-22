@@ -8,6 +8,7 @@ import {
   DEVICE_CODE,
   PAIRED_CREDENTIAL,
   PairingReviewSchema,
+  PROTOCOL_VERSION,
   PollPairingResponseSchema,
   StartPairingResponseSchema,
   type CommandType,
@@ -34,8 +35,10 @@ const IP = { 'cf-connecting-ip': '203.0.113.7' };
 const START = {
   kind: 'adapter',
   machine_label: 'blair-laptop',
+  os: 'macOS 27.0',
   client: { name: 'claude-code', version: '2.3.0' },
   adapter_version: '0.1.0',
+  protocol_version: PROTOCOL_VERSION,
   checkout: {
     repository: 'acme/checkout',
     worktree: 'checkout-backend',
@@ -226,9 +229,35 @@ describe('starting a pairing', () => {
     expect(storedText(p)).not.toContain(leaked);
   });
 
-  it('a project that does not exist is not created by a pairing', async () => {
+  it('pairing on a nonexistent project creates nothing', async () => {
     const { w } = setup();
-    expect((await start(w, START, B)).status).toBe(404);
+    expect(await start(w, START, B)).toMatchObject({
+      status: 404,
+      body: { error: { code: 'project_not_found' } },
+    });
+    const untouched = w.project(B);
+    expect(untouched.inits).toEqual([]);
+    expect(untouched.storage.db.prepare('SELECT name FROM sqlite_master').all()).toEqual([]);
+  });
+
+  it('an adapter speaking an unsupported protocol version is refused and nothing is stored', async () => {
+    const { w, p } = setup();
+    const newer = { major: PROTOCOL_VERSION.major, minor: PROTOCOL_VERSION.minor + 1 };
+    expect(await start(w, { ...START, protocol_version: newer })).toMatchObject({
+      status: 400,
+      body: { error: { code: 'unsupported_protocol_version', field: 'body.protocol_version' } },
+    });
+    expect(p.storage.db.prepare('SELECT count(*) AS n FROM pairings').get()).toEqual({ n: 0 });
+  });
+
+  it.each(['os', 'protocol_version'])('a start request without %s is refused', async (field) => {
+    const { w } = setup();
+    const body: Record<string, unknown> = { ...START };
+    delete body[field];
+    expect(await start(w, body)).toMatchObject({
+      status: 400,
+      body: { error: { code: 'invalid_payload', field: `body.${field}` } },
+    });
   });
 });
 
@@ -242,8 +271,10 @@ describe('reviewing a request', () => {
       record_version: 1,
       kind: 'adapter',
       machine_label: 'blair-laptop',
+      os: 'macOS 27.0',
       client: { name: 'claude-code', version: '2.3.0' },
       adapter_version: '0.1.0',
+      protocol_version: PROTOCOL_VERSION,
       reported_by: 'adapter',
       checkout: START.checkout,
       expires_at: codes.expires_at,
@@ -403,6 +434,37 @@ describe('confirming and denying', () => {
 });
 
 describe('polling', () => {
+  it('the user code alone cannot obtain the credential', async () => {
+    const { w, p, backend } = setup();
+    const codes = await started(w);
+    const seen = await reviewed(w, BEN, codes.user_code);
+    ok(
+      decide(
+        p,
+        BEN,
+        'pairing.confirm',
+        { pairing_id: seen.pairing_id, package_ids: [backend] },
+        { record_version: seen.record_version },
+      ),
+    );
+    // Confirmed and waiting to be claimed: as typed, bare, and dressed up as a device code.
+    const bare = codes.user_code.replace('-', '');
+    for (const guess of [codes.user_code, bare, `consort_device_${bare.padEnd(43, 'A')}`]) {
+      expect(await poll(w, guess)).toMatchObject({
+        status: 404,
+        body: { error: { code: 'pairing_invalid' } },
+      });
+    }
+    // Nor does the project object take the user code's hash in place of the device code's.
+    expect(p.core.pollPairing(secretHash(bare))).toMatchObject({
+      ok: false,
+      error: { code: 'pairing_invalid' },
+    });
+    expect(p.storage.db.prepare('SELECT count(*) AS n FROM credentials').get()).toEqual({ n: 0 });
+    // The guesses used nothing up: the device still gets its credential.
+    expect((await poll(w, codes.device_code)).body).toMatchObject({ status: 'issued' });
+  });
+
   it('polling returns pending, then the credential once, then consumed', async () => {
     const { w, p, backend } = setup();
     const codes = await started(w);
