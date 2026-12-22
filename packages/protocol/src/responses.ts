@@ -97,6 +97,11 @@ export const SnapshotSchema = z.strictObject({
   boundary_seq: versionNumber,
   cursor: CursorSchema,
   /**
+   * The project's membership version at this snapshot, for commands that must name it, such as
+   * `invitation.create`. The cursor carries it too, but clients never read inside a cursor.
+   */
+  membership_policy_version: versionNumber,
+  /**
    * Current records the caller may see. Issues that own a record type add its contents here, and
    * must leave out what has been redacted (#73).
    */
