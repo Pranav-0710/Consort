@@ -1,0 +1,80 @@
+# Promotes a commit from staging to demo, by hand (#18, docs/runbooks/ENVIRONMENTS.md).
+# The "demo" environment's required reviewer approves the deploy job before it starts.
+name: Deploy demo
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Full SHA of a commit that was deployed to staging
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: check-promotion
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      deployments: read
+    steps:
+      - name: Require a commit that reached staging
+        env:
+          COMMIT: ${{ inputs.commit }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          REF: ${{ github.ref }}
+        run: |
+          if [ "$REF" != refs/heads/main ]; then
+            echo "::error::Run this workflow from main."
+            exit 1
+          fi
+          if ! [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Give the full 40-character commit SHA."
+            exit 1
+          fi
+          # A later staging deploy marks this one inactive, but its earlier success stays listed.
+          for id in $(gh api "repos/$REPO/deployments?environment=staging&sha=$COMMIT" --jq '.[].id'); do
+            if gh api "repos/$REPO/deployments/$id/statuses" --jq '.[].state' | grep -qx success; then
+              echo "$COMMIT was deployed to staging."
+              exit 0
+            fi
+          done
+          echo "::error::$COMMIT was never deployed to staging successfully."
+          exit 1
+
+  deploy:
+    name: deploy-demo
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: demo
+      url: ${{ vars.WEB_ORIGIN }}
+    concurrency:
+      group: deploy-demo
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+      - run: npm ci
+      - run: npm run build
+        env:
+          VITE_DEPLOYMENT_ID: ${{ inputs.commit }}
+      # Only this step sees the Cloudflare token.
+      - name: Deploy and check
+        run: bash .github/scripts/deploy.sh
+        env:
+          DEPLOY_ENV: demo
+          DEPLOY_COMMIT: ${{ inputs.commit }}
+          WEB_ORIGIN: ${{ vars.WEB_ORIGIN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}

@@ -1,0 +1,105 @@
+# Runbook: staging and demo environments
+
+**Traces to:** rule H12, ARCHITECTURE_BLUEPRINT §3, FIRST_RELEASE_SPEC §7, issue #18.
+
+Consort deploys to two environments. There is no production environment yet (#75).
+
+| | Staging | Demo |
+|---|---|---|
+| Purpose | The team's shared, real two-machine testing | A stable copy to show |
+| Worker | `consort-coordinator-staging` | `consort-coordinator-demo` |
+| Gets | Every commit on `main` that passes CI | A commit promoted by hand from staging |
+| Workflow | `deploy-staging.yml` | `deploy-demo.yml`, approved by a reviewer |
+
+**State on 2026-12-22: neither environment has been created or deployed to.** The configuration was checked with `wrangler deploy --dry-run` and by running the staging configuration locally with `wrangler dev`. Steps marked "not checked" below need the real accounts. Update this page when they are done.
+
+The two environments share no storage, secrets, OAuth app or rate limiter counts. The Worker serves the built web app and the API from one origin, so the session cookie stays first-party and the CSRF check has exactly one site to allow ([ADR 0002](../decisions/0002-pre-project-identity-store.md), "Cookies and Origin"). Walkthrough fixtures never ship: the web build fails if one is included.
+
+## Cloudflare plan and allowances
+
+**Plan in use:** none yet. The setup is written for **Workers Free**. Whoever creates the account records the actual plan here.
+
+Allowances below are from Cloudflare's documentation, read on 2026-12-22. **No capacity has been measured**: these are the provider's figures, not what Consort can carry. #69 measures and sets real limits.
+
+| Allowance on Workers Free | Figure | Source |
+|---|---|---|
+| Durable Objects with SQLite storage | Available, and the only kind Free allows. Both of Consort's classes use it. | [Pricing][do-pricing] |
+| Worker requests | 100,000 a day | [Limits][w-limits] |
+| Worker CPU time | 10 ms per HTTP request | [Limits][w-limits] |
+| Durable Object requests | 100,000 a day. Incoming web socket messages count at 20 to 1. | [Pricing][do-pricing] |
+| Durable Object duration | 13,000 GB-s a day | [Pricing][do-pricing] |
+| SQLite rows read / written | 5 million / 100,000 a day | [Pricing][do-pricing] |
+| SQLite storage | 5 GB in total, 10 GB per object | [Pricing][do-pricing], [limits][do-limits] |
+| Static files | Requests are free and unlimited | [Billing][assets] |
+| Workers Logs | 500 MB a day, kept at most 7 days | [Workers Logs][logs] |
+
+- Daily allowances reset at 00:00 UTC and apply to the whole account, so staging can use up demo's. When one runs out, requests fail until the reset.
+- The rate limiter binding counts per Cloudflare location and is approximate ([rate limiting][ratelimit]). Its page does not say which plans include it, so check that the first deploy accepts it.
+
+## One-time setup
+
+Do this for staging first, then repeat it for demo. Keep every value in the team's password manager, never in chat, an issue or the repo. [.env.example](../../.env.example) lists all the names.
+
+1. **Cloudflare.** Create the account, turn on two-factor authentication and choose the `workers.dev` subdomain. The environment's origin is then `https://consort-coordinator-<environment>.<subdomain>.workers.dev`.
+2. **GitHub OAuth app.** Create one app per environment, because an OAuth app has one callback URL.
+
+   | Field | Value |
+   |---|---|
+   | Homepage URL | the environment's origin |
+   | Authorization callback URL | the environment's origin followed by `/auth/github/callback` |
+
+3. **Worker secrets.** After `npm ci`, from `apps/coordinator`, run `npx wrangler login`, then this for each name. Wrangler asks for the value, so it never reaches your shell history. It may first ask to create the Worker: accept (not checked).
+
+   ```
+   npx wrangler secret put <NAME> --env staging
+   ```
+
+   | Name | Value |
+   |---|---|
+   | `SESSION_EPOCH` | `1`. Only ever raised. Record the highest value used, outside Cloudflare. |
+   | `USER_ID_KEY` | 32 or more random characters. **Never change it**: every person would get a new ID and lose their projects. Keep a copy outside Cloudflare. |
+   | `OAUTH_STATE_KEY` | 32 or more random characters, different from the one above. |
+   | `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | From step 2. |
+
+   Make a random value with `node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"`.
+4. **Cloudflare API token.** Create an account API token with the "Edit Cloudflare Workers" permissions, limited to this one account. Use a separate token per environment.
+5. **GitHub environments.** In the repository's Settings, Environments, create `staging` and `demo`.
+   - Limit both to the `main` branch.
+   - Give `demo` a required reviewer.
+   - Add the secrets `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`, and the variable `WEB_ORIGIN` (the origin from step 1, with no trailing slash).
+6. **Turn staging on.** Set the repository variable `STAGING_DEPLOY_ENABLED` to `true`. Until then merges deploy nothing.
+
+## Deploy
+
+- **Staging** needs nothing: merge to `main`. If `main` moves on before a commit's CI ends, that commit is skipped and the newer one deploys.
+- **Demo:** in Actions, run "Deploy demo" from `main` with the full SHA of a commit that reached staging. The workflow refuses any other commit, then waits for the reviewer.
+
+After uploading, the workflow asks the environment for its web page and sends sign-in a made-up session. It passes only if the page loads and the session is refused with 401, which takes the Worker, its secrets and the Directory's storage all working. It does not test a real GitHub sign-in: sign in once by hand after the first deploy.
+
+## Which version is running
+
+The footer of the web app shows `Version` and the first 12 characters of the deployed commit, and the Worker version carries the same characters as its tag. Every line in Workers Logs carries that version's ID as `$workers.scriptVersion.id`. To match an ID to its tag, from `apps/coordinator`:
+
+```
+npx wrangler versions list --env staging
+```
+
+Cloudflare's own invocation logs are turned off on purpose, because they record request URLs and headers, client addresses included. Only the coordinator's allowlisted log lines are kept.
+
+## If a deploy fails
+
+| What you see | What to do |
+|---|---|
+| A required secret is missing | Set it (setup, step 3) and re-run the job. Nothing was uploaded. |
+| Sign-in answers 503 | A secret is malformed (a key under 32 characters, an epoch that isn't a positive whole number), or the Directory could not start. The Worker's logs show which. |
+| Sign-in answers 200, or the page isn't 200 | The routing in `wrangler.jsonc` is wrong. |
+| "Deploy log scan" fails | Treat it as an exposure: follow [SECRET_EXPOSURE.md](SECRET_EXPOSURE.md), rotate first, then delete that run's logs. |
+
+**To undo a bad change, revert it on `main`** and let staging deploy the revert. Don't use `wrangler rollback`: an old version brings back its old secrets, session epoch included, and may not read storage that a newer version has migrated.
+
+[do-pricing]: https://developers.cloudflare.com/durable-objects/platform/pricing/
+[do-limits]: https://developers.cloudflare.com/durable-objects/platform/limits/
+[w-limits]: https://developers.cloudflare.com/workers/platform/limits/
+[assets]: https://developers.cloudflare.com/workers/static-assets/billing-and-limitations/
+[logs]: https://developers.cloudflare.com/workers/observability/logs/workers-logs/
+[ratelimit]: https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/

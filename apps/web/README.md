@@ -20,7 +20,7 @@ React and TypeScript web client: project overview, shared feature room and conne
 - `src/data/`: the `DataSource` interface the screens read through, and the view models. Production uses `unavailableSource` until the coordinator client (#27) exists.
 - `src/fixtures/`: walkthrough data for development. **Dev builds only.** `loadDataSource` imports it behind `import.meta.env.DEV`, and `test/production-build.test.ts` fails if it reaches a production bundle.
 - `src/components/`: `StatusLabel` (a label whose meaning shows on hover and focus) and `StatusFacts` (one row per fact).
-- `src/screens/`: the three screens. `src/app/` holds the shell and routes.
+- `src/screens/`: the three screens. `src/app/` holds the shell and routes. The shell's footer shows the deployed commit (`VITE_DEPLOYMENT_ID`, set by the deploy workflows, #18), or "Local build".
 - `src/styles/tokens.css`: design tokens as CSS custom properties, light and dark.
 
 ## Rules this app keeps
