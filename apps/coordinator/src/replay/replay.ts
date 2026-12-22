@@ -212,6 +212,7 @@ export function takeSnapshot(sql: SqlPort, view: View): Snapshot {
     project_id: view.meta.project_id,
     recovery_epoch: view.meta.recovery_epoch,
     boundary_seq,
+    membership_policy_version: view.authority.membership_policy_version,
   } as const;
   if (view.kind === 'web') {
     // Delivery records are transport bookkeeping, one per inbox item.

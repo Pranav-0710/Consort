@@ -5,7 +5,7 @@
 // actor fields in the body are never read as identity: the body's are rejected by validation,
 // and headers are simply not consulted. Browsers authenticate with the session cookie (#19,
 // auth/authenticator.ts); adapters will authenticate with credentials from pairing (#21).
-import { isId, protocolError, type ProtocolError } from '@consort/protocol';
+import { isId, protocolError, type Overview, type ProtocolError, type RoomView } from '@consort/protocol';
 
 import type {
   AcceptResult,
@@ -26,6 +26,7 @@ import { errorResponse, getReceipt, postCommand, postCommandWindow } from './rou
 import { getEvents } from './routes/events.js';
 import { postInvitationAccept, postInvitationPreview } from './routes/invitations.js';
 import { getMyProjects, postProject, type ProjectDirectory } from './routes/projects.js';
+import { getOverview, getRoom } from './routes/rooms.js';
 import { getSnapshot } from './routes/snapshot.js';
 import { isUpgrade, openSocket, type SocketEndpoint } from './routes/ws.js';
 
@@ -37,6 +38,8 @@ export interface CoordinatorStub {
   snapshot(principal: Principal): Promise<ReadResult<Snapshot>>;
   init(input: InitInput): Promise<InitResult>;
   summary(principal: Principal): Promise<ReadResult<ProjectSummaryValue>>;
+  room(principal: Principal, featureId: string): Promise<ReadResult<RoomView>>;
+  overview(principal: Principal): Promise<ReadResult<Overview>>;
   previewInvitation(tokenHash: string): Promise<ReadResult<InvitationPreviewValue>>;
   acceptInvitation(
     principal: Principal,
@@ -87,7 +90,7 @@ export interface RouterDeps {
 }
 
 const PROJECT_ROUTE =
-  /^\/v1\/projects\/([^/]+)\/(commands|command-windows|events|snapshot|ws|invitations)(?:\/([^/]+))?$/;
+  /^\/v1\/projects\/([^/]+)\/(commands|command-windows|events|snapshot|ws|invitations|rooms|overview)(?:\/([^/]+))?$/;
 
 /** Routes outside any one project, and the one method each accepts. */
 const TOP_ROUTES: Readonly<Record<string, { kind: 'create' | 'list'; method: string }>> = {
@@ -102,7 +105,9 @@ type Route =
   | { readonly kind: 'events' }
   | { readonly kind: 'snapshot' }
   | { readonly kind: 'ws'; readonly endpoint: SocketEndpoint }
-  | { readonly kind: 'invitation'; readonly action: 'preview' | 'accept' };
+  | { readonly kind: 'invitation'; readonly action: 'preview' | 'accept' }
+  | { readonly kind: 'room'; readonly featureId: string }
+  | { readonly kind: 'overview' };
 
 /** The route and the one method it accepts, or undefined for anything else. */
 function route(name: string, rest: string | undefined): { route: Route; method: string } | undefined {
@@ -116,6 +121,10 @@ function route(name: string, rest: string | undefined): { route: Route; method: 
   if (name === 'invitations' && (rest === 'preview' || rest === 'accept')) {
     return { route: { kind: 'invitation', action: rest }, method: 'POST' };
   }
+  if (name === 'rooms' && rest !== undefined && isId('feature', rest)) {
+    return { route: { kind: 'room', featureId: rest }, method: 'GET' };
+  }
+  if (name === 'overview' && rest === undefined) return { route: { kind: 'overview' }, method: 'GET' };
   if (name === 'ws' && (rest === 'web' || rest === 'adapter')) {
     return { route: { kind: 'ws', endpoint: rest }, method: 'GET' };
   }
@@ -166,6 +175,10 @@ export async function handleRequest(request: Request, deps: RouterDeps): Promise
       return getEvents(request, stub, principal);
     case 'snapshot':
       return getSnapshot(stub, principal);
+    case 'room':
+      return getRoom(stub, principal, found.route.featureId);
+    case 'overview':
+      return getOverview(stub, principal);
     case 'invitation':
       return found.route.action === 'preview'
         ? postInvitationPreview(request, stub, deps.projects)

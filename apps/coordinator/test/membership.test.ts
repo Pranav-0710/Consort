@@ -340,6 +340,11 @@ describe('membership changes', () => {
       result: { changed: true, membership_policy_version: start + 1 },
     });
     expect(version()).toBe(start + 1);
+    // Members read the version from the snapshot, so nobody has to guess what to name.
+    expect(p.core.snapshot(ANA)).toMatchObject({
+      ok: true,
+      value: { membership_policy_version: start + 1 },
+    });
     // Setting the role it already has changes nothing.
     expect(w.send(p, ANA, 'member.set_role', { user_id: BEN.user_id, role: 'contributor' })).toMatchObject({
       ok: true,

@@ -49,17 +49,27 @@ export const aliceAgent: Principal = { kind: 'agent_run', user_id: ALICE, connec
 /** The project methods that only creation, the project list and invitations call (#20). */
 export const NO_PROJECT_CALLS: Pick<
   CoordinatorStub,
-  'init' | 'summary' | 'previewInvitation' | 'acceptInvitation'
+  'init' | 'summary' | 'room' | 'overview' | 'previewInvitation' | 'acceptInvitation'
 > = {
   init: () => Promise.reject(new Error('must not be called')),
   summary: () => Promise.reject(new Error('must not be called')),
+  room: () => Promise.reject(new Error('must not be called')),
+  overview: () => Promise.reject(new Error('must not be called')),
   previewInvitation: () => Promise.reject(new Error('must not be called')),
   acceptInvitation: () => Promise.reject(new Error('must not be called')),
 };
 
 export const NO_READS: Pick<
   CoordinatorStub,
-  'replay' | 'snapshot' | 'fetch' | 'init' | 'summary' | 'previewInvitation' | 'acceptInvitation'
+  | 'replay'
+  | 'snapshot'
+  | 'fetch'
+  | 'init'
+  | 'summary'
+  | 'room'
+  | 'overview'
+  | 'previewInvitation'
+  | 'acceptInvitation'
 > = {
   replay: () => Promise.reject(new Error('must not be called')),
   snapshot: () => Promise.reject(new Error('must not be called')),

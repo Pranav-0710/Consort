@@ -51,6 +51,14 @@ export const CATALOGUE: { readonly [T in CommandType]: CatalogueEntry } = {
   // Work, contracts and decisions
   'feature.create': { principals: HUMAN, minRole: 'contributor', ownership: 'none', requiredVersions: [] },
   'package.create': { principals: HUMAN, minRole: 'contributor', ownership: 'none', requiredVersions: [] },
+  // The owner revising their own agreement is the owner accepting their own change (#23), so it
+  // checks the same authority as any owner decision, against the agreement's revision.
+  'agreement.revise': {
+    principals: HUMAN,
+    minRole: 'contributor',
+    ownership: 'package_owner',
+    requiredVersions: ['agreement_version', 'owner_version', 'membership_policy_version'],
+  },
   'contract.create': { principals: HUMAN, minRole: 'contributor', ownership: 'none', requiredVersions: [] },
   'change_request.propose': {
     principals: PARTICIPANT,

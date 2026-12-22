@@ -34,6 +34,8 @@ const stubMatches: StubMatches = {
   snapshot: true,
   init: true,
   summary: true,
+  room: true,
+  overview: true,
   previewInvitation: true,
   acceptInvitation: true,
   fetch: true,
