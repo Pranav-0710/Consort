@@ -948,8 +948,8 @@ export class CoordinatorCore {
     if (!isId('feature', featureId)) {
       return { ok: false, error: protocolError('unknown_reference', { field: 'feature_id' }) };
     }
-    return this.#withStanding(principal, (sql) => {
-      const view = roomView(sql, featureId);
+    return this.#withStanding(principal, (sql, _acting, standing) => {
+      const view = roomView(sql, featureId, standing.authority.membership_policy_version);
       if (view === undefined)
         throw new Rejection(protocolError('unknown_reference', { field: 'feature_id' }));
       return { ok: true as const, value: view };

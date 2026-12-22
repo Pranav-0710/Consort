@@ -58,6 +58,11 @@ export const RoomViewSchema = z.strictObject({
   criteria: z.array(keyedText),
   responsible_owner_id: idSchema('user'),
   created_at: when,
+  /**
+   * The project's membership version when this was read. `agreement.revise` must name it with the
+   * package's `agreement.revision` and `owner_version`, so an owner can revise from this view alone.
+   */
+  membership_policy_version: versionNumber,
   packages: z.array(PackageViewSchema),
 });
 export type RoomView = z.infer<typeof RoomViewSchema>;

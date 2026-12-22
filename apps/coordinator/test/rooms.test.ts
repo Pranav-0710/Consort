@@ -13,7 +13,6 @@ import {
 } from '@consort/protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { policyVersion } from '../src/membership/store.js';
 import type { Principal } from '../src/mutations/principal.js';
 
 import { CONNECTION, commandText, requestId } from './support/harness.js';
@@ -89,18 +88,18 @@ function setup(w: World = world()) {
   return { w, p, featureId: feature.feature_id, packageId: pkg.package_id, agreementId: pkg.agreement_id };
 }
 
-/** The versions Ben's revision of his package must name right now. */
-function ownerVersions(p: Project, view: RoomView, packageId: string): ExpectedVersions {
+/** The versions a revision must name, taken only from what the room view returns. */
+function ownerVersions(view: RoomView, packageId: string): ExpectedVersions {
   const pkg = view.packages.find((candidate) => candidate.package_id === packageId)!;
   return {
     agreement_version: pkg.agreement.revision,
     owner_version: pkg.owner_version,
-    membership_policy_version: policyVersion(p.storage.sql),
+    membership_policy_version: view.membership_policy_version,
   };
 }
 
 function revise(p: Project, who: Principal, featureId: string, packageId: string, change: object) {
-  const versions = ownerVersions(p, room(p, who, featureId), packageId);
+  const versions = ownerVersions(room(p, who, featureId), packageId);
   return sendWith(p, who, 'agreement.revise', { package_id: packageId, ...AGREEMENT, ...change }, versions);
 }
 
@@ -239,7 +238,7 @@ describe('agreement revisions', () => {
 
   it('a stale expected revision gets stale_version', () => {
     const { p, featureId, packageId } = setup();
-    const before = ownerVersions(p, room(p, BEN, featureId), packageId);
+    const before = ownerVersions(room(p, BEN, featureId), packageId);
     ok(revise(p, BEN, featureId, packageId, { goal: 'First edit' }));
     const stale = sendWith(
       p,
@@ -257,7 +256,7 @@ describe('agreement revisions', () => {
 
   it('a revision must name the agreement, owner and membership versions it expects', () => {
     const { p, featureId, packageId } = setup();
-    const versions = ownerVersions(p, room(p, BEN, featureId), packageId);
+    const versions = ownerVersions(room(p, BEN, featureId), packageId);
     for (const missing of ['agreement_version', 'owner_version', 'membership_policy_version'] as const) {
       const partial = { ...versions };
       delete partial[missing];
@@ -266,6 +265,49 @@ describe('agreement revisions', () => {
         missing,
       ).toMatchObject({ ok: false, error: { code: 'missing_expected_version' } });
     }
+  });
+
+  it('an owner revises over HTTP using only values the coordinator returned', async () => {
+    const { w, p } = setup();
+    const base = `/v1/projects/${A}`;
+    const revise = async (goal: string, seen: RoomView) => {
+      const window = (await w.http(BEN, 'POST', `${base}/command-windows`)).body as {
+        command_window_id: string;
+        recovery_epoch: string;
+      };
+      const pkg = seen.packages[0]!;
+      const text = commandText(
+        'agreement.revise',
+        { package_id: pkg.package_id, ...AGREEMENT, goal },
+        {
+          epoch: window.recovery_epoch,
+          project: A,
+          request: requestId(),
+          as: BEN,
+          window: window.command_window_id,
+          expected: ownerVersions(seen, pkg.package_id),
+        },
+      );
+      return w.http(BEN, 'POST', `${base}/commands`, JSON.parse(text));
+    };
+    const readRoom = async () => {
+      const { rooms } = OverviewSchema.parse((await w.http(BEN, 'GET', `${base}/overview`)).body);
+      return RoomViewSchema.parse((await w.http(BEN, 'GET', `${base}/rooms/${rooms[0]!.feature_id}`)).body);
+    };
+
+    const seen = await readRoom();
+    expect(await revise('Read, then revised', seen)).toMatchObject({ status: 200, body: { ok: true } });
+
+    // A membership change after the read refuses the decision; reading again gives the new version.
+    const stale = await readRoom();
+    ok(w.send(p, ANA, 'member.set_role', { user_id: CAL.user_id, role: 'contributor' }));
+    expect(await revise('Too late', stale)).toMatchObject({
+      status: 409,
+      body: { error: { code: 'authority_changed', field: 'expected_versions.membership_policy_version' } },
+    });
+    const fresh = await readRoom();
+    expect(fresh.membership_policy_version).toBe(stale.membership_policy_version + 1);
+    expect(await revise('Read again', fresh)).toMatchObject({ status: 200, body: { ok: true } });
   });
 
   it('an owner demoted to reader can no longer revise', () => {
@@ -325,7 +367,7 @@ describe('agreement revisions', () => {
   it('an agent credential calling agreement.revise gets principal_not_allowed', () => {
     const { p, featureId, packageId } = setup();
     const agent: Principal = { kind: 'agent_run', user_id: BEN.user_id, connection_id: CONNECTION };
-    const versions = ownerVersions(p, room(p, BEN, featureId), packageId);
+    const versions = ownerVersions(room(p, BEN, featureId), packageId);
     expect(
       sendWith(p, agent, 'agreement.revise', { package_id: packageId, ...AGREEMENT }, versions, true),
     ).toMatchObject({ ok: false, error: { code: 'principal_not_allowed' } });

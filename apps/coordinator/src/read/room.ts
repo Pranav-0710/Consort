@@ -91,8 +91,11 @@ export function packagesOf(sql: SqlPort, featureId: string): PackageRow[] {
     .toArray();
 }
 
-/** The room, or undefined when this project has no such feature. */
-export function roomView(sql: SqlPort, featureId: string): RoomView | undefined {
+/**
+ * The room, or undefined when this project has no such feature. `membershipVersion` is the one the
+ * reader's standing was resolved under, in the same transaction.
+ */
+export function roomView(sql: SqlPort, featureId: string, membershipVersion: number): RoomView | undefined {
   const feature = first(
     sql.exec<{
       feature_id: string;
@@ -123,6 +126,7 @@ export function roomView(sql: SqlPort, featureId: string): RoomView | undefined 
     criteria: JSON.parse(feature.criteria) as KeyedText[],
     responsible_owner_id: feature.responsible_owner,
     created_at: feature.created_at,
+    membership_policy_version: membershipVersion,
     packages,
   };
 }
