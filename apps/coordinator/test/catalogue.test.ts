@@ -67,7 +67,7 @@ describe('catalogue enforcement', () => {
     });
   });
 
-  it('the deployed registry knows only the creator, and has no handler yet for work commands', () => {
+  it('the deployed registry knows only the creator, and has no handler yet for contracts', () => {
     const core = new CoordinatorCore(memoryStorage(), { registry: PRODUCTION_REGISTRY });
     core.start();
     const created = core.init({
@@ -78,9 +78,10 @@ describe('catalogue enforcement', () => {
     if (!created.ok) throw new Error('init failed');
     const window = core.issueCommandWindow(alice);
     if (!window.ok) throw new Error('no window');
+    // Rooms and packages have handlers since #23; shared contracts arrive with #43.
     const text = commandText(
-      'feature.create',
-      { title: 't', goal: 'g' },
+      'contract.create',
+      { title: 't', body: 'b', owner_id: 'usr_aliceAAAAA01' },
       { epoch: created.recovery_epoch, window: window.window.command_window_id },
     );
     expect(core.applyCommand(alice, text)).toMatchObject({

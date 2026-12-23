@@ -31,6 +31,7 @@ const snapshot = {
   recovery_epoch: id('recovery_epoch'),
   boundary_seq: 3,
   cursor,
+  membership_policy_version: 1,
   records: [{ id: id('feature'), type: 'feature', version: 2 }],
   inbox: [],
 };

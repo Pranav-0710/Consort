@@ -15,7 +15,9 @@ import {
   isId,
   protocolError,
   validateCommandJson,
+  type Overview,
   type Role,
+  type RoomView,
   type CommandCommitted,
   type CommandWindow,
   type ErrorCode,
@@ -46,6 +48,8 @@ import {
 import { newId } from '../mutations/ids.js';
 import { isPrincipal, principalKey, type Principal } from '../mutations/principal.js';
 import { pruneExpired, receiptStatus, writeReceipt } from '../mutations/receipts.js';
+import { overview } from '../read/overview.js';
+import { roomView } from '../read/room.js';
 import type { Authority, MutationRegistry } from '../mutations/registry.js';
 import { DEFAULT_RETRY_CONFIG, issueWindow, windowScope, type RetryConfig } from '../mutations/windows.js';
 import { DEFAULT_OUTBOX_CONFIG, type OutboxConfig } from '../outbox/config.js';
@@ -653,6 +657,30 @@ export class CoordinatorCore {
         },
       };
     });
+  }
+
+  /**
+   * A feature room built from its stored records (#23). Any current member may read it; an
+   * unknown feature, or one in another project, is `unknown_reference`.
+   */
+  room(principal: unknown, featureId: unknown): ReadResult<RoomView> {
+    if (!isId('feature', featureId)) {
+      return { ok: false, error: protocolError('unknown_reference', { field: 'feature_id' }) };
+    }
+    return this.#withStanding(principal, (sql, _acting, standing) => {
+      const view = roomView(sql, featureId, standing.authority.membership_policy_version);
+      if (view === undefined)
+        throw new Rejection(protocolError('unknown_reference', { field: 'feature_id' }));
+      return { ok: true as const, value: view };
+    });
+  }
+
+  /** Every feature room in the project, for any current member (#23). */
+  overview(principal: unknown): ReadResult<Overview> {
+    return this.#withStanding(principal, (sql, _acting, standing) => ({
+      ok: true as const,
+      value: overview(sql, standing.meta.project_id),
+    }));
   }
 
   /**

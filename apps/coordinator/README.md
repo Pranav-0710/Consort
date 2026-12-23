@@ -14,8 +14,9 @@ Cloudflare Worker ingress plus one SQLite-backed Durable Object per project: aut
 | `src/auth/` | Sign-in (#19): `routes.ts` serves the OAuth, logout and `/v1/me` routes; `authenticator.ts` turns the session cookie into a principal for project routes; `cookies.ts`, `crypto.ts` and `github.ts` are the cookie, hashing and GitHub pieces; `session.ts` reads the Worker's secrets. |
 | `src/directory/` | The Directory: `directory.ts` is the thin Durable Object, `core.ts` its logic, `schema.ts` its own additive migrations, `closer.ts` its alarm, which ends revoked sessions in the projects they used, and `creation.ts`, which applies what a project's `init` answered and finishes abandoned creations from the same alarm. |
 | `src/membership/` | `store.ts`: members, invitation tokens, the policy version, the production authority and the index-update queue (#20). |
-| `src/commands/` | Command handlers by area. `membership.ts` handles `invitation.create`, `invitation.revoke`, `member.set_role` and `member.remove`. |
-| `src/worker/` | `router.ts` routes and authenticates; `routes/commands.ts` handles `POST .../commands` (bounded body read, `validateAtIngress`, RPC), `POST .../command-windows` and `GET .../commands/:requestId`; `routes/events.ts`, `routes/snapshot.ts` and `routes/ws.ts` serve catching up (#13); `routes/projects.ts` and `routes/invitations.ts` serve creation, the project list and invitation links (#20). |
+| `src/commands/` | Command handlers by area. `membership.ts` handles `invitation.create`, `invitation.revoke`, `member.set_role` and `member.remove`. `rooms.ts` handles `feature.create`, `package.create` and `agreement.revise` (#23). |
+| `src/read/` | Read models built from stored records at read time (#23): `room.ts` is a feature room with its packages and their current agreements, `overview.ts` every room in the project. |
+| `src/worker/` | `router.ts` routes and authenticates; `routes/commands.ts` handles `POST .../commands` (bounded body read, `validateAtIngress`, RPC), `POST .../command-windows` and `GET .../commands/:requestId`; `routes/events.ts`, `routes/snapshot.ts` and `routes/ws.ts` serve catching up (#13); `routes/projects.ts` and `routes/invitations.ts` serve creation, the project list and invitation links (#20); `routes/rooms.ts` serves `GET .../rooms/:featureId` and `GET .../overview` (#23). |
 | `src/do/` | `project-coordinator.ts` is the thin Durable Object; `core.ts` is its logic (startup migrations, `init`, `applyCommand`, invitations, outbox delivery). The object's `alarm()` runs outbox retries, session expiry and index-update delivery, which share it through `alarms.ts`. |
 | `src/db/` | `sql.ts` is the storage port (the subset of the Durable Object SQL API used); `migrations.ts` holds the ordered migrations. |
 | `src/outbox/` | `store.ts` queues inbox items for runs and keeps their delivery state; `outbox.ts` delivers them after commit, on the alarm and when a run connects; `ports.ts` is the transport and alarm boundary; `config.ts` holds the provisional retry timing. |
@@ -76,7 +77,7 @@ Web clients follow the event log by cursor (#13). Agent runs get inbox items thr
 
 | Route | Returns |
 | --- | --- |
-| `GET /v1/projects/:id/snapshot` | The caller's current view, the event it was taken at (`boundary_seq`) and the cursor that follows it. |
+| `GET /v1/projects/:id/snapshot` | The caller's current view, the event it was taken at (`boundary_seq`), the cursor that follows it and the current `membership_policy_version`. |
 | `GET /v1/projects/:id/events?cursor=…` | The next `batch` after a cursor, or `snapshot_required` with the reason. Use it to fill a gap. |
 | `GET /v1/projects/:id/ws/web` | A person's WebSocket: the project's events. |
 | `GET /v1/projects/:id/ws/adapter` | An agent run's WebSocket: that run's inbox, never events. |
@@ -140,7 +141,7 @@ The project coordinator is the only authority on membership. The Directory's ind
 | `POST /v1/projects/:id/invitations/accept` | `{request_id, token}`. Makes the caller a member with the invitation's role. A retry with the same request ID answers the same, with `replayed: true`. |
 
 - **The creator is the first admin.** `init` writes the member row and record in its own transaction. The Directory wrote the creator's index row with the reservation.
-- **Membership commands** go through the single mutation path and need `admin`. `invitation.create`, `member.set_role` and `member.remove` name `membership_policy_version`. Every change raises it once, so every member's cursor needs a fresh snapshot (#13).
+- **Membership commands** go through the single mutation path and need `admin`. `invitation.create`, `member.set_role` and `member.remove` name `membership_policy_version`, which the snapshot returns. A room view returns it too, beside the `agreement.revision` and `owner_version` that `agreement.revise` needs. Every change raises it once, so every member's cursor needs a fresh snapshot (#13).
 - **Invitation tokens** are `consort_invite_` and 32 random bytes. The token is in the response to `invitation.create` and nowhere else: not in the receipt, an event or storage, which keep only its SHA-256. Tokens travel in request bodies, and the Worker hashes them, so the object never sees one. They expire after 7 days (provisional, #69) and work once. The secret scanner recognises them, so a command that carries one is refused.
 - **The project always has an active admin (rule H03).** Removing or demoting the last one is refused with 409 `last_admin` unless the command names `successor_user_id`, another active member, who becomes an admin in the same change.
 - **Removal** closes the person's sockets at once (`closing`, reason `revoked`, code `not_a_member`), and calls `revokeMemberCredentials`, empty until pairing (#22) adds credentials.
