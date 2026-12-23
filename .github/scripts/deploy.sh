@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Deploys the checked-out commit to one environment, then checks that it answers.
+# Deploys the checked-out commit to one environment, then checks that this version is the one
+# answering. Refuses to put back an older commit than the environment runs. Needs the full git history.
 # Called by deploy-staging.yml and deploy-demo.yml. Settings: docs/runbooks/ENVIRONMENTS.md.
 #
 #   DEPLOY_ENV      staging or demo, as named in apps/coordinator/wrangler.jsonc
@@ -24,6 +25,33 @@ cd "$(dirname "$0")/../.."
 [ "$(git rev-parse HEAD)" = "$DEPLOY_COMMIT" ] || fail "The checkout is not at $DEPLOY_COMMIT."
 [ -f apps/web/dist/site/index.html ] || fail "The web app is not built."
 
+# Every deploy publishes its commit here, as a static file, so it answers even if the Worker can't.
+VERSION_URL="$WEB_ORIGIN/version.txt"
+printf '%s\n' "$DEPLOY_COMMIT" > apps/web/dist/site/version.txt
+
+ATTEMPTS="${SMOKE_ATTEMPTS:-12}"
+DELAY="${SMOKE_DELAY:-5}"
+
+# An older commit can't open storage that a newer one has migrated, so an environment only moves
+# forward. Only a 404 means nothing is deployed yet: the web app answers any unknown path with a page.
+for ((attempt = 1; attempt <= ATTEMPTS; attempt++)); do
+  answer="$(curl -s -m 10 -w '\n%{http_code}' "$VERSION_URL" || true)"
+  code="${answer##*$'\n'}"
+  live="${answer%%$'\n'*}"
+  if [ "$code" = 200 ] || [ "$code" = 404 ]; then break; fi
+  echo "Can't read the running version yet ($code)."
+  [ "$attempt" -eq "$ATTEMPTS" ] || sleep "$DELAY"
+done
+if [ "$code" = 404 ]; then
+  echo "Nothing is deployed to $DEPLOY_ENV yet."
+elif [ "$code" = 200 ] && [[ "$live" =~ ^[0-9a-f]{40}$ ]]; then
+  git merge-base --is-ancestor "$live" "$DEPLOY_COMMIT" ||
+    fail "$DEPLOY_ENV runs $live, and ${DEPLOY_COMMIT:0:12} does not come after it. See ENVIRONMENTS.md, 'If a deploy fails'."
+  echo "$DEPLOY_ENV runs ${live:0:12}, which ${DEPLOY_COMMIT:0:12} includes."
+else
+  fail "Can't tell which version $DEPLOY_ENV runs, so nothing was deployed. See ENVIRONMENTS.md, 'If a deploy fails'."
+fi
+
 export WRANGLER_SEND_METRICS=false WRANGLER_HIDE_BANNER=true
 (
   cd apps/coordinator
@@ -40,16 +68,19 @@ status() {
 # storage, so 401 means all three work. 503 means a secret is malformed or the Directory can't start.
 COOKIE="__Host-consort_session=consort_web_$(printf 'A%.0s' {1..43})"
 
-# A new address can take a while to answer the first time.
-ATTEMPTS="${SMOKE_ATTEMPTS:-12}"
+# A new address, or a new version, can take a while to answer. The previous version passes the page and
+# sign-in checks too, so the version is checked as well.
 for ((attempt = 1; attempt <= ATTEMPTS; attempt++)); do
+  live="$(curl -s -m 10 "$VERSION_URL" | head -c 40 || true)"
   page="$(status "$WEB_ORIGIN/")"
   api="$(status -H "Cookie: $COOKIE" "$WEB_ORIGIN/v1/me")"
-  echo "Check $attempt: web app $page (expected 200), sign-in $api (expected 401)"
-  if [ "$page" = 200 ] && [ "$api" = 401 ]; then
+  current=no
+  [ "$live" != "$DEPLOY_COMMIT" ] || current=yes
+  echo "Check $attempt: new version $current (expected yes), web app $page (expected 200), sign-in $api (expected 401)"
+  if [ "$current" = yes ] && [ "$page" = 200 ] && [ "$api" = 401 ]; then
     echo "Deployed ${DEPLOY_COMMIT:0:12} to $DEPLOY_ENV."
     exit 0
   fi
-  [ "$attempt" -eq "$ATTEMPTS" ] || sleep "${SMOKE_DELAY:-5}"
+  [ "$attempt" -eq "$ATTEMPTS" ] || sleep "$DELAY"
 done
 fail "$DEPLOY_ENV was deployed but does not answer as expected. See ENVIRONMENTS.md, 'If a deploy fails'."
