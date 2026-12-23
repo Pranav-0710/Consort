@@ -903,7 +903,10 @@ export class DirectoryCore {
     this.#alarm.set(atMs);
   }
 
-  /** Sets the alarm for the earliest row the alarm will have work for, or clears it. */
+  /**
+   * Sets the alarm for the earliest row the alarm will have work for, or clears it. The closures are
+   * nested because Cloudflare lets one compound SELECT join at most 5 (#109).
+   */
   #reschedule(): void {
     const sql = this.#storage.sql;
     const next = first(
@@ -914,9 +917,11 @@ export class DirectoryCore {
            SELECT min(s.expires_at) FROM sessions s
              WHERE s.session_id IN (SELECT session_id FROM session_projects)
            UNION ALL
-           SELECT min(min(next_attempt_at, expires_at)) FROM socket_closes
-           UNION ALL
-           SELECT min(min(next_attempt_at, expires_at)) FROM project_epoch_closes
+           SELECT min(at) FROM (
+             SELECT min(next_attempt_at, expires_at) AS at FROM socket_closes
+             UNION ALL
+             SELECT min(next_attempt_at, expires_at) FROM project_epoch_closes
+           )
            UNION ALL
            SELECT min(raised_at) FROM epoch_closes
            UNION ALL
