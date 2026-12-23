@@ -362,15 +362,76 @@ describe('event stream', () => {
     await vi.waitFor(() => expect(server.socket.acks.at(-1)).toBe(server.cursor(6)));
   });
 
-  it('a frame it cannot read ends the connection instead of being skipped', async () => {
+  it('a garbled frame ends the connection instead of being skipped', async () => {
     const server = new FakeStream();
     server.commit(3);
     const { store, until } = follow(server);
     await until('current');
     server.commit(1, { lose: true });
-    server.socket.handlers.message('{"kind":"event","from":"a newer protocol"}');
+    server.socket.handlers.message('not a frame');
     await vi.waitFor(() => expect(server.sockets).toHaveLength(2));
     await until('current');
     expect(store.seqs).toEqual([4]);
+  });
+
+  it('a frame from a newer coordinator stops the stream and asks for a reload, not a reconnect loop', async () => {
+    const server = new FakeStream();
+    server.commit(3);
+    const { store, done, until } = follow(server);
+    await until('current');
+    server.socket.handlers.message('{"kind":"event","from":"a newer protocol"}');
+    expect(await done).toEqual({ state: 'stopped', reason: 'client_outdated' });
+    expect(server.sockets).toHaveLength(1);
+    // Still the person's own data: kept, never shown as current.
+    expect(versions(store)).toEqual([3]);
+  });
+
+  it('a replay this client cannot read stops the stream instead of reconnecting forever', async () => {
+    const server = new FakeStream();
+    server.commit(3);
+    const { done, until } = follow(server);
+    await until('current');
+    // A newer coordinator adds a record type this client does not know.
+    server.newerReplay = true;
+    server.socket.handlers.closed(1006);
+    expect(await done).toEqual({ state: 'stopped', reason: 'client_outdated' });
+    expect(server.sockets).toHaveLength(1);
+  });
+
+  it('an error thrown by onChange stops the stream, and the status says so', async () => {
+    const server = new FakeStream();
+    const failure = new Error('render failed');
+    let fail = false;
+    const { stream, statuses, done, until } = follow(server, {
+      onChange: () => {
+        if (fail) throw failure;
+      },
+    });
+    await until('current');
+    fail = true;
+    server.commit();
+    expect(await done).toEqual({ state: 'stopped', reason: 'callback_failed', error: failure });
+    expect(stream.status).toEqual({ state: 'stopped', reason: 'callback_failed', error: failure });
+    expect(statuses.at(-1)?.state).toBe('stopped');
+    expect(server.socket.closed).toBe(true);
+  });
+
+  it('an error thrown by onStatus stops the stream too', async () => {
+    const server = new FakeStream();
+    const store = new RecordingStore();
+    let calls = 0;
+    const stream = new EventStream({
+      transport: server,
+      projectId: PROJECT,
+      principal: { kind: 'human', id: USER },
+      store,
+      retryDelayMs: () => 5,
+      onStatus: () => {
+        if (++calls === 1) throw new Error('render failed');
+      },
+    });
+    open.push(stream);
+    expect(await stream.start()).toMatchObject({ state: 'stopped', reason: 'callback_failed' });
+    expect(stream.status.state).toBe('stopped');
   });
 });

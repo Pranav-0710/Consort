@@ -26,7 +26,7 @@ export class Connection implements SocketHandlers {
   readonly #agent: boolean;
   readonly #onEnd: () => void;
   #socket: SocketConnection | undefined;
-  #queue: (ServerFrame | 'unreadable')[] = [];
+  #queue: (ServerFrame | 'unreadable' | 'newer')[] = [];
   #wake: (() => void) | undefined;
   #opened = false;
   #end: ConnectionEnd | undefined;
@@ -58,7 +58,7 @@ export class Connection implements SocketHandlers {
   message(text: string | undefined): void {
     if (this.#end !== undefined) return;
     const frame = this.#parse(text);
-    if (frame !== 'unreadable' && frame.kind === 'closing') return this.end({ closing: frame });
+    if (typeof frame !== 'string' && frame.kind === 'closing') return this.end({ closing: frame });
     this.#queue.push(frame);
     this.#wake?.();
   }
@@ -91,8 +91,11 @@ export class Connection implements SocketHandlers {
     return this.#until(() => this.#opened && this.#socket !== undefined, ms);
   }
 
-  /** The next frame, or undefined if the connection ended or `ms` passed first. */
-  async next(ms: number): Promise<ServerFrame | 'unreadable' | undefined> {
+  /**
+   * The next frame, or undefined if the connection ended or `ms` passed first. `newer` is a
+   * well-formed frame this client cannot read; `unreadable` is not a frame at all.
+   */
+  async next(ms: number): Promise<ServerFrame | 'unreadable' | 'newer' | undefined> {
     return (await this.#until(() => this.hasFrames, ms)) ? this.#queue.shift() : undefined;
   }
 
@@ -111,16 +114,20 @@ export class Connection implements SocketHandlers {
     return this.#end === undefined && ready();
   }
 
-  #parse(text: string | undefined): ServerFrame | 'unreadable' {
+  #parse(text: string | undefined): ServerFrame | 'unreadable' | 'newer' {
     let json: unknown;
     try {
       json = text === undefined ? undefined : JSON.parse(text);
     } catch {
       return 'unreadable';
     }
+    if (typeof json !== 'object' || json === null || typeof (json as { kind?: unknown }).kind !== 'string') {
+      return 'unreadable';
+    }
     const frame = (this.#agent ? AgentServerFrameSchema : ServerFrameSchema).safeParse(json).data;
     // A person's stream never carries inbox items, nor an agent's raw events.
-    return frame === undefined || (!this.#agent && frame.kind === 'inbox') ? 'unreadable' : frame;
+    if (frame !== undefined && !this.#agent && frame.kind === 'inbox') return 'unreadable';
+    return frame ?? 'newer';
   }
 
   #closeSocket(): void {

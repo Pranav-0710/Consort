@@ -27,8 +27,10 @@ export {
   type StreamPosition,
   type StreamStore,
 } from './store.js';
+export { UNRECOGNISED_MESSAGE, type UnrecognisedRefusal } from './responses.js';
 export {
   fetchTransport,
+  WEB_CLIENT_HEADER,
   type Credentials,
   type FetchLike,
   type FetchTransportOptions,

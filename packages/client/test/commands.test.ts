@@ -1,7 +1,7 @@
 import { isId, protocolError } from '@consort/protocol';
 import { describe, expect, it } from 'vitest';
 
-import { CoordinatorClient, OutcomeUnknownError } from '../src/index.js';
+import { CoordinatorClient, fetchTransport, OutcomeUnknownError, WEB_CLIENT_HEADER } from '../src/index.js';
 import { FakeCoordinator, PROJECT } from './fake-coordinator.js';
 
 const TIMEOUT_MS = 25;
@@ -235,6 +235,116 @@ describe('commands', () => {
       status: 'outcome_unknown',
       reason: 'unreadable_response',
     });
+  });
+
+  it('browser commands carry the web-client header the coordinator requires', async () => {
+    const seen: Record<string, string>[] = [];
+    const coordinator = new FakeCoordinator();
+    const transport = fetchTransport({
+      baseUrl: 'https://coordinator.example',
+      credentials: { kind: 'session' },
+      fetch: async (url, init) => {
+        seen.push(init.headers);
+        const response = await coordinator.send({
+          method: init.method as 'GET' | 'POST',
+          path: url.replace('https://coordinator.example', ''),
+          ...(init.body === undefined ? {} : { body: init.body }),
+        });
+        return { status: response.status, text: () => Promise.resolve(JSON.stringify(response.body)) };
+      },
+    });
+    const client = new CoordinatorClient({ transport, projectId: PROJECT, principal: 'human' });
+    const intent = client.prepare('change_request.accept', ACCEPT, AUTHORITY);
+    expect(await client.send(intent)).toMatchObject({ status: 'committed' });
+    expect(seen.length).toBeGreaterThanOrEqual(2);
+    for (const headers of seen) expect(headers[WEB_CLIENT_HEADER]).toBe('web');
+  });
+
+  it('a refused resend never makes an earlier send final unless the refusal was recorded', async () => {
+    for (const code of [
+      'sign_in_unavailable',
+      'limit_exceeded',
+      'project_unavailable',
+      'internal_error',
+      'unauthenticated',
+    ] as const) {
+      const { coordinator, client, accept } = setup();
+      const intent = accept();
+      // The first send is slow: it reaches the coordinator only after the resend is refused.
+      coordinator.nextCommandAnswer = { status: 504, body: undefined };
+      expect(await client.send(intent), code).toMatchObject({ status: 'outcome_unknown' });
+      coordinator.nextCommandAnswer = { status: 503, body: { ok: false, error: protocolError(code) } };
+      expect(await client.send(intent), code).toMatchObject({ status: 'outcome_unknown' });
+      expect(() => accept(), code).toThrow(OutcomeUnknownError);
+
+      // The first send arrives and commits; the next send finds it by its receipt.
+      coordinator.commitLate(intent.request_id, coordinator.commandPosts[0]!.body!);
+      expect(await client.send(intent), code).toMatchObject({ status: 'committed', replayed: true });
+      expect(coordinator.committedCount(), code).toBe(1);
+    }
+  });
+
+  it('a refused resend is final once the coordinator recorded the refusal', async () => {
+    const { coordinator, client, accept } = setup();
+    const intent = accept();
+    coordinator.nextCommandAnswer = { status: 504, body: undefined };
+    await client.send(intent);
+    coordinator.recordRefusals = true;
+    coordinator.nextCommandAnswer = {
+      status: 409,
+      body: { ok: false, error: protocolError('stale_version') },
+    };
+    expect(await client.send(intent)).toMatchObject({ status: 'rejected', error: { code: 'stale_version' } });
+    expect(client.unresolved()).toEqual([]);
+  });
+
+  it('nothing new can be sent while an outcome is unknown, even while it is being settled', async () => {
+    const { coordinator, client, accept } = setup();
+    const first = accept();
+    const second = accept();
+    coordinator.nextCommandAnswer = { status: 504, body: undefined };
+    expect(await client.send(first)).toMatchObject({ status: 'outcome_unknown' });
+
+    // An intent prepared before the timeout still waits.
+    await expect(client.send(second)).rejects.toThrow(OutcomeUnknownError);
+    expect(coordinator.commandPosts).toHaveLength(1);
+
+    // While the unknown one is being settled, nothing new can start either.
+    coordinator.holdReceipts = true;
+    const settling = client.send(first);
+    expect(() => accept()).toThrow(OutcomeUnknownError);
+    await expect(client.send(second)).rejects.toThrow(OutcomeUnknownError);
+    coordinator.holdReceipts = false;
+    coordinator.releaseReceipts();
+    expect(await settling).toMatchObject({ status: 'committed' });
+    expect(await client.send(second)).toMatchObject({ status: 'committed' });
+  });
+
+  it('a refusal with a code from a newer coordinator is still settled, never stuck', async () => {
+    const { coordinator, client, accept } = setup();
+    const intent = accept();
+    coordinator.recordRefusals = true;
+    coordinator.nextCommandAnswer = {
+      status: 422,
+      body: { ok: false, error: { code: 'pairing_expired', message: 'newer' } },
+    };
+    const outcome = await client.send(intent);
+    expect(outcome).toMatchObject({
+      status: 'rejected',
+      error: { code: 'unrecognised', reported_code: 'pairing_expired' },
+    });
+    expect(client.unresolved()).toEqual([]);
+    expect(accept().request_id).not.toBe(intent.request_id);
+  });
+
+  it('an unreadable answer from a newer coordinator says the client is outdated', async () => {
+    const { coordinator, client, accept } = setup();
+    const intent = accept();
+    coordinator.nextCommandAnswer = {
+      status: 200,
+      body: { ok: true, request_id: intent.request_id, outcome: 'committed_later', events: [] },
+    };
+    expect(await client.send(intent)).toMatchObject({ status: 'outcome_unknown', reason: 'client_outdated' });
   });
 
   it('query reads the receipt but never resends', async () => {

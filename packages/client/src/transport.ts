@@ -90,6 +90,9 @@ export interface FetchTransportOptions {
   readonly webSocket?: WebSocketConstructor;
 }
 
+/** Marks a cookie request as sent by the web app's own code. */
+export const WEB_CLIENT_HEADER = 'x-consort-client';
+
 /** A transport over `fetch` and `WebSocket`, for browsers (session) and Node tools (bearer). */
 export function fetchTransport(options: FetchTransportOptions): StreamTransport {
   const doFetch = options.fetch ?? (globalThis as unknown as { fetch?: FetchLike }).fetch;
@@ -102,6 +105,10 @@ export function fetchTransport(options: FetchTransportOptions): StreamTransport 
       if (request.body !== undefined) headers['content-type'] = 'application/json';
       if (options.credentials.kind === 'bearer') {
         headers['authorization'] = `Bearer ${await options.credentials.token()}`;
+      } else {
+        // The coordinator refuses a cookie request that changes state without this header,
+        // which a cross-site form cannot send (apps/coordinator README, "Cookies and Origin").
+        headers[WEB_CLIENT_HEADER] = 'web';
       }
       const response = await doFetch(`${base}${request.path}`, {
         method: request.method,

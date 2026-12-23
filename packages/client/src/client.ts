@@ -18,13 +18,18 @@ import {
   type CommandPayload,
   type CommandType,
   type CommandWindow,
-  type ErrorCode,
   type ExpectedVersions,
   type PrincipalKind,
   type ProtocolError,
 } from '@consort/protocol';
 
-import { readCommandResponse, readError, readReceipt, readWindow } from './responses.js';
+import {
+  readCommandResponse,
+  readError,
+  readReceipt,
+  readWindow,
+  type UnrecognisedRefusal,
+} from './responses.js';
 import { randomBytes, timeout } from './runtime.js';
 import type { Transport, TransportResponse } from './transport.js';
 
@@ -43,7 +48,8 @@ export type CommandOutcome =
   | {
       readonly status: 'rejected';
       readonly request_id: string;
-      readonly error: ProtocolError;
+      /** `unrecognised` when the coordinator is newer than this client: reload to update. */
+      readonly error: ProtocolError | UnrecognisedRefusal;
       /** False when the client refused it locally and nothing reached the coordinator. */
       readonly sent: boolean;
     }
@@ -59,12 +65,21 @@ export type CommandOutcome =
       readonly reason: 'window_invalid' | 'epoch_mismatch' | 'window_expired';
       readonly error?: ProtocolError;
     }
-  /** It may or may not have applied (stress C01). Send again to query it by its request ID. */
+  /**
+   * It may or may not have applied (stress C01). Send again to query it by its request ID.
+   * `client_outdated`: the coordinator answered in a newer form than this client reads, so a
+   * reload is needed to find out.
+   */
   | {
       readonly status: 'outcome_unknown';
       readonly request_id: string;
       readonly reason:
-        'timeout' | 'network' | 'unreadable_response' | 'coordinator_unsure' | 'receipt_unavailable';
+        | 'timeout'
+        | 'network'
+        | 'unreadable_response'
+        | 'coordinator_unsure'
+        | 'receipt_unavailable'
+        | 'client_outdated';
     }
   /** Nothing was sent, because no command window could be obtained. Safe to send again. */
   | { readonly status: 'not_sent'; readonly request_id: string; readonly error?: ProtocolError };
@@ -77,9 +92,6 @@ const FINAL: ReadonlySet<CommandStatus> = new Set([
   'conflict',
   'reconcile_required',
 ]);
-
-/** Refusals the Worker gives before a command reaches its project. */
-const UNSETTLING: ReadonlySet<ErrorCode> = new Set(['unauthenticated', 'origin_refused', 'account_deleting']);
 
 /** One user intent. Its request ID never changes. */
 export interface Intent<T extends CommandType = CommandType> {
@@ -180,9 +192,14 @@ export class CoordinatorClient {
     this.#newRequestId = options.newRequestId ?? newRequestId;
   }
 
-  /** Intents whose outcome is unknown. They must be sent (queried) again before anything new. */
+  /**
+   * Intents whose outcome is unknown, including one being settled right now. They must be sent
+   * (queried) again before anything new is prepared or sent.
+   */
   unresolved(): Intent[] {
-    return [...this.#records.values()].filter((r) => r.state === 'outcome_unknown').map((r) => r.handle);
+    return [...this.#records.values()]
+      .filter((r) => r.outcome?.status === 'outcome_unknown')
+      .map((r) => r.handle);
   }
 
   /**
@@ -230,6 +247,11 @@ export class CoordinatorClient {
     const record = this.#own(intent);
     if (record.state === 'sending') throw new Error(`${record.request_id} is already being sent`);
     if (record.outcome !== undefined && FINAL.has(record.outcome.status)) return record.outcome;
+    // An intent prepared earlier is new work too: it waits like one prepared now would.
+    if (record.body === undefined) {
+      const unresolved = this.unresolved();
+      if (unresolved.length > 0) throw new OutcomeUnknownError(unresolved.map((i) => i.request_id));
+    }
 
     record.state = 'sending';
     let outcome: CommandOutcome;
@@ -291,7 +313,16 @@ export class CoordinatorClient {
 
     record.window = window;
     record.body = JSON.stringify(envelope);
-    return this.#post(record);
+    const outcome = await this.#post(record);
+    // A refusal this client cannot read may not be final: ask what the coordinator recorded.
+    if (outcome.status === 'rejected' && outcome.error.code === 'unrecognised') {
+      return this.#confirm(record, {
+        status: 'outcome_unknown',
+        request_id: record.request_id,
+        reason: 'client_outdated',
+      });
+    }
+    return outcome;
   }
 
   /** An earlier send's outcome is unknown: ask by request ID, and resend only if safe. */
@@ -309,11 +340,27 @@ export class CoordinatorClient {
       return { status: 'reconcile_required', request_id: record.request_id, reason: 'window_expired' };
     }
     const outcome = await this.#post(record);
-    // Refused before it reached the project, so this says nothing about the earlier send.
-    if (outcome.status === 'rejected' && UNSETTLING.has(outcome.error.code)) {
-      return { status: 'outcome_unknown', request_id: record.request_id, reason: 'coordinator_unsure' };
+    // A refused resend settles the earlier send only if the coordinator recorded the refusal
+    // against this request ID: then the earlier send, arriving late, meets the same refusal.
+    // Many refusals are never recorded (sign-in, limits, an unavailable project), and a
+    // recording can fail, so the receipt decides, not the code.
+    if (outcome.status === 'rejected') {
+      return this.#confirm(record, {
+        status: 'outcome_unknown',
+        request_id: record.request_id,
+        reason: outcome.error.code === 'unrecognised' ? 'client_outdated' : 'coordinator_unsure',
+      });
     }
     return outcome;
+  }
+
+  /** The recorded outcome after a refusal, or `unsettled` when the coordinator holds none. */
+  async #confirm(
+    record: IntentRecord,
+    unsettled: Extract<CommandOutcome, { status: 'outcome_unknown' }>,
+  ): Promise<CommandOutcome> {
+    const fromReceipt = await this.#fromReceipt(record);
+    return fromReceipt === undefined || fromReceipt === 'unknown' ? unsettled : fromReceipt;
   }
 
   /** The receipt's outcome, `'unknown'` when none is held, or undefined if it could not be read. */
@@ -326,6 +373,10 @@ export class CoordinatorClient {
     const receipt = readReceipt(response, record.request_id);
     if (receipt === undefined) return undefined;
     switch (receipt.status) {
+      case 'newer':
+        return { status: 'outcome_unknown', request_id: record.request_id, reason: 'client_outdated' };
+      case 'rejected_unrecognised':
+        return { status: 'rejected', request_id: record.request_id, error: receipt.error, sent: true };
       case 'unknown':
         return 'unknown';
       case 'committed':
@@ -354,8 +405,13 @@ export class CoordinatorClient {
     if (response === 'network') return { status: 'outcome_unknown', request_id, reason: 'network' };
 
     const answer = readCommandResponse(response, request_id);
-    if (answer.ok === 'unreadable')
-      return { status: 'outcome_unknown', request_id, reason: 'unreadable_response' };
+    if (answer.ok === 'unreadable') {
+      return {
+        status: 'outcome_unknown',
+        request_id,
+        reason: answer.newer ? 'client_outdated' : 'unreadable_response',
+      };
+    }
     if (answer.ok) {
       return {
         status: 'committed',
@@ -365,6 +421,8 @@ export class CoordinatorClient {
         replayed: answer.replayed,
       };
     }
+    if (answer.error.code === 'unrecognised')
+      return { status: 'rejected', request_id, error: answer.error, sent: true };
     return this.#fromError(request_id, answer.error);
   }
 

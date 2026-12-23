@@ -67,6 +67,8 @@ export class FakeStream implements StreamTransport {
   offline = false;
   /** Events before this one are gone, so replaying from before it needs a snapshot. */
   floor = 1;
+  /** Answer replays with an event of a record type this client does not know. */
+  newerReplay = false;
   /** Runs before each HTTP read is answered. */
   beforeRead: ((request: TransportRequest) => void) | undefined;
 
@@ -155,7 +157,14 @@ export class FakeStream implements StreamTransport {
     const [path, query] = request.path.split('?cursor=');
     if (path === `/v1/projects/${PROJECT}/snapshot`) return { status: 200, body: this.#snapshot() };
     if (path === `/v1/projects/${PROJECT}/events`) {
-      return { status: 200, body: this.#replay(decodeURIComponent(query ?? '')) };
+      const body = this.#replay(decodeURIComponent(query ?? '')) as { frames?: { event?: object }[] };
+      if (this.newerReplay && body.frames !== undefined) {
+        const frame = this.frame(1) as { event: { record: object } };
+        body.frames = [
+          { ...frame, event: { ...frame.event, record: { type: 'pairing', id: 'pai_x', version: 1 } } },
+        ];
+      }
+      return { status: 200, body };
     }
     return { status: 404, body: undefined };
   }
@@ -216,6 +225,7 @@ export class FakeStream implements StreamTransport {
       // A run's boundary counts project events, which is not its place in its inbox.
       boundary_seq: this.#agent ? 5000 : this.#head,
       cursor: this.cursor(this.#head),
+      membership_policy_version: 1,
       records: [{ type: 'feature', id: FEATURE, version: this.#head }],
       inbox: [],
     };

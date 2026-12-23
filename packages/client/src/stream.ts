@@ -24,7 +24,7 @@ import {
 } from '@consort/protocol';
 
 import { Connection, type ConnectionEnd } from './connection.js';
-import { readReplay, readSnapshot, type ReadAnswer } from './responses.js';
+import { isNewer, readReplay, readSnapshot, type ReadAnswer } from './responses.js';
 import { randomBytes, timeout } from './runtime.js';
 import type { StreamFrame, StreamPosition, StreamStore } from './store.js';
 import type { StreamTransport, TransportResponse } from './transport.js';
@@ -50,8 +50,19 @@ export type StreamStatus =
   /** Final. Reconnecting the same way cannot help. */
   | {
       readonly state: 'stopped';
-      readonly reason: 'fenced' | 'protocol_unsupported' | 'refused' | 'storage_failed' | 'closed';
+      readonly reason:
+        | 'fenced'
+        | 'protocol_unsupported'
+        | 'refused'
+        | 'storage_failed'
+        | 'closed'
+        /** The coordinator sent something this version cannot read. Reload to update the client. */
+        | 'client_outdated'
+        /** `onStatus` or `onChange` threw. What is shown is no longer followed. */
+        | 'callback_failed';
       readonly code?: ErrorCode;
+      /** For `callback_failed`: what the callback threw. */
+      readonly error?: unknown;
     };
 
 export interface StreamOptions {
@@ -60,9 +71,15 @@ export interface StreamOptions {
   /** People follow the project's events; an agent run follows its own inbox. */
   readonly principal: { readonly kind: 'human' | 'agent_run'; readonly id: string };
   readonly store: StreamStore;
-  /** Told of every change of status, in order. It must not throw. */
+  /**
+   * Told of every change of status, in order. If it throws, the stream stops with
+   * `callback_failed`, which it is then told of once more.
+   */
   readonly onStatus: (status: StreamStatus) => void;
-  /** Told after frames are stored, or a snapshot replaced the state, whatever the status. */
+  /**
+   * Told after frames are stored, or a snapshot replaced the state, whatever the status. If it
+   * throws, the stream stops with `callback_failed`.
+   */
   readonly onChange?: () => void;
   /** How long to wait for any one response. Default 15 seconds. */
   readonly timeoutMs?: number;
@@ -165,7 +182,13 @@ export class EventStream {
           status = { ...status, cleared: false };
         }
       }
-      this.#publish(status);
+      // A final status is told even if telling the previous one failed. If this throws too,
+      // `status` still says it.
+      try {
+        this.#publish(status);
+      } catch {
+        this.#status = status;
+      }
       return status;
     }
   }
@@ -236,6 +259,7 @@ export class EventStream {
       const frame = await connection.next(Math.max(0, deadline - this.#now()));
       if (frame === undefined) throw new Interrupted();
       // Anything before the answer belongs to the subscription this hello replaces.
+      if (frame === 'newer') this.#outdated();
       if (frame !== 'unreadable' && frame.kind === 'hello') return;
     }
   }
@@ -244,7 +268,9 @@ export class EventStream {
     connection: Connection,
     frame: Exclude<Awaited<ReturnType<Connection['next']>>, undefined>,
   ): Promise<void> {
-    // What an unreadable frame said is unknown: start again from the last known position.
+    // A frame from a newer coordinator would only arrive again after reconnecting.
+    if (frame === 'newer') this.#outdated();
+    // What a garbled frame said is unknown: start again from the last known position.
     if (frame === 'unreadable') throw new Interrupted();
     switch (frame.kind) {
       case 'snapshot_required':
@@ -374,7 +400,20 @@ export class EventStream {
     this.#position = position;
     this.#stopIfClosed();
     if (this.#connection?.ended !== undefined) throw new Interrupted();
-    this.#o.onChange?.();
+    this.#callback(() => this.#o.onChange?.());
+  }
+
+  /** Runs a caller's callback. One that throws ends the stream, so nothing claims to follow it. */
+  #callback(run: () => void): void {
+    try {
+      run();
+    } catch (error) {
+      throw new Finished({ state: 'stopped', reason: 'callback_failed', error });
+    }
+  }
+
+  #outdated(): never {
+    throw new Finished({ state: 'stopped', reason: 'client_outdated' });
   }
 
   #held(): StreamPosition {
@@ -399,7 +438,10 @@ export class EventStream {
     this.#stopIfClosed();
     if (response === undefined || this.#connection?.ended !== undefined) throw new Interrupted();
     const answer = read(response);
-    if (answer === undefined) throw new Interrupted();
+    if (answer === undefined) {
+      if (isNewer(response)) this.#outdated();
+      throw new Interrupted();
+    }
     if ('error' in answer) {
       this.#finishIfRefused(answer.error);
       throw new Interrupted();
@@ -485,7 +527,7 @@ export class EventStream {
     const reason = (s: StreamStatus) => ('reason' in s ? s.reason : undefined);
     if (this.#status.state === status.state && reason(this.#status) === reason(status)) return;
     this.#status = status;
-    this.#o.onStatus(status);
+    this.#callback(() => this.#o.onStatus(status));
   }
 }
 

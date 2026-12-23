@@ -23,6 +23,11 @@ export class FakeCoordinator implements Transport {
   nextCommandAnswer: TransportResponse | undefined;
   /** Fail window requests with a network error. */
   windowsUnavailable = false;
+  /** Record refusals from `nextCommandAnswer` against the request ID, as the project does. */
+  recordRefusals = false;
+  /** Keep receipt reads unanswered until `releaseReceipts`. */
+  holdReceipts = false;
+  readonly #held: (() => void)[] = [];
 
   readonly #windows = new Map<string, { expires: number; epoch: string }>();
   readonly #receipts = new Map<string, Receipt>();
@@ -70,6 +75,11 @@ export class FakeCoordinator implements Transport {
     if (this.nextCommandAnswer !== undefined) {
       const answer = this.nextCommandAnswer;
       this.nextCommandAnswer = undefined;
+      const refusal = (answer.body as { ok?: unknown; error?: unknown } | undefined)?.error;
+      if (this.recordRefusals && refusal !== undefined) {
+        const { request_id } = JSON.parse(body) as { request_id: string };
+        this.#refusals.set(request_id, refusal);
+      }
       return Promise.resolve(answer);
     }
     const command = JSON.parse(body) as {
@@ -99,6 +109,22 @@ export class FakeCoordinator implements Transport {
   }
 
   #receipt(requestId: string): Promise<TransportResponse> {
+    if (this.holdReceipts) {
+      return new Promise((resolve) => this.#held.push(() => void this.#receipt(requestId).then(resolve)));
+    }
+    const refusal = this.#refusals.get(requestId);
+    if (refusal !== undefined) {
+      return Promise.resolve({
+        status: 200,
+        body: {
+          request_id: requestId,
+          command_type: 'change_request.accept',
+          recorded_at: new Date(this.now).toISOString(),
+          status: 'rejected',
+          error: refusal,
+        },
+      });
+    }
     const receipt = this.#receipts.get(requestId);
     return Promise.resolve({
       status: 200,
@@ -114,6 +140,23 @@ export class FakeCoordinator implements Transport {
               result: {},
             },
     });
+  }
+
+  readonly #refusals = new Map<string, unknown>();
+
+  releaseReceipts(): void {
+    for (const release of this.#held.splice(0)) release();
+  }
+
+  /** A send that was slow reaches the coordinator now and commits. */
+  commitLate(requestId: string, body: string): void {
+    const command = JSON.parse(body) as { type: string };
+    this.#receipts.set(requestId, { body, type: command.type, events: [++this.#seq] });
+  }
+
+  /** Commands applied, counting each request ID once. */
+  committedCount(): number {
+    return this.#receipts.size;
   }
 
   /** Simulates the coordinator having applied a command with other content under this ID. */
