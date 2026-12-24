@@ -17,6 +17,8 @@ export const ID_PREFIXES = {
   connection: 'conn',
   checkout: 'chk',
   collector: 'col',
+  pairing: 'pair',
+  credential: 'cred',
   handoff: 'ho',
   evidence: 'ev',
   inbox_item: 'inb',

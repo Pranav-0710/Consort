@@ -118,6 +118,8 @@ export const EXAMPLE_PAYLOADS: { readonly [T in CommandType]: Record<string, unk
   'invitation.revoke': { invitation_id: id('invitation') },
   'member.set_role': { user_id: id('user', 2), role: 'reader' },
   'member.remove': { user_id: id('user', 2), reason: 'Left the team.' },
+  'pairing.confirm': { pairing_id: id('pairing'), package_ids: [id('package')] },
+  'pairing.deny': { pairing_id: id('pairing'), reason: 'Not my machine.' },
 };
 
 /** The versions a command's catalogue entry requires, all set to plausible values. */

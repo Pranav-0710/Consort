@@ -3,10 +3,11 @@
 import { formatId, type CommandType, type Role } from '@consort/protocol';
 
 import { newSession } from '../../src/auth/crypto.js';
-import { MEMBERSHIP_HANDLERS } from '../../src/commands/membership.js';
-import { ROOM_HANDLERS } from '../../src/commands/rooms.js';
+import { credentialAuthenticator } from '../../src/auth/credentials.js';
 import { CoordinatorCore, type IndexBatch } from '../../src/do/core.js';
-import { MEMBERSHIP_AUTHORITY, invitationTokenHash, policyVersion } from '../../src/membership/store.js';
+import { createLogger } from '../../src/log/log.js';
+import { invitationTokenHash, policyVersion } from '../../src/membership/store.js';
+import { PRODUCTION_HANDLERS, PROJECT_AUTHORITY } from '../../src/mutations/production.js';
 import type { Principal } from '../../src/mutations/principal.js';
 import { createRegistry } from '../../src/mutations/registry.js';
 import { handleRequest, type CoordinatorStub, type RouterDeps } from '../../src/worker/router.js';
@@ -69,10 +70,7 @@ export function world() {
       const host = testHost();
       const errors: unknown[] = [];
       const core = new CoordinatorCore(storage, {
-        registry: createRegistry({
-          authority: MEMBERSHIP_AUTHORITY,
-          handlers: [...MEMBERSHIP_HANDLERS, ...ROOM_HANDLERS],
-        }),
+        registry: createRegistry({ authority: PROJECT_AUTHORITY, handlers: PRODUCTION_HANDLERS }),
         sockets: host,
         now: () => new Date(time.now()),
         reportError: (error) => errors.push(error),
@@ -186,6 +184,10 @@ export function world() {
       summary: (who) => guard(() => p.core.summary(who)),
       room: (who, feature) => guard(() => p.core.room(who, feature)),
       overview: (who) => guard(() => p.core.overview(who)),
+      startPairing: (input, client) => guard(() => p.core.startPairing(input, client)),
+      reviewPairing: (who, hash) => guard(() => p.core.reviewPairing(who, hash)),
+      pollPairing: (hash) => guard(() => p.core.pollPairing(hash)),
+      authenticateCredential: (hash) => guard(() => p.core.authenticateCredential(hash)),
       previewInvitation: (hash) => guard(() => p.core.previewInvitation(hash)),
       acceptInvitation: (who, input) => guard(() => p.core.acceptInvitation(who, input)),
       fetch: () => Promise.reject(new Error('unused')),
@@ -200,22 +202,42 @@ export function world() {
     logins: (user_ids) => Promise.resolve(dir.core.logins({ epoch: 1, user_ids })),
   };
 
-  /** The Worker, authenticating each request as the person named in `x-test-user`. */
+  /** Requests each client may still make on the pairing routes; unlimited when unset (#21). */
+  const rateBudget = new Map<string, number>();
+  const bearer = credentialAuthenticator({ coordinatorFor: stubFor, log: createLogger(() => undefined) });
+
+  /**
+   * The Worker, authenticating a device by its bearer credential, as the deployed Worker does,
+   * and anyone else as the person named in `x-test-user`.
+   */
   const router: RouterDeps = {
-    authenticate: (request) => {
+    authenticate: (request, target) => {
+      if (request.headers.has('authorization')) return bearer(request, target);
       const id = request.headers.get('x-test-user');
       return Promise.resolve(id === null ? null : { kind: 'human', user_id: id });
     },
     allowedOrigins: [],
     coordinatorFor: stubFor,
     projects: projectsPort,
+    rateLimit: (key) => {
+      const left = rateBudget.get(key);
+      if (left === undefined) return Promise.resolve(true);
+      rateBudget.set(key, left - 1);
+      return Promise.resolve(left > 0);
+    },
   };
 
-  const http = async (who: Human | null, method: string, path: string, body?: unknown) => {
+  const http = async (
+    who: Human | null,
+    method: string,
+    path: string,
+    body?: unknown,
+    headers: Record<string, string> = {},
+  ) => {
     const response = await handleRequest(
       new Request(`${WORKER}${path}`, {
         method,
-        headers: who === null ? {} : { 'x-test-user': who.user_id },
+        headers: { ...(who === null ? {} : { 'x-test-user': who.user_id }), ...headers },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       }),
       router,
@@ -242,6 +264,7 @@ export function world() {
     signIn,
     router,
     http,
+    rateBudget,
     down,
     T0,
   };

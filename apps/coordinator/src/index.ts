@@ -1,11 +1,13 @@
 // The coordinator Worker: sign-in, ingress for every project, the per-project Durable Object
 // class and the Directory (ADR 0002).
 //
-// No project route is reachable without authentication. Browsers authenticate with the session
-// cookie from GitHub sign-in (#19); adapters will authenticate once pairing (#21) lands. If any
-// sign-in secret is missing or malformed, the Worker authenticates nobody and sign-in answers
-// 503. Projects are created only through `POST /v1/projects` (#20), which calls `init`.
+// No project route is reachable without authentication, except starting and polling a pairing,
+// which are rate-limited instead (#21). Browsers authenticate with the session cookie from GitHub
+// sign-in (#19), and paired devices with a bearer credential (#21). If any sign-in secret is
+// missing or malformed, no browser is authenticated and sign-in answers 503. Projects are created
+// only through `POST /v1/projects` (#20), which calls `init`.
 import { sessionAuthenticator } from './auth/authenticator.js';
+import { credentialAuthenticator, hasBearer } from './auth/credentials.js';
 import { githubOAuth } from './auth/github.js';
 import { handleAuth, isAuthPath } from './auth/routes.js';
 import { authConfig, type AuthDeps, type AuthEnv, type DirectoryStub } from './auth/session.js';
@@ -36,6 +38,10 @@ const stubMatches: StubMatches = {
   summary: true,
   room: true,
   overview: true,
+  startPairing: true,
+  reviewPairing: true,
+  pollPairing: true,
+  authenticateCredential: true,
   previewInvitation: true,
   acceptInvitation: true,
   fetch: true,
@@ -68,6 +74,7 @@ interface Env extends AuthEnv {
   readonly PROJECT_COORDINATOR: DurableObjectNamespace<ProjectCoordinator>;
   readonly DIRECTORY: DurableObjectNamespace<Directory>;
   readonly AUTH_RATE_LIMITER: RateLimit;
+  readonly PAIRING_RATE_LIMITER: RateLimit;
   readonly GITHUB_CLIENT_ID?: string;
   readonly GITHUB_CLIENT_SECRET?: string;
 }
@@ -102,15 +109,22 @@ export default {
   fetch(request, env): Promise<Response> {
     const auth = authDeps(env);
     if (isAuthPath(new URL(request.url).pathname)) return handleAuth(request, auth);
+    const coordinatorFor = (projectId: string) =>
+      env.PROJECT_COORDINATOR.get(
+        env.PROJECT_COORDINATOR.idFromName(projectId),
+      ) as unknown as CoordinatorStub;
+    const session = auth === undefined ? undefined : sessionAuthenticator(auth);
+    const bearer = credentialAuthenticator({ coordinatorFor, log });
     return handleRequest(request, {
-      ...(auth === undefined ? { authenticate: () => Promise.resolve(null) } : sessionAuthenticator(auth)),
+      // A request with an Authorization header is a device's, and never falls back to a cookie.
+      authenticate: (req, target) =>
+        hasBearer(req) ? bearer(req, target) : (session?.authenticate(req, target) ?? Promise.resolve(null)),
+      ...(session === undefined ? {} : { credentialOf: session.credentialOf }),
       // Without configuration no browser is allowed in.
       allowedOrigins: auth === undefined ? [] : [auth.config.webOrigin],
       ...(auth === undefined ? {} : { projects: projectDirectory(auth) }),
-      coordinatorFor: (projectId) =>
-        env.PROJECT_COORDINATOR.get(
-          env.PROJECT_COORDINATOR.idFromName(projectId),
-        ) as unknown as CoordinatorStub,
+      coordinatorFor,
+      rateLimit: async (key) => (await env.PAIRING_RATE_LIMITER.limit({ key })).success,
     });
   },
 } satisfies ExportedHandler<Env>;

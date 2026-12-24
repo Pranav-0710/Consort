@@ -102,6 +102,7 @@ const STATUS: Partial<Record<ErrorCode, number>> = {
   connection_fenced: 409,
   command_window_invalid: 409,
   invitation_invalid: 404,
+  pairing_invalid: 404,
   already_a_member: 409,
   last_admin: 409,
   secret_detected: 400,

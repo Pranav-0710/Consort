@@ -27,6 +27,8 @@ export const RECORD_TYPES = [
   'handoff',
   'evidence',
   'invitation',
+  'pairing',
+  'credential',
 ] as const;
 export type RecordType = (typeof RECORD_TYPES)[number];
 
