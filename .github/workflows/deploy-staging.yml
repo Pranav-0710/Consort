@@ -1,0 +1,54 @@
+# Deploys every commit on main that passes CI to staging (#18, docs/runbooks/ENVIRONMENTS.md).
+# Does nothing until the repository variable STAGING_DEPLOY_ENABLED is "true".
+name: Deploy staging
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    name: deploy-staging
+    # Only a push to this repository's main, never a pull request. The last line skips a commit that
+    # main has already moved past, so a slow CI run can't put an older commit back.
+    if: >-
+      vars.STAGING_DEPLOY_ENABLED == 'true' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.head_sha == github.sha
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: staging
+      url: ${{ vars.WEB_ORIGIN }}
+    concurrency:
+      group: deploy-staging
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0 # deploy.sh compares this commit with the one already running
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+      - run: npm ci
+      - run: npm run build
+        env:
+          VITE_DEPLOYMENT_ID: ${{ github.sha }}
+      # Only this step sees the Cloudflare token.
+      - name: Deploy and check
+        run: bash .github/scripts/deploy.sh
+        env:
+          DEPLOY_ENV: staging
+          DEPLOY_COMMIT: ${{ github.sha }}
+          WEB_ORIGIN: ${{ vars.WEB_ORIGIN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
