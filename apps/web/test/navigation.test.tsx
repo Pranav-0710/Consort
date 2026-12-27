@@ -34,9 +34,26 @@ function pushedRoom(): { source: DataSource; push: Listener<FeatureRoom | null> 
 
 afterEach(() => {
   vi.useRealTimers();
+  vi.unstubAllEnvs();
 });
 
 describe('web shell', () => {
+  it('shows the deployed commit in the footer of every screen', async () => {
+    vi.stubEnv('VITE_DEPLOYMENT_ID', 'dbf7d4b2f4aa620950ba55bdbc5ce4361853bf67');
+    for (const path of ['/', ROOM, '/connection', '/no-such-page']) {
+      const { unmount } = renderApp(createFixtureSource(), path);
+      await screen.findByRole('heading', { level: 1 });
+      expect(screen.getByRole('contentinfo').textContent, path).toBe('Version dbf7d4b2f4aa');
+      unmount();
+    }
+  });
+
+  it.each([undefined, '', 'main'])('says a build is local when its deployment ID is %j', (id) => {
+    vi.stubEnv('VITE_DEPLOYMENT_ID', id);
+    renderApp(unavailableSource);
+    expect(screen.getByRole('contentinfo').textContent).toBe('Local build');
+  });
+
   it('reaches all three screens through the main navigation and room links', async () => {
     const user = userEvent.setup();
     renderApp(createFixtureSource());

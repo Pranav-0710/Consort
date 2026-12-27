@@ -1,19 +1,39 @@
 // Coordinator Worker, its per-project Durable Object (issue #10) and the Directory (ADR 0002, #19).
-// No routes or custom domains are configured: the deploy workflow (#18) adds them.
 //
-// Secrets, set with `wrangler secret put`, never committed. The Worker refuses to authenticate
-// anyone if one is missing or malformed:
+// Deploy only to an environment, `staging` or `demo`, through the deploy workflows (#18,
+// docs/runbooks/ENVIRONMENTS.md). The top level has no address of its own: it holds what both
+// environments inherit. Environments do NOT inherit bindings, so a new Durable Object, rate limiter
+// or secret goes in the top level and in each environment. test/deploy-config.test.ts checks that.
+//
+// Secrets, set with `wrangler secret put <NAME> --env <environment>`, never committed. A deploy is
+// refused while one is missing, and the Worker authenticates nobody if one is malformed:
 //   SESSION_EPOCH         positive integer, only ever raised (ADR 0002, "Session epoch")
 //   USER_ID_KEY           32+ characters, set once and never rotated (ADR 0002, "User IDs")
 //   OAUTH_STATE_KEY       32+ characters, signs the OAuth state cookie
 //   GITHUB_CLIENT_ID      the GitHub OAuth app's client ID
 //   GITHUB_CLIENT_SECRET  the GitHub OAuth app's client secret
-// Variable: WEB_ORIGIN, the web app's https origin, set per environment by the deploy (#18).
+// Variable: WEB_ORIGIN, the environment's own https origin, passed by the deploy workflow.
 {
   "name": "consort-coordinator",
   "main": "src/index.ts",
   "compatibility_date": "2026-07-01",
   "workers_dev": false,
+  // No per-version addresses: sign-in works only on the one origin each environment has.
+  "preview_urls": false,
+  // The Worker serves the built web app (`npm run build -w @consort/web`) from its own origin, so the
+  // session cookie stays first-party and the Origin check has one site to allow (ADR 0002, "Cookies
+  // and Origin"). Only these paths reach the code; any other path is a file or the app's index.html.
+  "assets": {
+    "directory": "../web/dist/site",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/v1/*", "/auth/*"],
+  },
+  // Keeps the coordinator's own log lines (src/log/log.ts). Cloudflare's invocation logs stay off,
+  // because they record request URLs and headers, client addresses included (rule H12).
+  "observability": {
+    "enabled": true,
+    "logs": { "enabled": true, "invocation_logs": false },
+  },
   "durable_objects": {
     "bindings": [
       { "name": "PROJECT_COORDINATOR", "class_name": "ProjectCoordinator" },
@@ -25,8 +45,55 @@
     { "tag": "v2", "new_sqlite_classes": ["Directory"] },
   ],
   // Per client, on both OAuth routes, before they reach the Directory (ADR 0002, "OAuth state").
-  // Provisional: #69's load tests set the real figure. The namespace ID is unique per account.
+  // Provisional: #69's load tests set the real figure. The namespace ID is unique per account,
+  // and limiters that share one share their counts, so each environment has its own.
   "ratelimits": [
     { "name": "AUTH_RATE_LIMITER", "namespace_id": "1901", "simple": { "limit": 20, "period": 60 } },
   ],
+  "env": {
+    // consort-coordinator-staging: every commit on main that passes CI.
+    "staging": {
+      "workers_dev": true,
+      "durable_objects": {
+        "bindings": [
+          { "name": "PROJECT_COORDINATOR", "class_name": "ProjectCoordinator" },
+          { "name": "DIRECTORY", "class_name": "Directory" },
+        ],
+      },
+      "ratelimits": [
+        { "name": "AUTH_RATE_LIMITER", "namespace_id": "2901", "simple": { "limit": 20, "period": 60 } },
+      ],
+      "secrets": {
+        "required": [
+          "SESSION_EPOCH",
+          "USER_ID_KEY",
+          "OAUTH_STATE_KEY",
+          "GITHUB_CLIENT_ID",
+          "GITHUB_CLIENT_SECRET",
+        ],
+      },
+    },
+    // consort-coordinator-demo: a commit promoted by hand from staging.
+    "demo": {
+      "workers_dev": true,
+      "durable_objects": {
+        "bindings": [
+          { "name": "PROJECT_COORDINATOR", "class_name": "ProjectCoordinator" },
+          { "name": "DIRECTORY", "class_name": "Directory" },
+        ],
+      },
+      "ratelimits": [
+        { "name": "AUTH_RATE_LIMITER", "namespace_id": "3901", "simple": { "limit": 20, "period": 60 } },
+      ],
+      "secrets": {
+        "required": [
+          "SESSION_EPOCH",
+          "USER_ID_KEY",
+          "OAUTH_STATE_KEY",
+          "GITHUB_CLIENT_ID",
+          "GITHUB_CLIENT_SECRET",
+        ],
+      },
+    },
+  },
 }
