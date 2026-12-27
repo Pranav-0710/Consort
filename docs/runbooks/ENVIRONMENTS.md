@@ -73,7 +73,7 @@ Do this for staging first, then repeat it for demo. Keep every value in the team
 
 - **Staging** needs nothing: merge to `main`. If `main` moves on before a commit's CI ends, that commit is skipped and the newer one deploys.
 - **Demo:** in Actions, run "Deploy demo" from `main` with the full SHA of a commit that reached staging. The workflow refuses any other commit, then waits for the reviewer.
-- **Neither goes back to an older commit.** Before uploading, the workflow reads the commit the environment runs and refuses to deploy one that doesn't include it.
+- **Neither goes back to an older commit.** Before uploading, the workflow reads the commit the environment runs and refuses to deploy one that doesn't include it, or one with fewer storage migrations.
 
 After uploading, the workflow asks the environment for its version and its web page, and sends sign-in a made-up session. It passes only if the version is the commit just deployed, the page loads and the session is refused with 401. That takes the Worker, its secrets and the Directory's storage all working. It does not test a real GitHub sign-in: sign in once by hand after the first deploy.
 
@@ -93,13 +93,14 @@ Cloudflare's own invocation logs are turned off on purpose, because they record 
 |---|---|
 | A required secret is missing | Set it (setup, step 3) and re-run the job. Nothing was uploaded. |
 | "does not come after it" | The environment already runs a newer commit. Nothing was uploaded. Fix forward, as below. |
-| "Can't tell which version" | `/version.txt` didn't answer with a commit. Nothing was uploaded. Open it in a browser, and re-run the job once it answers. |
+| "Can't tell which version" | `/version.txt` didn't answer with a commit. Nothing was uploaded. Open it in a browser, and re-run the job once it answers. If it shows a web page, someone deployed by hand without that file: check out the commit they deployed, build it, write its full SHA to `apps/web/dist/site/version.txt`, and deploy it by hand once more, with `npx wrangler deploy --env staging --var WEB_ORIGIN:<origin>` from `apps/coordinator`. |
+| "storage migrations" | The commit removes a migration that the environment has already run, or `migrations.ts` could not be read. Nothing was uploaded. Put the migration back and fix forward, as below. |
 | The new version never shows | The upload worked but the old version still answers. Check what is live with `npx wrangler deployments status --env staging`, then re-run the job. |
 | Sign-in answers 503 | A secret is malformed (a key under 32 characters, an epoch that isn't a positive whole number), or the Directory could not start. The Worker's logs show which. |
 | Sign-in answers 200, or the page isn't 200 | The routing in `wrangler.jsonc` is wrong. |
 | "Deploy log scan" fails | Treat it as an exposure: follow [SECRET_EXPOSURE.md](SECRET_EXPOSURE.md), rotate first, then delete that run's logs. |
 
-**To undo a bad change, revert it on `main`** and let staging deploy the revert. **If the change added a storage migration, don't revert it: fix it with a new commit.** Storage that has been migrated can't be opened by code without that migration, so a revert would make every migrated project unavailable. Don't use `wrangler rollback`: an old version brings back its old secrets, session epoch included, and may not read storage that a newer version has migrated.
+**To undo a bad change, revert it on `main`** and let staging deploy the revert. **If the change added a storage migration, don't revert it: fix it with a new commit.** Storage that has been migrated can't be opened by code without that migration, so a revert would make every migrated project unavailable. The workflow refuses such a revert. Don't use `wrangler rollback`: an old version brings back its old secrets, session epoch included, and may not read storage that a newer version has migrated.
 
 [do-pricing]: https://developers.cloudflare.com/durable-objects/platform/pricing/
 [do-limits]: https://developers.cloudflare.com/durable-objects/platform/limits/
