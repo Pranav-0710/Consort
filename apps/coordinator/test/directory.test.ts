@@ -14,7 +14,7 @@ import { DIRECTORY_MIGRATIONS, DIRECTORY_VERSION } from '../src/directory/schema
 
 import { clock, CONFIG, directory, T0 } from './support/directory.js';
 import { PROJECT } from './support/harness.js';
-import { memoryStorage, snapshot } from './support/sqlite.js';
+import { memoryStorage, snapshot, type TestStorage } from './support/sqlite.js';
 
 const DAY = 24 * 60 * 60 * 1000;
 
@@ -249,6 +249,104 @@ describe('OAuth state', () => {
     core.sweep();
     expect(snapshot(storage.db)['consumed_oauth_states']).toBe(0);
     expect(alarms.at(-1)).toBeNull();
+  });
+});
+
+describe('the alarm', () => {
+  const HOUR = 60 * 60 * 1000;
+  const LATER = T0 + 9 * HOUR;
+
+  /** Stores one piece of pending work of each kind, which the alarm must run for at `at`. */
+  const PENDING: Record<string, (storage: TestStorage, at: number) => void> = {
+    'a used OAuth state expiring': ({ sql }, at) => {
+      sql.exec('INSERT INTO consumed_oauth_states (state_hash, expires_at) VALUES (?, ?)', 'state', at);
+    },
+    'a session with sockets expiring': ({ sql }, at) => {
+      sql.exec(
+        `INSERT INTO users (user_id, github_id, login, state, created_at, updated_at)
+         VALUES ('usr_a', 1001, 'alice', 'active', ?, ?)`,
+        T0,
+        T0,
+      );
+      sql.exec(
+        `INSERT INTO sessions (session_hash, session_id, user_id, epoch, created_at, expires_at)
+         VALUES ('hash', 'ses_a', 'usr_a', 1, ?, ?)`,
+        T0,
+        at,
+      );
+      sql.exec(
+        `INSERT INTO session_projects (session_id, project_id, created_at) VALUES ('ses_a', 'prj_a', ?)`,
+        T0,
+      );
+    },
+    'a socket closure to deliver': ({ sql }, at) => {
+      sql.exec(
+        `INSERT INTO socket_closes (session_id, project_id, expires_at, next_attempt_at, created_at)
+         VALUES ('ses_b', 'prj_b', ?, ?, ?)`,
+        LATER,
+        at,
+        T0,
+      );
+    },
+    'an epoch closure to deliver': ({ sql }, at) => {
+      sql.exec(
+        `INSERT INTO project_epoch_closes (project_id, epoch, expires_at, next_attempt_at, created_at)
+         VALUES ('prj_c', 2, ?, ?, ?)`,
+        LATER,
+        at,
+        T0,
+      );
+    },
+    'an epoch raise to walk': ({ sql }, at) => {
+      sql.exec('INSERT INTO epoch_closes (epoch, raised_at) VALUES (2, ?)', at);
+    },
+    'a project creation to finish': ({ sql }, at) => {
+      sql.exec(
+        `INSERT INTO projects
+           (project_id, state, request_key, request_id, content_hash, created_at, updated_at, next_finish_at)
+         VALUES ('prj_d', 'creating', 'key', 'req_a', 'hash', ?, ?, ?)`,
+        T0,
+        T0,
+        at,
+      );
+    },
+  };
+  const kinds = Object.keys(PENDING);
+
+  /** When a Directory starting on `storage` sets its alarm. */
+  const alarmOnStart = (storage: TestStorage) => {
+    const { core, alarms } = directory({ storage });
+    expect(core.state.status).toBe('ready');
+    return alarms.at(-1);
+  };
+
+  it.each(kinds)('is set by %s alone', (kind) => {
+    const { storage } = directory();
+    PENDING[kind]!(storage, T0 + HOUR);
+    expect(alarmOnStart(storage)).toBe(T0 + HOUR);
+  });
+
+  it.each(kinds)('is set for %s when that is the earliest of all six', (kind) => {
+    const { storage } = directory();
+    for (const [i, other] of kinds.entries()) {
+      PENDING[other]!(storage, other === kind ? T0 + HOUR : T0 + (i + 2) * HOUR);
+    }
+    expect(alarmOnStart(storage)).toBe(T0 + HOUR);
+  });
+
+  it.each(['socket_closes', 'project_epoch_closes'])(
+    'is set for when a closure in %s stops mattering, if that is before its next attempt',
+    (table) => {
+      const { storage } = directory();
+      const kind = table === 'socket_closes' ? 'a socket closure to deliver' : 'an epoch closure to deliver';
+      PENDING[kind]!(storage, LATER + HOUR);
+      expect(alarmOnStart(storage)).toBe(LATER);
+    },
+  );
+
+  it('is cleared when nothing is pending', () => {
+    const { storage } = directory();
+    expect(alarmOnStart(storage)).toBeNull();
   });
 });
 

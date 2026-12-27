@@ -6,7 +6,16 @@ import type { DataSource } from '../data/source';
 import { ROUTES } from './routes';
 
 /**
- * The shell: skip link, main navigation and one <main> landmark. After an in-app navigation,
+ * Which build this is (#18). The deploy workflows set VITE_DEPLOYMENT_ID to the full commit SHA; its
+ * first 12 characters are also the deployed Worker version's tag. Any other build says it is local.
+ */
+function versionLabel(): string {
+  const id: unknown = import.meta.env['VITE_DEPLOYMENT_ID'];
+  return typeof id === 'string' && /^[0-9a-f]{40}$/.test(id) ? `Version ${id.slice(0, 12)}` : 'Local build';
+}
+
+/**
+ * The shell: skip link, main navigation, one <main> landmark and a footer with the version. After an in-app navigation,
  * focus moves to <main> so keyboard and screen reader users land on the new screen.
  */
 export function Layout({ sourceKind }: { sourceKind: DataSource['kind'] }) {
@@ -53,6 +62,7 @@ export function Layout({ sourceKind }: { sourceKind: DataSource['kind'] }) {
           <Outlet />
         </ScreenErrorBoundary>
       </main>
+      <footer className="app-footer">{versionLabel()}</footer>
     </div>
   );
 }
