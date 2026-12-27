@@ -48,7 +48,7 @@ const envelopeFields = {
   expected_versions: ExpectedVersionsSchema,
 };
 
-/** Envelope for people (web session) and evidence collectors. No agent block is allowed. */
+/** Envelope for people, evidence collectors and an adapter acting for itself. No agent block is allowed. */
 export const HumanEnvelopeSchema = z.strictObject(envelopeFields);
 
 /** Envelope for agent runs. The identity-chain block is mandatory. */

@@ -7,8 +7,12 @@ import { z } from 'zod';
 
 import { idSchema } from './ids.js';
 
-/** Kinds of credential that can send commands. */
-export const PRINCIPAL_KINDS = ['human', 'agent_run', 'evidence_collector'] as const;
+/**
+ * Kinds of principal that can send commands. An `adapter` is a paired credential acting for
+ * itself: it opens its connection and registers runs. Everything else it sends is sent as one of
+ * those runs, an `agent_run`.
+ */
+export const PRINCIPAL_KINDS = ['human', 'adapter', 'agent_run', 'evidence_collector'] as const;
 export type PrincipalKind = (typeof PRINCIPAL_KINDS)[number];
 
 /** Project roles, lowest first. Ownership of a package or contract is separate from role. */
@@ -30,6 +34,15 @@ export const AgentIdentitySchema = z.strictObject({
   checkout_id: idSchema('checkout'),
 });
 export type AgentIdentity = z.infer<typeof AgentIdentitySchema>;
+
+/**
+ * Headers a paired adapter sends to act as one of its runs: which run, and the connection
+ * generation it holds. They only name a run. The coordinator checks that the run belongs to the
+ * credential, is still active, and that the generation is the current one. Without them the
+ * adapter acts for itself.
+ */
+export const RUN_HEADER = 'x-consort-run';
+export const CONNECTION_GENERATION_HEADER = 'x-consort-connection-generation';
 
 /**
  * Envelope fields the coordinator derives itself. A command that supplies one is rejected with

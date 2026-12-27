@@ -306,7 +306,7 @@ describe('the transactional mutation path', () => {
     );
     expect(core.applyCommand(aliceAgent, answer(epoch, 1, { agent: true }))).toMatchObject({
       ok: false,
-      error: { code: 'not_authorized' },
+      error: { code: 'scope_violation' },
     });
     authority.set(aliceAgent, member('contributor', { scope: [PACKAGE], run_id: RUN }));
     expect(core.applyCommand(aliceAgent, answer(epoch, 1, { agent: true }))).toMatchObject({ ok: true });

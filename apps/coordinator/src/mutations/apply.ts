@@ -107,6 +107,8 @@ export const RECORD_TYPE_OF_KIND: Partial<Record<IdKind, RecordType>> = {
   evidence: 'evidence',
   // Each inbox item has a delivery record, created when it is queued (src/outbox).
   inbox_item: 'delivery',
+  connection: 'connection',
+  checkout: 'checkout',
   invitation: 'invitation',
   pairing: 'pairing',
   credential: 'credential',
@@ -265,7 +267,7 @@ function run(
   //    so a handler can change a record more than once and describe each step.
   const origin = {
     actor: actorFor(principal, runId),
-    source: sourceFor(principal.kind),
+    source: handler.source ?? sourceFor(principal.kind),
     request_id: envelope.request_id,
     now,
   };
@@ -335,8 +337,9 @@ function run(
 
 /**
  * An agent's identity block must match its credential's connection, and its run must be the
- * one the authority port verified for that connection (#24 provides the real check). Without a
- * verified run nothing is written, so an unverified run ID never reaches the event log.
+ * one the authority port verified for that connection (src/runs/store.ts). Without a verified run
+ * nothing is written, so an unverified run ID never reaches the event log. The port has already
+ * checked the principal's generation, and the block's context generation and checkout.
  */
 function checkIdentity(
   principal: Principal,
@@ -349,6 +352,10 @@ function checkIdentity(
   if (agent.connection_id !== principal.connection_id) reject('identity_mismatch', 'agent.connection_id');
   if (authority.run_id === undefined || authority.run_id !== agent.run_id) {
     reject('identity_mismatch', 'agent.run_id');
+  }
+  if (agent.connection_generation !== principal.connection_generation) {
+    const older = agent.connection_generation < principal.connection_generation;
+    reject(older ? 'connection_fenced' : 'identity_mismatch', 'agent.connection_generation');
   }
   return authority.run_id;
 }
@@ -432,7 +439,7 @@ function checkScope(
   if (touched.length === 0) reject('not_authorized', 'payload');
   for (const id of touched) {
     if (allowed === undefined || (allowed !== 'project' && !allowed.has(id)))
-      reject('not_authorized', 'payload');
+      reject('scope_violation', 'payload');
   }
 }
 

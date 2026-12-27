@@ -1,5 +1,6 @@
 // Synthetic, valid examples of every command. IDs and SHAs are made up.
 import {
+  CAPABILITY_FLAGS,
   CATALOGUE,
   formatId,
   PROTOCOL_VERSION,
@@ -13,6 +14,13 @@ export const id = (kind: IdKind, n = 1): string => formatId(kind, `test${String(
 
 const SHA = 'a'.repeat(40);
 const artifact = { repository: 'example/shop', commit: SHA };
+const checkout = {
+  repository: 'example/shop',
+  worktree: 'shop-backend',
+  branch: 'feat/retries',
+  commit: SHA,
+  dirty: true,
+};
 const observation = {
   criterion_id: 'AC1',
   agreement_version: 3,
@@ -90,13 +98,21 @@ export const EXAMPLE_PAYLOADS: { readonly [T in CommandType]: Record<string, unk
     observation: 'context_supplied',
     checkpoint: 'UserPromptSubmit',
   },
-  'run.update_checkout': {
-    repository: 'example/shop',
-    worktree: 'shop-backend',
-    branch: 'feat/retries',
-    commit: SHA,
-    dirty: true,
+  'connection.open': {
+    client: { name: 'claude-code', version: '2.3.0' },
+    adapter_version: '0.1.0',
+    session_origin: 'developer_session',
+    capabilities: Object.fromEntries(
+      CAPABILITY_FLAGS.map((flag) => [flag, { state: 'disabled', reason: 'Not tested yet.' }]),
+    ),
   },
+  'run.register': {
+    connection_id: id('connection'),
+    connection_generation: 2,
+    package_id: id('package'),
+    checkout,
+  },
+  'run.update_checkout': checkout,
   'run.detach': { run_id: id('run'), reason: 'Session closed.' },
   'report.ingest_historical': {
     original_run_id: id('run', 2),

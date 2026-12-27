@@ -20,7 +20,9 @@ export const RECORD_TYPES = [
   'reconciliation',
   'question',
   'message',
+  'connection',
   'run',
+  'checkout',
   'plan',
   'acknowledgement',
   'delivery',
@@ -35,6 +37,11 @@ export type RecordType = (typeof RECORD_TYPES)[number];
 /** Who the coordinator attributes the change to. Set by the server from the credential. */
 export const EventActorSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('human'), user_id: idSchema('user') }),
+  z.strictObject({
+    kind: z.literal('adapter'),
+    credential_id: idSchema('credential'),
+    user_id: idSchema('user'),
+  }),
   z.strictObject({ kind: z.literal('agent_run'), run_id: idSchema('run'), user_id: idSchema('user') }),
   z.strictObject({ kind: z.literal('evidence_collector'), collector_id: idSchema('collector') }),
   z.strictObject({ kind: z.literal('system') }),

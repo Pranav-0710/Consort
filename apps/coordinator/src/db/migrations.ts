@@ -352,6 +352,70 @@ export const MIGRATIONS: readonly Migration[] = [
       'CREATE INDEX credentials_by_user ON credentials (user_id, state)',
     ],
   },
+  {
+    version: 9,
+    name: 'runs',
+    statements: [
+      // Each adapter credential has one connection (#24). `generation` rises with every
+      // `connection.open`, and an older generation can no longer act (rule H07). Everything the
+      // adapter reported about itself is stored as reported; `capabilities` is JSON.
+      // `last_seen_at` is the last request or frame from the current generation.
+      `CREATE TABLE connections (
+        connection_id TEXT PRIMARY KEY,
+        credential_id TEXT NOT NULL UNIQUE REFERENCES credentials (credential_id),
+        generation INTEGER NOT NULL CHECK (generation >= 1),
+        client_name TEXT NOT NULL,
+        client_version TEXT NOT NULL,
+        adapter_version TEXT NOT NULL,
+        protocol_major INTEGER NOT NULL,
+        protocol_minor INTEGER NOT NULL,
+        session_origin TEXT NOT NULL,
+        capabilities TEXT NOT NULL,
+        opened_at TEXT NOT NULL,
+        last_seen_at TEXT NOT NULL
+      )`,
+      // One execution attempt each, bound for good to a credential, its person and one package.
+      // A row is never deleted: a run that ends keeps its history. `checkout_id` is the current
+      // checkout. `context_generation` is 0 until the first context.begin (#25).
+      // `changed_since_ack` is set when the branch or worktree changes; the next acknowledgement
+      // clears it (#25). `client_session` is the client's own session ID, as observed.
+      `CREATE TABLE runs (
+        run_id TEXT PRIMARY KEY,
+        credential_id TEXT NOT NULL REFERENCES credentials (credential_id),
+        user_id TEXT NOT NULL,
+        package_id TEXT NOT NULL,
+        checkout_id TEXT NOT NULL,
+        context_generation INTEGER NOT NULL DEFAULT 0 CHECK (context_generation >= 0),
+        changed_since_ack INTEGER NOT NULL DEFAULT 0 CHECK (changed_since_ack IN (0, 1)),
+        client_session TEXT,
+        state TEXT NOT NULL CHECK (state IN ('active', 'detached', 'replaced')),
+        registered_at TEXT NOT NULL,
+        ended_at TEXT,
+        ended_reason TEXT,
+        replaced_by TEXT
+      )`,
+      // A package has at most one active run: registering another replaces it.
+      "CREATE UNIQUE INDEX runs_active_by_package ON runs (package_id) WHERE state = 'active'",
+      'CREATE INDEX runs_by_credential ON runs (credential_id, state)',
+      // Checkouts as the adapter reported them. A new branch or worktree is a new row, so what an
+      // earlier acknowledgement was based on stays readable.
+      `CREATE TABLE checkouts (
+        checkout_id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL,
+        repository TEXT NOT NULL,
+        worktree TEXT NOT NULL,
+        branch TEXT NOT NULL,
+        commit_sha TEXT NOT NULL,
+        dirty INTEGER NOT NULL CHECK (dirty IN (0, 1)),
+        recorded_at TEXT NOT NULL,
+        reported_at TEXT NOT NULL
+      )`,
+      'CREATE INDEX checkouts_by_run ON checkouts (run_id)',
+      // Counted a generation per run each time a socket opened (#13). The connection's own
+      // generation replaces it.
+      'DROP TABLE run_connections',
+    ],
+  },
 ];
 
 export type MigrationState =

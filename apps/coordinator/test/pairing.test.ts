@@ -25,7 +25,7 @@ import type { Principal } from '../src/mutations/principal.js';
 import { handleRequest } from '../src/worker/router.js';
 
 import { WORKER } from './support/directory.js';
-import { commandText, requestId } from './support/harness.js';
+import { aliceAgent, commandText, requestId } from './support/harness.js';
 import { ANA, BEN, CAL, projectId, world, type Human, type Project } from './support/projects.js';
 
 const A = projectId(1);
@@ -450,7 +450,7 @@ describe('confirming and denying', () => {
       ok: false,
       error: { code: 'not_authorized', field: 'type' },
     });
-    const agent: Principal = { kind: 'agent_run', user_id: BEN.user_id, connection_id: 'conn_benBBBBBBB01' };
+    const agent: Principal = { ...aliceAgent, user_id: BEN.user_id };
     expect(decide(p, agent, 'pairing.confirm', payload, { record_version: 1 }, true)).toMatchObject({
       ok: false,
       error: { code: 'principal_not_allowed' },
@@ -725,8 +725,9 @@ describe('using a paired credential', () => {
         { authorization: `Bearer ${issued.credential}` },
       );
     };
-    // run.register arrives with #24; until then it is not a command at all, and still refused.
-    expect((await send('run.register', { package_id: backend })).body.error?.code).toBe('unknown_command');
+    expect((await send('run.register', { package_id: backend })).body.error?.code).toBe(
+      'principal_not_allowed',
+    );
     // The two commands the catalogue opens to collectors are refused until #54 enables them.
     const open = COMMAND_TYPES.filter((type) => CATALOGUE[type].principals.includes('evidence_collector'));
     expect(open.sort()).toEqual(['evidence.submit_collected', 'handoff.record_retrieval']);
@@ -747,15 +748,6 @@ describe('using a paired credential', () => {
       expect(response.body.error?.code, type).toBe('principal_not_allowed');
     }
     expect(eventsOf(p)).toHaveLength(before);
-  });
-
-  it('an adapter credential authenticates nothing until run binding exists (#24)', async () => {
-    const { w, p, backend } = setup();
-    const { issued } = await paired(w, p, backend, 'adapter');
-    const response = await w.http(null, 'POST', `/v1/projects/${A}/command-windows`, undefined, {
-      authorization: `Bearer ${issued.credential}`,
-    });
-    expect(response.status).toBe(401);
   });
 
   it('a credential works only in its own project and never from a browser', async () => {

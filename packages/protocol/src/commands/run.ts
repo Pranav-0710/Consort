@@ -8,10 +8,9 @@ import { LIMITS } from '../limits.js';
 import {
   bodyText,
   boundedList,
-  commitSha,
   contractVersions,
   reasonText,
-  repositoryRef,
+  reportedCheckout,
   shortText,
   stableKey,
   versionNumber,
@@ -67,15 +66,15 @@ export const runPayloads = {
     }),
   ]),
 
-  /** Placeholder for #24: a branch, worktree or repository change needs a new checkout record. */
-  'run.update_checkout': z.strictObject({
-    repository: repositoryRef,
-    worktree: shortText,
-    branch: shortText,
-    commit: commitSha,
-    dirty: z.boolean(),
-  }),
+  /**
+   * What the run's checkout looks like now (#24). A different branch or worktree gets a new
+   * checkout record and marks the run `changed_since_ack`; a new commit or dirty flag updates the
+   * current record. Name the run's current checkout in the `agent` block, or an earlier one of
+   * its own when retrying.
+   */
+  'run.update_checkout': reportedCheckout,
 
+  /** Stops future delivery to the run and keeps its history. It does not stop the agent (#24). */
   'run.detach': z.strictObject({
     run_id: idSchema('run'),
     reason: reasonText,

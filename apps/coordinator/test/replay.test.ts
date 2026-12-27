@@ -48,6 +48,8 @@ const blairAgent: Principal = {
   kind: 'agent_run',
   user_id: BLAIR,
   connection_id: formatId('connection', 'connBBBBBB02'),
+  connection_generation: 1,
+  run_id: OTHER_RUN,
 };
 
 const person = (policy = 1): Authority => ({ role: 'contributor', membership_policy_version: policy });
@@ -584,7 +586,7 @@ describe('closing subscriptions', () => {
     const tab2 = w.subscribe(alice, undefined, 'session-2');
     const adapter = w.subscribe(aliceAgent, undefined, 'device-1');
     expect(adapter.tags).toEqual([
-      `principal:agent_run:${ALICE}:${(aliceAgent as { connection_id: string }).connection_id}`,
+      `principal:agent_run:${ALICE}:${aliceAgent.connection_id}:${RUN}`,
       'credential:device-1',
       'generation:1',
       `run:${RUN}`,
@@ -629,10 +631,10 @@ describe('adapter subscriptions', () => {
     // The client reconnects with the cursor of what it stored: that is its acknowledgement.
     const again = w.subscribe(aliceAgent, stored!.cursor);
     expect(again.items().map((f) => [f.seq, f.item.item_id])).toEqual([[2, lost!.item.item_id]]);
-    expect(again.frames[0]).toMatchObject({ kind: 'hello', connection_generation: 2 });
+    expect(again.frames[0]).toMatchObject({ kind: 'hello', connection_generation: 1 });
   });
 
-  it("a run's new connection fences the older one", () => {
+  it("a run's new socket fences the older one", () => {
     const w = world();
     const old = w.subscribe(aliceAgent);
     const { cursor } = w.snap(aliceAgent);

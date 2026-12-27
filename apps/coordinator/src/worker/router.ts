@@ -4,10 +4,12 @@
 // The principal comes only from `authenticate`. Headers such as `X-Consort-Principal` and any
 // actor fields in the body are never read as identity: the body's are rejected by validation,
 // and headers are simply not consulted. Browsers authenticate with the session cookie (#19,
-// auth/authenticator.ts); adapters will authenticate with credentials from pairing (#21).
+// auth/authenticator.ts), and devices with a credential from pairing (#21, auth/credentials.ts).
+// An adapter's headers say which of its own runs it acts as (#24), which the object checks.
 import {
   isId,
   protocolError,
+  type Connections,
   type Overview,
   type PairingReview,
   type PollPairingResponse,
@@ -35,6 +37,7 @@ import type { Replay, Snapshot } from '../replay/replay.js';
 import type { SocketIdentity } from '../ws/sockets.js';
 
 import { errorResponse, getReceipt, postCommand, postCommandWindow } from './routes/commands.js';
+import { getConnections } from './routes/connections.js';
 import { getEvents } from './routes/events.js';
 import { postInvitationAccept, postInvitationPreview } from './routes/invitations.js';
 import { postPairingPoll, postPairingReview, postPairingStart } from './routes/pairings.js';
@@ -53,6 +56,7 @@ export interface CoordinatorStub {
   summary(principal: Principal): Promise<ReadResult<ProjectSummaryValue>>;
   room(principal: Principal, featureId: string): Promise<ReadResult<RoomView>>;
   overview(principal: Principal): Promise<ReadResult<Overview>>;
+  connections(principal: Principal): Promise<ReadResult<Connections>>;
   startPairing(input: unknown, clientHash: string): Promise<ReadResult<StartPairingResponse>>;
   reviewPairing(principal: Principal, userCodeHash: string): Promise<ReadResult<PairingReview>>;
   pollPairing(deviceCodeHash: string): Promise<ReadResult<PollPairingResponse>>;
@@ -112,7 +116,7 @@ export interface RouterDeps {
 }
 
 const PROJECT_ROUTE =
-  /^\/v1\/projects\/([^/]+)\/(commands|command-windows|events|snapshot|ws|invitations|rooms|overview|pairings)(?:\/([^/]+))?$/;
+  /^\/v1\/projects\/([^/]+)\/(commands|command-windows|events|snapshot|ws|invitations|rooms|overview|connections|pairings)(?:\/([^/]+))?$/;
 
 /** Routes outside any one project, and the one method each accepts. */
 const TOP_ROUTES: Readonly<Record<string, { kind: 'create' | 'list'; method: string }>> = {
@@ -130,6 +134,7 @@ type Route =
   | { readonly kind: 'invitation'; readonly action: 'preview' | 'accept' }
   | { readonly kind: 'room'; readonly featureId: string }
   | { readonly kind: 'overview' }
+  | { readonly kind: 'connections' }
   | { readonly kind: 'pairing'; readonly action: 'start' | 'poll' | 'review' };
 
 /** Routes a device without a credential calls: rate-limited instead of authenticated (#21). */
@@ -151,6 +156,7 @@ function route(name: string, rest: string | undefined): { route: Route; method: 
     return { route: { kind: 'room', featureId: rest }, method: 'GET' };
   }
   if (name === 'overview' && rest === undefined) return { route: { kind: 'overview' }, method: 'GET' };
+  if (name === 'connections' && rest === undefined) return { route: { kind: 'connections' }, method: 'GET' };
   if (name === 'pairings' && (rest === undefined || rest === 'poll' || rest === 'review')) {
     return { route: { kind: 'pairing', action: rest ?? 'start' }, method: 'POST' };
   }
@@ -218,6 +224,8 @@ export async function handleRequest(request: Request, deps: RouterDeps): Promise
       return getRoom(stub, principal, found.route.featureId);
     case 'overview':
       return getOverview(stub, principal);
+    case 'connections':
+      return getConnections(stub, principal);
     case 'pairing':
       return postPairingReview(request, stub, principal);
     case 'invitation':

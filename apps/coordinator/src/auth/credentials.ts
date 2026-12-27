@@ -6,10 +6,17 @@
 // is simply unknown there (stress E01).
 //
 // Credentials are for devices, not browsers: a request that carries one and an `Origin` header
-// is refused. An adapter credential authenticates nothing yet: it acts only through a run that
-// connection.open and run.register (#24) bind, so until then it is answered `unauthenticated`.
-// An evidence collector acts as itself, bound to the person who confirmed it and to no run.
-import { PAIRED_CREDENTIAL, protocolError } from '@consort/protocol';
+// is refused. An adapter acts for itself, or as one of its runs when it names one in the run and
+// connection-generation headers (#24). The headers grant nothing: the object checks the run and
+// generation against the credential on every request. An evidence collector acts as itself, bound
+// to the person who confirmed it and to no run.
+import {
+  CONNECTION_GENERATION_HEADER,
+  isId,
+  PAIRED_CREDENTIAL,
+  protocolError,
+  RUN_HEADER,
+} from '@consort/protocol';
 
 import type { Logger } from '../log/log.js';
 import type { CoordinatorStub, RouterDeps } from '../worker/router.js';
@@ -17,6 +24,7 @@ import type { CoordinatorStub, RouterDeps } from '../worker/router.js';
 import { sha256Hex } from './crypto.js';
 
 const BEARER = /^Bearer (\S+)$/;
+const GENERATION = /^[1-9][0-9]{0,14}$/;
 
 type Authenticate = RouterDeps['authenticate'];
 
@@ -48,7 +56,34 @@ export function credentialAuthenticator(deps: {
       return { refused: protocolError('project_unavailable') };
     }
     if (!result.ok) return null;
-    if (result.value.kind !== 'evidence_collector') return null;
-    return { kind: 'evidence_collector', collector_id: result.value.credential_id };
+    const { kind, credential_id, user_id, connection_id } = result.value;
+    if (kind === 'evidence_collector') return { kind, collector_id: credential_id };
+    const run_id = request.headers.get(RUN_HEADER);
+    const generation = request.headers.get(CONNECTION_GENERATION_HEADER);
+    if (run_id === null && generation === null) return { kind, credential_id, user_id };
+    if (!isId('run', run_id)) {
+      return { refused: protocolError('identity_mismatch', { field: RUN_HEADER }) };
+    }
+    if (connection_id === null || generation === null || !GENERATION.test(generation)) {
+      return { refused: protocolError('identity_mismatch', { field: CONNECTION_GENERATION_HEADER }) };
+    }
+    return {
+      kind: 'agent_run',
+      user_id,
+      connection_id,
+      connection_generation: Number(generation),
+      run_id,
+    };
   };
+}
+
+/**
+ * What a socket remembers about how it signed in: a run's connection, which stands for its
+ * credential one to one, or a person's session from `person`.
+ */
+export function socketCredential(person: NonNullable<RouterDeps['credentialOf']>): typeof person {
+  return (request, principal) =>
+    principal.kind === 'agent_run'
+      ? Promise.resolve({ credential: principal.connection_id })
+      : person(request, principal);
 }

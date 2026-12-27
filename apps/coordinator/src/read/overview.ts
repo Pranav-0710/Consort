@@ -1,6 +1,6 @@
 // The project overview (#23): every feature room with its goal, owners, participating runs,
 // last meaningful report and unresolved work, built from stored records at read time. Fields
-// whose records later issues add (runs #24, reports #25 and #33, questions #34, change requests
+// whose records later issues add (reports #25 and #33, questions #34, change requests
 // #43, reconciliation #44) are empty or zero until then, because nothing of theirs is stored.
 import type { Overview, RoomSummary } from '@consort/protocol';
 
@@ -24,7 +24,14 @@ export function overview(sql: SqlPort, projectId: string): Overview {
       title: row.title,
       owner_id: row.owner_user_id,
     })),
-    participating_run_ids: [],
+    participating_run_ids: sql
+      .exec<{ run_id: string }>(
+        `SELECT r.run_id FROM runs r JOIN packages p ON p.package_id = r.package_id
+         WHERE p.feature_id = ? AND r.state = 'active' ORDER BY r.registered_at, r.run_id`,
+        feature.feature_id,
+      )
+      .toArray()
+      .map((run) => run.run_id),
     last_report_at: null,
     unresolved: { questions: 0, change_requests: 0, reconciliations: 0 },
   }));

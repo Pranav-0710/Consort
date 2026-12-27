@@ -1,27 +1,41 @@
 // The registry the deployed coordinator uses: current membership as the authority for people
-// (#20), paired credentials for evidence collectors (#21), and the handlers of every issue that
-// owns a record type. A command with no handler yet is refused. Agent runs stay refused until
-// run binding (#24) gives them a verified run.
+// (#20), paired credentials for evidence collectors (#21), adapters and their runs (#24), and the
+// handlers of every issue that owns a record type. A command with no handler yet is refused.
+import { CHECKOUT_HANDLERS } from '../commands/checkouts.js';
+import { CONNECTION_HANDLERS } from '../commands/connections.js';
 import { MEMBERSHIP_HANDLERS } from '../commands/membership.js';
 import { PAIRING_HANDLERS } from '../commands/pairing.js';
 import { ROOM_HANDLERS } from '../commands/rooms.js';
+import { RUN_HANDLERS } from '../commands/runs.js';
 import { MEMBERSHIP_AUTHORITY } from '../membership/store.js';
 import { collectorStanding } from '../pairing/store.js';
+import { adapterStanding, runStanding } from '../runs/store.js';
 
 import { createRegistry, type AnyHandler, type AuthorityPort } from './registry.js';
 
 /** Current standing for every kind of principal, read inside the transaction (rule H01). */
 export const PROJECT_AUTHORITY: AuthorityPort = {
-  resolve: (sql, principal, command) =>
-    principal.kind === 'evidence_collector'
-      ? collectorStanding(sql, principal, command)
-      : MEMBERSHIP_AUTHORITY.resolve(sql, principal, command),
+  resolve: (sql, principal, command) => {
+    switch (principal.kind) {
+      case 'human':
+        return MEMBERSHIP_AUTHORITY.resolve(sql, principal, command);
+      case 'adapter':
+        return adapterStanding(sql, principal);
+      case 'agent_run':
+        return runStanding(sql, principal, command);
+      case 'evidence_collector':
+        return collectorStanding(sql, principal, command);
+    }
+  },
 };
 
 export const PRODUCTION_HANDLERS: readonly AnyHandler[] = [
   ...MEMBERSHIP_HANDLERS,
   ...ROOM_HANDLERS,
   ...PAIRING_HANDLERS,
+  ...CONNECTION_HANDLERS,
+  ...RUN_HANDLERS,
+  ...CHECKOUT_HANDLERS,
 ];
 
 export const PRODUCTION_REGISTRY = createRegistry({

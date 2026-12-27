@@ -116,7 +116,8 @@ export function roomView(sql: SqlPort, featureId: string, membershipVersion: num
     owner_id: row.owner_user_id,
     owner_version: row.owner_version,
     agreement: currentAgreement(sql, row.agreement_id),
-    // Runs are registered by #24; until then no package has one.
+    // #25 assembles a run's status from its separate facts. The package's active run is in the
+    // overview and the connections list until then.
     runs: [],
   }));
   return {

@@ -13,7 +13,8 @@ import { idSchema } from './ids.js';
 const when = z.iso.datetime({ offset: true });
 const count = z.int().min(0).max(Number.MAX_SAFE_INTEGER);
 
-const connection = z.discriminatedUnion('state', [
+/** Whether a connection has been heard from lately. Silence is `disconnected`, never current. */
+export const ConnectionStatusSchema = z.discriminatedUnion('state', [
   z.strictObject({ state: z.literal('not_connected') }),
   z
     .strictObject({
@@ -62,12 +63,14 @@ const plan = z.discriminatedUnion('state', [
   z.strictObject({ state: z.literal('outdated'), plan_version: versionNumber }),
 ]);
 
+export type ConnectionStatus = z.infer<typeof ConnectionStatusSchema>;
+
 export const RunStatusSchema = z.strictObject({
   run_id: idSchema('run'),
   /** When the coordinator assembled this view. */
   as_of: when,
 
-  connection,
+  connection: ConnectionStatusSchema,
   transport: z.strictObject({
     state: z.enum(['synchronized', 'catching_up', 'gap', 'snapshot_required', 'unknown']),
     last_seq: versionNumber,

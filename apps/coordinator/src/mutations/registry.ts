@@ -13,6 +13,7 @@ import {
   type CommandPayload,
   type CommandType,
   type ErrorCode,
+  type EventRecord,
   type IdKind,
   type ProtocolError,
   type RecordType,
@@ -48,7 +49,7 @@ export type AuthorityResult =
 
 /**
  * Loads current membership or credential status. Membership (#20), credentials (#21) and run
- * bindings (#24) provide the real one; until then it is injected by tests only.
+ * bindings (#24) provide the real one (production.ts); tests inject their own.
  */
 export interface AuthorityPort {
   /** `command` is absent when the principal asks for a window or a receipt rather than a change. */
@@ -105,6 +106,11 @@ export interface HandlerResult {
 
 export interface HandlerDefinition<T extends CommandType> {
   readonly type: T;
+  /**
+   * Where the information comes from, when the principal's kind does not say: an adapter's
+   * mechanical observation sent as a run is not the agent's own report.
+   */
+  readonly source?: EventRecord['source'];
   /** The record `expected_versions.record_version` names. Required to accept that key. */
   target?(payload: CommandPayload<T>): string;
   /**

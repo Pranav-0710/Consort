@@ -13,6 +13,7 @@ import type { Principal } from '../mutations/principal.js';
 import { PRODUCTION_REGISTRY } from '../mutations/production.js';
 import type { AlarmPort } from '../outbox/ports.js';
 import type {
+  Connections,
   Overview,
   PairingReview,
   PollPairingResponse,
@@ -141,6 +142,11 @@ export class ProjectCoordinator extends DurableObject<ProjectEnv> {
   /** Every feature room in the project (#23). */
   overview(principal: Principal): ReadResult<Overview> {
     return this.#core.overview(principal);
+  }
+
+  /** Paired credentials, their adapters and active runs (#24). */
+  connections(principal: Principal): ReadResult<Connections> {
+    return this.#core.connections(principal);
   }
 
   /** What an invitation offers. The Worker passes the token's hash, never the token. */

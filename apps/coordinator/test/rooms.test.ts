@@ -15,7 +15,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { Principal } from '../src/mutations/principal.js';
 
-import { CONNECTION, commandText, requestId } from './support/harness.js';
+import { aliceAgent, commandText, requestId } from './support/harness.js';
 import { ANA, BEN, CAL, projectId, world, type Project } from './support/projects.js';
 
 const A = projectId(1);
@@ -366,7 +366,7 @@ describe('agreement revisions', () => {
 
   it('an agent credential calling agreement.revise gets principal_not_allowed', () => {
     const { p, featureId, packageId } = setup();
-    const agent: Principal = { kind: 'agent_run', user_id: BEN.user_id, connection_id: CONNECTION };
+    const agent: Principal = { ...aliceAgent, user_id: BEN.user_id };
     const versions = ownerVersions(room(p, BEN, featureId), packageId);
     expect(
       sendWith(p, agent, 'agreement.revise', { package_id: packageId, ...AGREEMENT }, versions, true),

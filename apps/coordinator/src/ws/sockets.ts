@@ -73,7 +73,7 @@ export interface Attachment extends SocketIdentity {
   readonly state: SocketState;
   /** The run an adapter's connection is bound to. Null for people. */
   readonly run_id: string | null;
-  /** The run's connection generation. 0 for people, whose tabs do not replace each other. */
+  /** The adapter's connection generation (#24). 0 for people, whose tabs do not replace each other. */
   readonly generation: number;
   /** Web only: the last event sent, and the last one acknowledged. */
   readonly position: number;

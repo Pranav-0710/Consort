@@ -46,9 +46,9 @@ export function activeAdmins(sql: SqlPort): number {
 }
 
 /**
- * Current standing, read inside every transaction (rule H01). Only people are members. Agents
- * and evidence collectors act through credentials, which pairing (#21) and run binding (#24)
- * add; until then they are refused.
+ * Current standing, read inside every transaction (rule H01). Only people are members. Adapters,
+ * their runs and evidence collectors act through credentials (mutations/production.ts), and are
+ * refused here.
  */
 export const MEMBERSHIP_AUTHORITY: AuthorityPort = {
   resolve(sql, principal) {

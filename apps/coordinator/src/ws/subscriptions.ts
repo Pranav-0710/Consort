@@ -110,7 +110,8 @@ export class Subscriptions {
 
   /**
    * Authorizes a new connection. The runtime then accepts the socket with these tags and this
-   * attachment. An adapter's new connection fences every older one of the same run (rule H07).
+   * attachment. A run has one socket: a new one closes the run's others, whether they hold an older
+   * connection generation or this one (rule H07).
    */
   open(identity: SocketIdentity): OpenResult {
     const opened = this.#view(identity.principal, (sql, view) => {
@@ -119,11 +120,13 @@ export class Subscriptions {
         throw new Rejection(protocolError('unauthenticated'));
       }
       const run_id = view.kind === 'adapter' ? view.principal.id : null;
-      return { ok: true as const, run_id, generation: run_id === null ? 0 : nextGeneration(sql, run_id) };
+      return { ok: true as const, run_id };
     });
     if (!opened.ok) return opened;
-    const { run_id, generation } = opened;
-    if (run_id !== null) this.close({ run_id, max_generation: generation - 1 }, 'fenced');
+    const { run_id } = opened;
+    // Current: resolving the run's standing just refused any other.
+    const generation = identity.principal.kind === 'agent_run' ? identity.principal.connection_generation : 0;
+    if (run_id !== null) this.close({ run_id, max_generation: generation }, 'fenced');
     else {
       const full = this.#atLimit(identity);
       if (full !== undefined) return { ok: false, error: full };
@@ -184,7 +187,7 @@ export class Subscriptions {
     }
     // Standing is resolved once per principal, not once per socket (rule H10). Only a live
     // socket with something new to send does further work, and that work checks standing again
-    // for every batch it reads.
+    // for every batch it reads. A run has one socket, so its generation needs no telling apart.
     const byPrincipal = new Map<string, { principal: Principal; sockets: Socket[] }>();
     for (const socket of sockets) {
       const attachment = attachmentOf(socket);
@@ -483,7 +486,9 @@ export class Subscriptions {
   /** Closes a socket whose principal was refused. A fault of ours is worth a retry. */
   #closeFor(socket: Socket, error: ProtocolError): void {
     const ours = error.code === 'internal_error' || error.code === 'project_unavailable';
-    const reason = ours ? 'shutdown' : error.code === 'connection_fenced' ? 'fenced' : 'revoked';
+    // A detached or replaced run's credential still works: only this run's socket is finished.
+    const fenced = error.code === 'connection_fenced' || error.code === 'run_not_active';
+    const reason = ours ? 'shutdown' : fenced ? 'fenced' : 'revoked';
     this.#close(socket, reason, error.code);
   }
 
@@ -523,17 +528,6 @@ function isBound(view: View, attachment: Attachment): boolean {
 /** The subscription's standing is what it was when it began. */
 function standsAs(view: View, attachment: Attachment): boolean {
   return isBound(view, attachment) && view.stamp === attachment.stamp;
-}
-
-function nextGeneration(sql: SqlPort, runId: string): number {
-  return sql
-    .exec<{ generation: number }>(
-      `INSERT INTO run_connections (run_id, generation) VALUES (?, 1)
-       ON CONFLICT (run_id) DO UPDATE SET generation = generation + 1
-       RETURNING generation`,
-      runId,
-    )
-    .one().generation;
 }
 
 function parse(text: string): unknown {

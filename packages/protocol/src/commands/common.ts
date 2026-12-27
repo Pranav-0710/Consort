@@ -64,6 +64,22 @@ export const repositoryRef = z
     'expected a repository as owner/name',
   );
 
+/**
+ * A local checkout as the adapter reports it. The adapter reduces the remote to `owner/name`
+ * first, so a token in a remote URL is never sent. Reported, not verified: it never proves
+ * membership or repository access.
+ */
+export const reportedCheckout = z.strictObject({
+  repository: repositoryRef,
+  /** A label for the worktree, such as its folder name. */
+  worktree: shortText,
+  branch: shortText,
+  /** HEAD. */
+  commit: commitSha,
+  /** Uncommitted changes exist. */
+  dirty: z.boolean(),
+});
+
 /** An immutable artifact. In v1 a handoff is a commit pushed to the shared remote. */
 export const gitArtifact = z.strictObject({
   repository: repositoryRef,

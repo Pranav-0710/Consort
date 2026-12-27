@@ -17,6 +17,7 @@ import {
   protocolError,
   StartPairingRequestSchema,
   validateCommandJson,
+  type Connections,
   type Overview,
   type PairingKind,
   type PairingReview,
@@ -55,6 +56,7 @@ import {
 import { newId } from '../mutations/ids.js';
 import { isPrincipal, principalKey, type Principal } from '../mutations/principal.js';
 import { pruneExpired, receiptStatus, writeReceipt } from '../mutations/receipts.js';
+import { connections } from '../read/connections.js';
 import { overview } from '../read/overview.js';
 import { roomView } from '../read/room.js';
 import type { Authority, MutationRegistry } from '../mutations/registry.js';
@@ -81,7 +83,9 @@ import {
   type ReplayConfig,
   type Snapshot,
 } from '../replay/replay.js';
+import { connectionOf, heardFrom } from '../runs/store.js';
 import {
+  attachmentOf,
   isSocketIdentity,
   NO_SOCKETS,
   type Socket,
@@ -224,6 +228,8 @@ export interface CredentialIdentity {
   readonly kind: PairingKind;
   readonly credential_id: string;
   readonly user_id: string;
+  /** The adapter's connection, once it has opened one (#24). Always null for a collector. */
+  readonly connection_id: string | null;
 }
 
 type Standing = { readonly meta: ProjectMeta; readonly authority: Authority };
@@ -490,6 +496,7 @@ export class CoordinatorCore {
   /** The next batch after a cursor, or why the caller needs a snapshot first (#13). */
   replay(principal: unknown, cursor: unknown): ReadResult<Replay> {
     const at = typeof cursor === 'string' ? cursor : null;
+    this.#heard(principal);
     return this.#read(principal, (sql, view) =>
       replay(sql, view, at, this.#replay, (error) => this.#report(error)),
     );
@@ -497,6 +504,7 @@ export class CoordinatorCore {
 
   /** The caller's current view at a recorded event boundary, and the cursor that follows it. */
   snapshot(principal: unknown): ReadResult<Snapshot> {
+    this.#heard(principal);
     return this.#read(principal, takeSnapshot);
   }
 
@@ -506,6 +514,7 @@ export class CoordinatorCore {
     const opened = this.#subscriptions.open(identity);
     // Fencing an older connection may have taken the run offline.
     if (opened.ok) {
+      this.#heard(identity.principal);
       this.#outbox.rearm();
       // The runtime lists the socket only once it is accepted, so its expiry is taken from here.
       const expiresAt = opened.attachment.session?.expires_at;
@@ -516,6 +525,9 @@ export class CoordinatorCore {
 
   socketMessage(socket: Socket, data: unknown): void {
     this.#subscriptions.message(socket, data);
+    // Not if the frame was refused: that closed the socket.
+    const attachment = attachmentOf(socket);
+    if (attachment !== undefined) this.#heard(attachment.principal);
   }
 
   socketClosed(socket: Socket): void {
@@ -956,6 +968,7 @@ export class CoordinatorCore {
           kind: credential.kind,
           credential_id: credential.credential_id,
           user_id: credential.user_id,
+          connection_id: connectionOf(sql, { credential: credential.credential_id })?.connection_id ?? null,
         },
       };
     });
@@ -984,6 +997,17 @@ export class CoordinatorCore {
     return this.#withStanding(principal, (sql, acting, standing) => {
       requirePerson(acting);
       return { ok: true as const, value: overview(sql, standing.meta.project_id) };
+    });
+  }
+
+  /**
+   * Every credential the project has issued, its adapter's last report and its active runs (#24).
+   * People only: it covers more than any one credential does.
+   */
+  connections(principal: unknown): ReadResult<Connections> {
+    return this.#withStanding(principal, (sql, acting, standing) => {
+      requirePerson(acting);
+      return { ok: true as const, value: connections(sql, standing.meta.project_id, this.#now()) };
     });
   }
 
@@ -1144,6 +1168,7 @@ export class CoordinatorCore {
   /** Issues a command window bound to the caller, its current scope and the recovery epoch. */
   issueCommandWindow(principal: unknown): WindowResult {
     this.#prune();
+    this.#heard(principal);
     return this.#withStanding(principal, (sql, acting, standing) => ({
       ok: true,
       window: issueWindow(sql, {
@@ -1164,6 +1189,7 @@ export class CoordinatorCore {
     if (!isId('request', requestId)) {
       return { ok: false, error: protocolError('invalid_envelope', { field: 'request_id' }) };
     }
+    this.#heard(principal);
     return this.#withStanding(principal, (sql, acting, standing) => ({
       ok: true,
       receipt: receiptStatus(sql, {
@@ -1194,6 +1220,7 @@ export class CoordinatorCore {
     const acting: Principal = principal;
     const options: MutationOptions = { now: this.#nowIso(), retry: this.#retry, progress: {} };
     this.#prune(options.now);
+    this.#heard(principal);
     // The refusal is recorded before it leaves the callback, so recognising it does not depend
     // on transactionSync rethrowing the very same exception object.
     let refused: ProtocolError | undefined;
@@ -1292,6 +1319,21 @@ export class CoordinatorCore {
     if (this.#state.status !== 'ready') return;
     try {
       this.#storage.transactionSync(() => pruneExpired(this.#storage.sql, now));
+    } catch (failure) {
+      this.#report(failure);
+    }
+  }
+
+  /**
+   * An adapter acting as a run sent something, so its connection was heard from now. Only what the
+   * adapter sends calls this. An adapter acting for itself names no generation, so it proves
+   * nothing about which one is alive. A failure here only shows the connection as older than it is.
+   */
+  #heard(principal: unknown): void {
+    if (this.#state.status !== 'ready' || !isPrincipal(principal) || principal.kind !== 'agent_run') return;
+    const { connection_id: id, connection_generation: generation } = principal;
+    try {
+      this.#storage.transactionSync(() => heardFrom(this.#storage.sql, id, generation, this.#now()));
     } catch (failure) {
       this.#report(failure);
     }

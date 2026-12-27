@@ -7,7 +7,7 @@
 // missing or malformed, no browser is authenticated and sign-in answers 503. Projects are created
 // only through `POST /v1/projects` (#20), which calls `init`.
 import { sessionAuthenticator } from './auth/authenticator.js';
-import { credentialAuthenticator, deviceOrPerson } from './auth/credentials.js';
+import { credentialAuthenticator, deviceOrPerson, socketCredential } from './auth/credentials.js';
 import { githubOAuth } from './auth/github.js';
 import { handleAuth, isAuthPath } from './auth/routes.js';
 import { authConfig, type AuthDeps, type AuthEnv, type DirectoryStub } from './auth/session.js';
@@ -38,6 +38,7 @@ const stubMatches: StubMatches = {
   summary: true,
   room: true,
   overview: true,
+  connections: true,
   startPairing: true,
   reviewPairing: true,
   pollPairing: true,
@@ -119,7 +120,7 @@ export default {
         credentialAuthenticator({ coordinatorFor, log }),
         session?.authenticate ?? (() => Promise.resolve(null)),
       ),
-      ...(session === undefined ? {} : { credentialOf: session.credentialOf }),
+      credentialOf: socketCredential(session?.credentialOf ?? (() => Promise.resolve(null))),
       // Without configuration no browser is allowed in.
       allowedOrigins: auth === undefined ? [] : [auth.config.webOrigin],
       ...(auth === undefined ? {} : { projects: projectDirectory(auth) }),
