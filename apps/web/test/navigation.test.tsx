@@ -43,10 +43,13 @@ describe('web shell', () => {
     const nav = screen.getByRole('navigation', { name: 'Main' });
     expect(nav).toBeTruthy();
 
+    expect(await screen.findByRole('heading', { level: 1, name: 'Your projects' })).toBeTruthy();
+    expect(screen.getByRole('link', { name: 'Your projects' }).getAttribute('aria-current')).toBe('page');
+
+    await user.click(screen.getByRole('link', { name: 'Checkout (walkthrough fixture)' }));
     expect(
       await screen.findByRole('heading', { level: 1, name: 'Checkout (walkthrough fixture)' }),
     ).toBeTruthy();
-    expect(screen.getByRole('link', { name: 'Project overview' }).getAttribute('aria-current')).toBe('page');
 
     await user.click(screen.getByRole('link', { name: 'Retry-safe checkout' }));
     expect(await screen.findByRole('heading', { level: 1, name: 'Retry-safe checkout' })).toBeTruthy();

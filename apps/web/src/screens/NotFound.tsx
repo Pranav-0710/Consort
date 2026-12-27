@@ -9,7 +9,7 @@ export function NotFound() {
     <>
       <h1>Page not found</h1>
       <p>
-        <Link to={ROUTES.overview}>Go to the project overview</Link>
+        <Link to={ROUTES.home}>Go to your projects</Link>
       </p>
     </>
   );

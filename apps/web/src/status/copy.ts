@@ -293,6 +293,17 @@ export const EXTRA_LABELS = {
     meaning: 'Your access to this project was removed. Everything shown from it has been cleared.',
     nextAction: 'Ask a project admin if you think this is a mistake.',
   },
+  noAccess: {
+    label: 'No access',
+    meaning: 'You are not a current member of this project, so nothing from it is shown.',
+    nextAction: 'Ask a project admin for an invitation link.',
+  },
+  invitationUnusable: {
+    label: 'This invitation link can’t be used',
+    meaning:
+      'It has expired, been revoked or already been used, or it belongs to a different project. The coordinator does not say which.',
+    nextAction: 'Ask the person who invited you for a new link.',
+  },
   readFailed: {
     label: 'Could not load',
     meaning: 'This read failed or returned data that could not be checked. Nothing shown here is current.',

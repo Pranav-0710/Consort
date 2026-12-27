@@ -32,6 +32,8 @@ export function ResourceView<T>({
       );
     case 'access_removed':
       return <Notice status={EXTRA_LABELS.accessRemoved} />;
+    case 'no_access':
+      return <Notice status={EXTRA_LABELS.noAccess} />;
     case 'unavailable': {
       const status =
         resource.error instanceof DataUnavailableError

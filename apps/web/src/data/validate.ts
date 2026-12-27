@@ -11,7 +11,9 @@ function checkStatus(status: RunStatus): void {
 }
 
 export function validateOverview(value: ProjectOverview): void {
-  for (const feature of value.features) for (const agent of feature.agents) checkStatus(agent.status);
+  for (const feature of value.features) {
+    for (const agent of feature.agents) if (agent.status !== undefined) checkStatus(agent.status);
+  }
 }
 
 export function validateFeatureRoom(value: FeatureRoom | null): void {
