@@ -33,12 +33,19 @@ jobs:
           tar -xzf gitleaks.tar.gz gitleaks
           rm gitleaks.tar.gz
       - name: Download the deploy's logs
+        id: logs
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.event.workflow_run.id }}
           ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
         run: |
+          # A deploy cancelled while it waited its turn ran no steps, so it has no logs to leak.
+          STEPS="$(gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs" --jq '[.jobs[].steps | length] | add')"
+          if [ "$STEPS" = 0 ]; then
+            echo "This deploy never started, so there is nothing to scan."
+            exit 0
+          fi
           gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$ATTEMPT/logs" > "$RUNNER_TEMP/logs.zip"
           mkdir "$RUNNER_TEMP/logs"
           unzip -q "$RUNNER_TEMP/logs.zip" -d "$RUNNER_TEMP/logs"
@@ -46,5 +53,7 @@ jobs:
           echo "Log files to scan: $COUNT"
           # An empty download must not pass as a clean scan.
           [ "$COUNT" -gt 0 ]
+          echo "found=true" >> "$GITHUB_OUTPUT"
       - name: Scan them
+        if: steps.logs.outputs.found == 'true'
         run: ./gitleaks dir "$RUNNER_TEMP/logs" --config .gitleaks.toml --redact --verbose --exit-code 1
