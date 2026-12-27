@@ -1,8 +1,11 @@
-import { screen } from '@testing-library/react';
+import { act, render, screen } from '@testing-library/react';
+import { MemoryRouter, useNavigate, type NavigateFunction } from 'react-router';
+
+import { App } from '../src/App';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { takeReturnTo } from '../src/routes/auth/returnTo';
+import { peekReturnTo } from '../src/routes/auth/returnTo';
 import { controlledSource, PROJECT_ID, renderAt, TOKEN } from './account';
 
 const LINK = `/invite/${PROJECT_ID}#${TOKEN}`;
@@ -93,6 +96,38 @@ describe('invitation page', () => {
     // jsdom can't follow the link; clicking it saves where to come back to.
     link.addEventListener('click', (event) => event.preventDefault());
     await user.click(link);
-    expect(takeReturnTo()).toBe(LINK);
+    expect(peekReturnTo()).toBe(LINK);
+  });
+
+  it('another link opened in the same tab starts afresh, with its own request ID', async () => {
+    const user = userEvent.setup();
+    const { source, account } = controlledSource();
+    account.acceptInvitation.mockResolvedValueOnce({ state: 'unusable' });
+    let navigate: NavigateFunction | undefined;
+    function Navigator() {
+      navigate = useNavigate();
+      return null;
+    }
+    render(
+      <MemoryRouter initialEntries={[LINK]}>
+        <Navigator />
+        <App source={source} />
+      </MemoryRouter>,
+    );
+    await user.click(await screen.findByRole('button', { name: 'Accept invitation' }));
+    expect(await screen.findByText(/can’t be used/)).toBeTruthy();
+
+    // Only the fragment changes, so the router keeps the same route mounted.
+    const next = `consort_invite_${'B'.repeat(43)}`;
+    act(() => void navigate?.(`/invite/${PROJECT_ID}#${next}`));
+    await user.click(await screen.findByRole('button', { name: 'Accept invitation' }));
+    expect(
+      await screen.findByRole('heading', { level: 1, name: 'Checkout (walkthrough fixture)' }),
+    ).toBeTruthy();
+
+    const [first, second] = account.acceptInvitation.mock.calls;
+    expect(second?.[1]).toBe(next);
+    expect(second?.[2]).toMatch(/^req_/);
+    expect(second?.[2]).not.toBe(first?.[2]);
   });
 });

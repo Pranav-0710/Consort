@@ -75,6 +75,18 @@ describe('live coordinator source', () => {
     expect(seen.at(-1)).toEqual({ state: 'signed_out', expired: true });
   });
 
+  it('a session already past its expiry by this clock is reported as ended, not signed in', async () => {
+    const source = createCoordinatorSource({
+      baseUrl: BASE,
+      now: () => Date.parse('2026-12-02T00:00:00Z'),
+      fetch: fakeFetch({ 'GET /v1/me': me('2026-12-01T00:00:00Z') }).fetch,
+    });
+    const seen = sessions(source);
+    await settled();
+    expect(seen.at(-1)).toEqual({ state: 'signed_out', expired: true });
+    expect(seen.some((s) => s.state === 'signed_in')).toBe(false);
+  });
+
   it('signing out is confirmed only by the coordinator, and carries the web-client header', async () => {
     const coordinator = fakeFetch({ 'GET /v1/me': me(), 'POST /auth/logout': { status: 204 } });
     const source = createCoordinatorSource({ baseUrl: BASE, fetch: coordinator.fetch });
@@ -184,5 +196,37 @@ describe('live coordinator source', () => {
     await settled();
     expect((await readOverview(source)).state).toBe('unavailable');
     expect((await readOverview(source, 'not-a-project')).state).toBe('no_access');
+  });
+
+  it('a project joined a moment ago is read again until the project list includes it', async () => {
+    let listReads = 0;
+    const coordinator = fakeFetch({
+      'GET /v1/me': me(),
+      'GET /v1/me/projects': () => (++listReads < 3 ? { status: 200, body: { projects: [] } } : projectList),
+      [`GET /v1/projects/${PROJECT}/overview`]: overviewBody([room]),
+    });
+    const source = createCoordinatorSource({
+      baseUrl: BASE,
+      fetch: coordinator.fetch,
+      listRetryMs: [1, 1, 1],
+    });
+    sessions(source);
+    await settled();
+    const snapshot = await readOverview(source);
+    expect(snapshot).toMatchObject({ state: 'ready', value: { project: { name: 'Checkout' } } });
+    expect(listReads).toBe(3);
+  });
+
+  it('a project the list never includes is unavailable once the reads run out, not no access', async () => {
+    const coordinator = fakeFetch({
+      'GET /v1/me': me(),
+      'GET /v1/me/projects': { status: 200, body: { projects: [] } },
+      [`GET /v1/projects/${PROJECT}/overview`]: overviewBody([room]),
+    });
+    const source = createCoordinatorSource({ baseUrl: BASE, fetch: coordinator.fetch, listRetryMs: [1, 1] });
+    sessions(source);
+    await settled();
+    expect((await readOverview(source)).state).toBe('unavailable');
+    expect(coordinator.paths().filter((p) => p === 'GET /v1/me/projects')).toHaveLength(3);
   });
 });

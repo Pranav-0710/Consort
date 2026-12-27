@@ -1,8 +1,12 @@
-import { screen } from '@testing-library/react';
+import { render, screen } from '@testing-library/react';
+import { StrictMode } from 'react';
+import { MemoryRouter } from 'react-router';
+
+import { App } from '../src/App';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { takeReturnTo } from '../src/routes/auth/returnTo';
+import { peekReturnTo } from '../src/routes/auth/returnTo';
 import { controlledSource, PROJECT_ID, renderAt, SIGN_IN_URL, signedIn } from './account';
 
 afterEach(() => {
@@ -24,7 +28,7 @@ describe('sign-in', () => {
     expect(
       await screen.findByRole('heading', { level: 1, name: 'Checkout (walkthrough fixture)' }),
     ).toBeTruthy();
-    expect(takeReturnTo()).toBeUndefined();
+    expect(peekReturnTo()).toBeUndefined();
   });
 
   it('an expired session returns to sign-in and says the session ended', async () => {
@@ -38,7 +42,7 @@ describe('sign-in', () => {
     expect(await screen.findByRole('heading', { level: 1, name: 'Sign in to Consort' })).toBeTruthy();
     expect(screen.getByText(/Your session ended/)).toBeTruthy();
     expect(screen.queryByText('Checkout (walkthrough fixture)')).toBeNull();
-    expect(takeReturnTo()).toBe(`/projects/${PROJECT_ID}`);
+    expect(peekReturnTo()).toBe(`/projects/${PROJECT_ID}`);
   });
 
   it('the header shows who is signed in, and signing out returns to sign-in', async () => {
@@ -70,8 +74,25 @@ describe('sign-in', () => {
 
   it('a saved page outside this app is never opened after sign-in', () => {
     sessionStorage.setItem('consort.return_to', '//evil.test/steal');
-    expect(takeReturnTo()).toBeUndefined();
+    expect(peekReturnTo()).toBeUndefined();
     sessionStorage.setItem('consort.return_to', 'https://evil.test/');
-    expect(takeReturnTo()).toBeUndefined();
+    expect(peekReturnTo()).toBeUndefined();
+  });
+
+  it('the page saved before sign-in still opens when React renders twice (StrictMode)', async () => {
+    const { source, setSession } = controlledSource({ state: 'signed_out', expired: false });
+    render(
+      <StrictMode>
+        <MemoryRouter initialEntries={[`/projects/${PROJECT_ID}`]}>
+          <App source={source} />
+        </MemoryRouter>
+      </StrictMode>,
+    );
+    expect(await screen.findByRole('heading', { level: 1, name: 'Sign in to Consort' })).toBeTruthy();
+    setSession(signedIn);
+    expect(
+      await screen.findByRole('heading', { level: 1, name: 'Checkout (walkthrough fixture)' }),
+    ).toBeTruthy();
+    expect(peekReturnTo()).toBeUndefined();
   });
 });

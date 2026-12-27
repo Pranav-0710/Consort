@@ -8,7 +8,7 @@ import type { FeatureSummary, ProjectOverview } from '../src/data/types';
 import { createFixtureSource, walkthrough } from '../src/fixtures/walkthrough';
 import { filterFeatures } from '../src/routes/overview/filter';
 import { controlledSource, PROJECT_ID, renderAt, TOKEN } from './account';
-import { BASE, fakeFetch, me, PROJECT, projectList, refuse } from './fake-fetch';
+import { BASE, fakeFetch, me, overviewBody, PROJECT, projectList, refuse, room } from './fake-fetch';
 import { NOW, runStatus } from './support';
 
 const VIEWER = walkthrough.overview.viewer;
@@ -196,5 +196,18 @@ describe('project overview', () => {
     expect(await screen.findByRole('textbox', { name: 'Invitation link' })).toBeTruthy();
     expect(account.inviteMember).toHaveBeenCalledTimes(1);
     expect(sends).toBe(2);
+  });
+
+  it('with live data, needs-your-attention says it is not available yet rather than that nothing is open', async () => {
+    const coordinator = fakeFetch({
+      'GET /v1/me': me(),
+      'GET /v1/me/projects': projectList,
+      [`GET /v1/projects/${PROJECT}/overview`]: overviewBody([room]),
+    });
+    renderAt(createCoordinatorSource({ baseUrl: BASE, fetch: coordinator.fetch }), `/projects/${PROJECT}`);
+    expect(await screen.findByRole('heading', { level: 1, name: 'Checkout' })).toBeTruthy();
+    const attention = screen.getByRole('region', { name: 'Needs your attention' });
+    expect(attention.textContent).toMatch(/isn’t available yet/);
+    expect(attention.textContent).not.toMatch(/Nothing needs you/);
   });
 });

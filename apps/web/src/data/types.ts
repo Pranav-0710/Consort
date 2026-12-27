@@ -178,7 +178,8 @@ export type AttentionItem =
 export interface ProjectOverview {
   readonly project: { readonly project_id: string; readonly name: string };
   readonly viewer: Person & { readonly role: Role };
-  readonly attention: readonly AttentionItem[];
+  /** `unavailable` until the source can work out what needs the viewer (#42). */
+  readonly attention: readonly AttentionItem[] | 'unavailable';
   readonly features: readonly FeatureSummary[];
 }
 

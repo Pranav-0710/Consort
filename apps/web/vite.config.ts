@@ -1,7 +1,7 @@
 import { fileURLToPath } from 'node:url';
 
 import react from '@vitejs/plugin-react';
-import { defineConfig, type Plugin } from 'vite';
+import { defineConfig, loadEnv, type Plugin } from 'vite';
 
 /**
  * Fails any build whose output contains a module from src/fixtures/. Fixtures load only in
@@ -24,11 +24,29 @@ function noFixturesInBuild(): Plugin {
   };
 }
 
+/**
+ * In dev, `VITE_COORDINATOR_URL` names a running coordinator (`wrangler dev`, say). The browser
+ * then sees one origin, as in production (#18): the dev server passes `/v1` and `/auth` through
+ * to the coordinator, which sends no CORS headers. The Host header is kept, so the coordinator
+ * sees the dev server's origin; its `WEB_ORIGIN` must be that origin.
+ */
+function coordinatorProxy(target: string | undefined) {
+  if (target === undefined || target === '') return undefined;
+  const route = { target, changeOrigin: false, ws: true };
+  return { '/v1': route, '/auth': route };
+}
+
+const root = fileURLToPath(new URL('.', import.meta.url));
+
 // The site build. TypeScript declarations go to dist/types (tsc -b); the site goes to dist/site.
 // test/production-build.test.ts builds under several NODE_ENV values and checks no fixture ships.
+// The proxy only applies to the dev server, which runs in development mode.
+const proxy = coordinatorProxy(loadEnv('development', root, 'VITE_')['VITE_COORDINATOR_URL']);
+
 export default defineConfig({
-  root: fileURLToPath(new URL('.', import.meta.url)),
+  root,
   plugins: [react(), noFixturesInBuild()],
+  ...(proxy === undefined ? {} : { server: { proxy } }),
   build: {
     outDir: 'dist/site',
     emptyOutDir: true,

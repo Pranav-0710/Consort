@@ -28,8 +28,14 @@ const ROLE_NAMES = { reader: 'Reader', contributor: 'Contributor', admin: 'Admin
 export function InviteScreen() {
   usePageTitle('Invitation');
   const { projectId = '' } = useParams();
+  const token = useLocation().hash.replace(/^#/, '');
+  // Another link in the same tab may change only the fragment. Keyed by the link, its answer
+  // and request ID start afresh instead of carrying over from the last link.
+  return <InvitationLink key={`${projectId}#${token}`} projectId={projectId} token={token} />;
+}
+
+function InvitationLink({ projectId, token }: { readonly projectId: string; readonly token: string }) {
   const location = useLocation();
-  const token = location.hash.replace(/^#/, '');
   const { account } = useDataSource();
   const session = useSession();
   const navigate = useNavigate();

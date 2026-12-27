@@ -38,7 +38,12 @@ export function ProjectOverviewScreen() {
             </p>
             <section aria-labelledby="attention-heading">
               <h2 id="attention-heading">Needs your attention</h2>
-              {value.attention.length === 0 ? (
+              {value.attention === 'unavailable' ? (
+                <p className="muted">
+                  This list isn’t available yet. Each feature below shows its open questions, change requests
+                  and reconciliations.
+                </p>
+              ) : value.attention.length === 0 ? (
                 <p className="muted">Nothing needs you right now.</p>
               ) : (
                 <ul className="card-list">

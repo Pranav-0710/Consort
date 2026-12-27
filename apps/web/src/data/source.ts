@@ -1,7 +1,7 @@
 // The data seam between screens and wherever project state comes from. Screens depend only on
-// this interface. A build with `VITE_COORDINATOR_URL` set reads the live coordinator
-// (data/coordinator.ts); otherwise dev builds use the walkthrough fixture and production uses
-// `unavailableSource`.
+// this interface. A production build reads the live coordinator (data/coordinator.ts) at the
+// page's own origin, which serves both the app and the API (#18). The dev server uses the
+// walkthrough fixture, or the coordinator through its proxy when `VITE_COORDINATOR_URL` is set.
 //
 // Reads are subscriptions, not one-shot promises: a live source pushes a new snapshot whenever
 // its stream delivers, marks what it holds as stale while a gap is being filled (rule C07), and
@@ -154,21 +154,54 @@ export const unavailableSource: DataSource = {
 
 const UNAVAILABLE = 'No coordinator is connected in this build, so nothing was sent.';
 
+export type SourceChoice =
+  | { readonly kind: 'coordinator'; readonly baseUrl: string }
+  | { readonly kind: 'fixture' }
+  | { readonly kind: 'unavailable' };
+
 /**
- * Picks the data source for this build. `VITE_COORDINATOR_URL` selects the live coordinator.
- * Without it, fixtures load only in Vite's `development` mode, which `vite build` never uses
- * unless asked with `--mode development`, whatever NODE_ENV says. The `no-fixtures-in-build`
- * plugin in vite.config.ts fails any build that includes them anyway.
+ * Which data source this build uses. The coordinator sends no CORS headers, so the app always
+ * talks to its own origin: in production that origin serves the API too (#18), and in dev
+ * vite.config.ts proxies `/v1` and `/auth` to `VITE_COORDINATOR_URL`. Fixtures load only in
+ * Vite's `development` mode, which `vite build` never uses unless asked with
+ * `--mode development`, whatever NODE_ENV says. The `no-fixtures-in-build` plugin in
+ * vite.config.ts fails any build that includes them anyway.
  */
+export function chooseDataSource(env: {
+  readonly mode: string;
+  readonly coordinatorUrl: unknown;
+  readonly origin: string | undefined;
+}): SourceChoice {
+  const live =
+    env.mode !== 'development' || (typeof env.coordinatorUrl === 'string' && env.coordinatorUrl !== '');
+  if (live) {
+    // Only an http(s) page has an origin the API can be on (not a file:// or opaque origin).
+    return env.origin !== undefined && /^https?:\/\//.test(env.origin)
+      ? { kind: 'coordinator', baseUrl: env.origin }
+      : { kind: 'unavailable' };
+  }
+  return { kind: 'fixture' };
+}
+
 export async function loadDataSource(): Promise<DataSource> {
-  const coordinator: unknown = import.meta.env['VITE_COORDINATOR_URL'];
-  if (typeof coordinator === 'string' && coordinator !== '') {
-    const { createCoordinatorSource } = await import('./coordinator');
-    return createCoordinatorSource({ baseUrl: coordinator });
+  const choice = chooseDataSource({
+    mode: import.meta.env.MODE,
+    coordinatorUrl: import.meta.env['VITE_COORDINATOR_URL'],
+    origin: typeof window === 'undefined' ? undefined : window.location.origin,
+  });
+  switch (choice.kind) {
+    case 'coordinator': {
+      const { createCoordinatorSource } = await import('./coordinator');
+      return createCoordinatorSource({ baseUrl: choice.baseUrl });
+    }
+    case 'fixture':
+      // Checked again here so Vite drops the import from production builds.
+      if (import.meta.env.MODE === 'development') {
+        const { createFixtureSource } = await import('../fixtures/walkthrough');
+        return createFixtureSource();
+      }
+      return unavailableSource;
+    case 'unavailable':
+      return unavailableSource;
   }
-  if (import.meta.env.MODE === 'development') {
-    const { createFixtureSource } = await import('../fixtures/walkthrough');
-    return createFixtureSource();
-  }
-  return unavailableSource;
 }

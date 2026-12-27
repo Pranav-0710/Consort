@@ -56,6 +56,11 @@ export interface CoordinatorSourceOptions {
   readonly now?: () => number;
   /** How long to wait for an invitation answer before calling it unknown. Default 15 seconds. */
   readonly timeoutMs?: number;
+  /**
+   * Waits between reads of the project list when an overview loads but its project isn't
+   * listed yet, as right after accepting an invitation. Default about 7 seconds in all.
+   */
+  readonly listRetryMs?: readonly number[];
 }
 
 /** A read the coordinator refused or answered in a form this build can't check. */
@@ -189,7 +194,9 @@ class SessionStore {
     this.#timer = undefined;
     this.#state = state;
     if (state.state === 'signed_in') this.#expireAt(Date.parse(state.expires_at));
-    for (const listener of [...this.#listeners]) listener(state);
+    // `#expireAt` may already have ended a session past its expiry: send what is stored now.
+    const current = this.#state;
+    for (const listener of [...this.#listeners]) listener(current);
   }
 
   /** Sessions are never extended, so one ends at its expiry even if nothing else happens. */
@@ -263,6 +270,7 @@ function answerOf(outcome: CommandOutcome): CreateInvitationAnswer {
 export function createCoordinatorSource(options: CoordinatorSourceOptions): DataSource {
   const now = options.now ?? Date.now;
   const timeoutMs = options.timeoutMs ?? 15_000;
+  const listRetryMs = options.listRetryMs ?? [250, 500, 1_000, 2_000, 3_000];
   const base = options.baseUrl.replace(/\/+$/, '');
   const raw = fetchTransport({
     baseUrl: base,
@@ -435,13 +443,23 @@ export function createCoordinatorSource(options: CoordinatorSourceOptions): Data
         }
         const current = sessions.current;
         if (current.state !== 'signed_in') throw new CoordinatorReadError(401, 'unauthenticated');
-        const summary = (await readProjects()).projects.find((p) => p.project_id === projectId);
+        // The overview answered, so the viewer is a member. The project list is an index the
+        // project updates shortly after a change, so a project joined a moment ago can be
+        // missing from it for a while: read it again before giving up.
+        let summary: ProjectSummary | undefined;
+        for (let attempt = 0; ; attempt++) {
+          summary = (await readProjects()).projects.find((p) => p.project_id === projectId);
+          const wait = listRetryMs[attempt];
+          if (summary !== undefined || wait === undefined || !active) break;
+          await new Promise((resolve) => setTimeout(resolve, wait));
+        }
         if (summary === undefined) throw new CoordinatorReadError(200, undefined);
         return {
           project: { project_id: projectId, name: summary.name },
           viewer: { ...personFor(current.user.user_id, current.user), role: summary.role },
-          // Needs your attention is filled in by #42.
-          attention: [],
+          // Needs your attention is worked out by #42. Until then, saying nothing needs the
+          // viewer would be a claim this source can't back.
+          attention: 'unavailable',
           features: overview.data.rooms.map((room) => featureFrom(room, current.user)),
         };
       };

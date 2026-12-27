@@ -16,13 +16,20 @@ export function saveReturnTo(path: string): void {
   }
 }
 
-/** The saved path, removed as it is read so it is used once. */
-export function takeReturnTo(): string | undefined {
+/** The saved path, if any. Reading leaves it in place: `clearReturnTo` removes it once used. */
+export function peekReturnTo(): string | undefined {
   try {
     const path = sessionStorage.getItem(KEY);
-    sessionStorage.removeItem(KEY);
     return path !== null && isAppPath(path) ? path : undefined;
   } catch {
     return undefined;
+  }
+}
+
+export function clearReturnTo(): void {
+  try {
+    sessionStorage.removeItem(KEY);
+  } catch {
+    // Nothing was saved, then.
   }
 }
