@@ -6,6 +6,7 @@ import { evidencePayloads } from './evidence.js';
 import { exchangePayloads } from './exchange.js';
 import { handoffPayloads } from './handoff.js';
 import { membershipPayloads } from './membership.js';
+import { pairingPayloads } from './pairing.js';
 import { runPayloads } from './run.js';
 import { workPayloads } from './work.js';
 
@@ -16,6 +17,7 @@ export const COMMAND_PAYLOADS = {
   ...handoffPayloads,
   ...evidencePayloads,
   ...membershipPayloads,
+  ...pairingPayloads,
 } as const;
 
 export type CommandType = keyof typeof COMMAND_PAYLOADS;

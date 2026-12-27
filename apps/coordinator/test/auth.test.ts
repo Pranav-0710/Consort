@@ -1,11 +1,12 @@
 // Sign-in (#19): GitHub OAuth, web sessions, logout, /v1/me and the cookie authenticator.
 // GitHub is a fake (support/directory.ts), except where a test needs the real port over a mocked
 // `fetch`; github.test.ts covers that port. The Directory runs on Node's SQLite.
-import { ERROR_MESSAGES, findSecret } from '@consort/protocol';
+import { ERROR_MESSAGES, findSecret, protocolError } from '@consort/protocol';
 import { describe, expect, it, vi } from 'vitest';
 
 import { CLIENT_HEADER, sessionAuthenticator } from '../src/auth/authenticator.js';
 import { SESSION_COOKIE, STATE_COOKIE, newOAuthState, stateCookie } from '../src/auth/cookies.js';
+import { credentialAuthenticator, deviceOrPerson } from '../src/auth/credentials.js';
 import { deriveUserId, pkceChallenge, sha256Hex } from '../src/auth/crypto.js';
 import { handleAuth } from '../src/auth/routes.js';
 import { authConfig, type AuthDeps } from '../src/auth/session.js';
@@ -26,7 +27,7 @@ import {
   T0,
   WORKER,
 } from './support/directory.js';
-import { commandText, member, NO_READS, PROJECT, setup, WEB_ORIGIN } from './support/harness.js';
+import { commandText, member, NO_READS, PROJECT, requestId, setup, WEB_ORIGIN } from './support/harness.js';
 import { snapshot } from './support/sqlite.js';
 
 const ALICE_GH = { id: 1001, login: 'alice' };
@@ -425,15 +426,23 @@ describe('the cookie authenticator on project routes', () => {
       },
       readReceipt: (p, id) => Promise.resolve(fixture.core.readReceipt(p, id)),
       ...NO_READS,
+      // No device is paired here, so every credential is unknown.
+      authenticateCredential: () => Promise.resolve({ ok: false, error: protocolError('unauthenticated') }),
       fetch: (request) => {
         sockets.push(request);
         return Promise.resolve(new Response(null, { status: 200 }));
       },
     };
+    const session = sessionAuthenticator(deps);
+    const coordinatorFor = () => stub;
     const router: RouterDeps = {
-      ...sessionAuthenticator(deps),
+      ...session,
+      authenticate: deviceOrPerson(
+        credentialAuthenticator({ coordinatorFor, log: deps.log }),
+        session.authenticate,
+      ),
       allowedOrigins: [WEB_ORIGIN],
-      coordinatorFor: () => stub,
+      coordinatorFor,
     };
     const send = (path: string, init: RequestInit) =>
       handleRequest(new Request(`${WORKER}/v1/projects/${PROJECT}/${path}`, init), router);
@@ -553,6 +562,26 @@ describe('the cookie authenticator on project routes', () => {
     });
     expect(receipt.status).not.toBe(401);
     expect(receipt.status).not.toBe(403);
+  });
+
+  it('a bad credential never falls back to the valid session cookie sent with it', async () => {
+    const { send, token } = await project('alice');
+    const read = async (headers: Record<string, string>) => {
+      const response = await send(`commands/${requestId()}`, {
+        headers: { cookie: `${SESSION_COOKIE}=${token}`, ...headers },
+      });
+      return response.status;
+    };
+    // The cookie alone signs Alice in.
+    expect(await read({})).toBe(200);
+    for (const [name, authorization] of [
+      ['an unknown collector credential', `Bearer consort_collector_${'A'.repeat(43)}`],
+      ['an unknown adapter credential', `Bearer consort_adapter_${'A'.repeat(43)}`],
+      ['a malformed credential', 'Bearer nonsense'],
+      ['another scheme', 'Basic nonsense'],
+    ] as const) {
+      expect(await read({ authorization }), name).toBe(401);
+    }
   });
 
   it('a malformed session cookie is treated as no cookie', async () => {

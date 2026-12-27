@@ -293,4 +293,20 @@ export const CATALOGUE: { readonly [T in CommandType]: CatalogueEntry } = {
     ownership: 'none',
     requiredVersions: ['membership_policy_version'],
   },
+
+  // Pairing (#21). Confirming is human-only and limited to packages the confirming person owns.
+  // It is named `confirm`, not `approve`, so no command name can read as a pull-request approval
+  // (AC13). Starting and polling are not commands: the device has no credential yet.
+  'pairing.confirm': {
+    principals: HUMAN,
+    minRole: 'contributor',
+    ownership: 'package_owner',
+    requiredVersions: ['record_version'],
+  },
+  'pairing.deny': {
+    principals: HUMAN,
+    minRole: 'contributor',
+    ownership: 'none',
+    requiredVersions: ['record_version'],
+  },
 };

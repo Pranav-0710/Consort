@@ -108,6 +108,10 @@ export const RECORD_TYPE_OF_KIND: Partial<Record<IdKind, RecordType>> = {
   // Each inbox item has a delivery record, created when it is queued (src/outbox).
   inbox_item: 'delivery',
   invitation: 'invitation',
+  pairing: 'pairing',
+  credential: 'credential',
+  // A collector's ID is its credential's ID (#21).
+  collector: 'credential',
 };
 
 /**

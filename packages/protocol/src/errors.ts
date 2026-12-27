@@ -57,6 +57,9 @@ export const ERROR_MESSAGES = {
   key_reused:
     'This requirement or criterion ID was used before and removed, and IDs are never reused. Leave the ID out to get a new one.',
   duplicate_key: 'The same requirement or criterion ID appears twice in one list.',
+  // Pairing (#21)
+  pairing_invalid:
+    'This pairing code is not valid for this project, or it has expired or already been decided. Start pairing again.',
   outcome_unknown: 'The outcome is not known yet. Query the request before retrying any external action.',
 
   // Raised by the coordinator's content-safety step (#26).

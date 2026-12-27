@@ -215,10 +215,13 @@ export function takeSnapshot(sql: SqlPort, view: View): Snapshot {
     membership_policy_version: view.authority.membership_policy_version,
   } as const;
   if (view.kind === 'web') {
-    // Delivery records are transport bookkeeping, one per inbox item.
+    // Delivery records are transport bookkeeping, one per inbox item. A pairing request nobody has
+    // decided on came from an unauthenticated device, so it is shown only to whoever has its code.
     const records = sql
       .exec<Snapshot['records'][number] & SqlRow>(
-        "SELECT id, type, version FROM records WHERE type <> 'delivery' ORDER BY id",
+        `SELECT id, type, version FROM records
+          WHERE type <> 'delivery' AND id NOT IN (SELECT pairing_id FROM pairings WHERE state = 'pending')
+          ORDER BY id`,
       )
       .toArray();
     return { ...base, cursor: issueCursor(sql, view, boundary_seq), records, inbox: [] };
