@@ -3,7 +3,7 @@
 import { formatId, type CommandType, type Role } from '@consort/protocol';
 
 import { newSession } from '../../src/auth/crypto.js';
-import { credentialAuthenticator } from '../../src/auth/credentials.js';
+import { credentialAuthenticator, deviceOrPerson } from '../../src/auth/credentials.js';
 import { CoordinatorCore, type IndexBatch } from '../../src/do/core.js';
 import { createLogger } from '../../src/log/log.js';
 import { invitationTokenHash, policyVersion } from '../../src/membership/store.js';
@@ -204,18 +204,19 @@ export function world() {
 
   /** Requests each client may still make on the pairing routes; unlimited when unset (#21). */
   const rateBudget = new Map<string, number>();
-  const bearer = credentialAuthenticator({ coordinatorFor: stubFor, log: createLogger(() => undefined) });
 
   /**
-   * The Worker, authenticating a device by its bearer credential, as the deployed Worker does,
-   * and anyone else as the person named in `x-test-user`.
+   * The Worker, choosing between a device's credential and a person as the deployed Worker does,
+   * but with a person named in `x-test-user` instead of signed in.
    */
   const router: RouterDeps = {
-    authenticate: (request, target) => {
-      if (request.headers.has('authorization')) return bearer(request, target);
-      const id = request.headers.get('x-test-user');
-      return Promise.resolve(id === null ? null : { kind: 'human', user_id: id });
-    },
+    authenticate: deviceOrPerson(
+      credentialAuthenticator({ coordinatorFor: stubFor, log: createLogger(() => undefined) }),
+      (request) => {
+        const id = request.headers.get('x-test-user');
+        return Promise.resolve(id === null ? null : { kind: 'human', user_id: id });
+      },
+    ),
     allowedOrigins: [],
     coordinatorFor: stubFor,
     projects: projectsPort,

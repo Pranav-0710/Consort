@@ -212,6 +212,14 @@ describe('starting a pairing', () => {
     expect(polled.status).toBe(429);
   });
 
+  it('the rate limit counts an IPv6 client as its /64, so changing address does not reset it', async () => {
+    const { w } = setup();
+    w.rateBudget.set('pairing:2001:db8:0:1::/64', 1);
+    expect((await start(w, START, A, '2001:db8:0:1::1')).status).toBe(201);
+    expect((await start(w, START, A, '2001:db8:0:1:ffff::2')).status).toBe(429);
+    expect((await start(w, START, A, '2001:db8:0:2::1')).status).toBe(201);
+  });
+
   it('without a rate limiter the unauthenticated routes refuse rather than run unlimited', async () => {
     const { w } = setup();
     const unlimited = { ...w.router };

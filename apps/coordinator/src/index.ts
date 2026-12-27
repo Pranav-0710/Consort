@@ -7,7 +7,7 @@
 // missing or malformed, no browser is authenticated and sign-in answers 503. Projects are created
 // only through `POST /v1/projects` (#20), which calls `init`.
 import { sessionAuthenticator } from './auth/authenticator.js';
-import { credentialAuthenticator, hasBearer } from './auth/credentials.js';
+import { credentialAuthenticator, deviceOrPerson } from './auth/credentials.js';
 import { githubOAuth } from './auth/github.js';
 import { handleAuth, isAuthPath } from './auth/routes.js';
 import { authConfig, type AuthDeps, type AuthEnv, type DirectoryStub } from './auth/session.js';
@@ -114,11 +114,11 @@ export default {
         env.PROJECT_COORDINATOR.idFromName(projectId),
       ) as unknown as CoordinatorStub;
     const session = auth === undefined ? undefined : sessionAuthenticator(auth);
-    const bearer = credentialAuthenticator({ coordinatorFor, log });
     return handleRequest(request, {
-      // A request with an Authorization header is a device's, and never falls back to a cookie.
-      authenticate: (req, target) =>
-        hasBearer(req) ? bearer(req, target) : (session?.authenticate(req, target) ?? Promise.resolve(null)),
+      authenticate: deviceOrPerson(
+        credentialAuthenticator({ coordinatorFor, log }),
+        session?.authenticate ?? (() => Promise.resolve(null)),
+      ),
       ...(session === undefined ? {} : { credentialOf: session.credentialOf }),
       // Without configuration no browser is allowed in.
       allowedOrigins: auth === undefined ? [] : [auth.config.webOrigin],

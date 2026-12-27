@@ -30,6 +30,7 @@ import type {
   WindowResult,
 } from '../do/core.js';
 import type { Principal } from '../mutations/principal.js';
+import { clientNetwork } from '../pairing/client.js';
 import type { Replay, Snapshot } from '../replay/replay.js';
 import type { SocketIdentity } from '../ws/sockets.js';
 
@@ -181,7 +182,7 @@ export async function handleRequest(request: Request, deps: RouterDeps): Promise
   // Starting and polling a pairing come from a device with no credential yet (#21).
   if (found.route.kind === 'pairing' && UNAUTHENTICATED.has(found.route.action)) {
     if (deps.rateLimit === undefined) return errorResponse(protocolError('project_unavailable'));
-    if (!(await deps.rateLimit(`pairing:${clientKey(request)}`))) {
+    if (!(await deps.rateLimit(`pairing:${clientNetwork(clientKey(request))}`))) {
       return errorResponse(protocolError('limit_exceeded'));
     }
     const stub = deps.coordinatorFor(projectId);

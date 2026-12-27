@@ -1,4 +1,4 @@
-// The network a pairing request comes from (#21), for counting how many one client holds.
+// The network a pairing request comes from (#21), for limiting how many one client sends and holds.
 
 /**
  * An IPv4 address as it is, and an IPv6 address as its /64: one client usually holds a whole /64,

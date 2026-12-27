@@ -12,22 +12,28 @@
 import { PAIRED_CREDENTIAL, protocolError } from '@consort/protocol';
 
 import type { Logger } from '../log/log.js';
-import type { Principal } from '../mutations/principal.js';
-import type { AuthRefusal, AuthTarget, CoordinatorStub } from '../worker/router.js';
+import type { CoordinatorStub, RouterDeps } from '../worker/router.js';
 
 import { sha256Hex } from './crypto.js';
 
 const BEARER = /^Bearer (\S+)$/;
 
-/** Whether the request names a bearer credential at all, valid or not. */
-export function hasBearer(request: Request): boolean {
-  return request.headers.has('authorization');
+type Authenticate = RouterDeps['authenticate'];
+
+/**
+ * Chooses how a request is authenticated. One with an `Authorization` header is a device's, valid
+ * or not, and never falls back to `person`: a bad credential sent with a good session cookie is
+ * still refused.
+ */
+export function deviceOrPerson(device: Authenticate, person: Authenticate): Authenticate {
+  return (request, target) =>
+    request.headers.has('authorization') ? device(request, target) : person(request, target);
 }
 
 export function credentialAuthenticator(deps: {
   readonly coordinatorFor: (projectId: string) => CoordinatorStub;
   readonly log: Logger;
-}): (request: Request, target: AuthTarget) => Promise<Principal | AuthRefusal | null> {
+}): Authenticate {
   return async (request, target) => {
     if (request.headers.get('origin') !== null) return { refused: protocolError('origin_refused') };
     const token = BEARER.exec(request.headers.get('authorization') ?? '')?.[1];
