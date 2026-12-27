@@ -63,6 +63,7 @@ import { DEFAULT_OUTBOX_CONFIG, type OutboxConfig } from '../outbox/config.js';
 import { DEFAULT_PAIRING_CONFIG, type PairingConfig } from '../pairing/config.js';
 import {
   activeCredential,
+  CONFIRMATION_LAPSED,
   deleteExpiredRequests,
   newCredential,
   newPairingCodes,
@@ -859,7 +860,8 @@ export class CoordinatorCore {
           .one().version;
       if (!stillEntitled(sql, userId, packageIds)) {
         sql.exec(
-          "UPDATE pairings SET state = 'denied', deny_reason = 'confirmation_no_longer_valid' WHERE pairing_id = ?",
+          "UPDATE pairings SET state = 'denied', deny_reason = ? WHERE pairing_id = ?",
+          CONFIRMATION_LAPSED,
           row.pairing_id,
         );
         events = [
@@ -869,7 +871,7 @@ export class CoordinatorCore {
             {
               type: 'pairing.denied',
               record: { type: 'pairing', id: row.pairing_id, version: bump() },
-              payload: { kind: row.kind, reason: 'confirmation_no_longer_valid' },
+              payload: { kind: row.kind, reason: CONFIRMATION_LAPSED },
             },
             origin,
           ),

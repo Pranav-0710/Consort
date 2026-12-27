@@ -18,6 +18,7 @@ import {
 } from '../membership/store.js';
 import type { Principal } from '../mutations/principal.js';
 import { defineHandler, type AnyHandler, type MutationContext } from '../mutations/registry.js';
+import { CONFIRMATION_LAPSED, denyConfirmedPairings } from '../pairing/store.js';
 
 type MemberChange = MutationContext<'member.set_role'> | MutationContext<'member.remove'>;
 
@@ -170,6 +171,13 @@ const removeMember = defineHandler({
       context.now,
     );
     revokeMemberCredentials(context.sql, target, context.now);
+    for (const { pairing_id: id, kind } of denyConfirmedPairings(context.sql, target, context.now)) {
+      context.emit({
+        type: 'pairing.denied',
+        record: { type: 'pairing', id, version: context.bumpRecord(id) },
+        payload: { kind, reason: CONFIRMATION_LAPSED },
+      });
+    }
     revokeInvitationsBy(context, target);
     keepAnAdmin(context, target);
     return { result: { membership_policy_version: raisePolicy(context.sql) } };

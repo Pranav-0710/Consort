@@ -786,6 +786,90 @@ describe('using a paired credential', () => {
   });
 });
 
+describe('removing a member who confirmed a pairing the device has not collected', () => {
+  const confirmed = async (w: World, p: Project, who: Human, packageId: string) => {
+    const codes = await started(w);
+    const seen = await reviewed(w, who, codes.user_code);
+    ok(
+      decide(
+        p,
+        who,
+        'pairing.confirm',
+        { pairing_id: seen.pairing_id, package_ids: [packageId] },
+        { record_version: seen.record_version },
+      ),
+    );
+    return { ...codes, pairing_id: seen.pairing_id };
+  };
+  const remove = (w: World, p: Project) =>
+    ok(w.send(p, ANA, 'member.remove', { user_id: BEN.user_id, reason: 'Left the team.' }));
+  const stored = (p: Project, id: string) =>
+    p.storage.db
+      .prepare(
+        `SELECT p.state, p.decided_by, p.deny_reason, r.version
+         FROM pairings p JOIN records r ON r.id = p.pairing_id WHERE p.pairing_id = ?`,
+      )
+      .get(id);
+
+  it('denies it for good, so adding them back does not let the device collect', async () => {
+    const { w, p, backend } = setup();
+    const pairing = await confirmed(w, p, BEN, backend);
+    remove(w, p);
+    w.join(p, ANA, BEN, 'contributor');
+    expect((await poll(w, pairing.device_code)).body).toEqual({ status: 'denied' });
+    expect(p.storage.db.prepare('SELECT count(*) AS n FROM credentials').get()).toEqual({ n: 0 });
+  });
+
+  it('denies it in the same change, with a new record version and one event', async () => {
+    const { w, p, backend } = setup();
+    const pairing = await confirmed(w, p, BEN, backend);
+    expect(stored(p, pairing.pairing_id)).toMatchObject({ state: 'confirmed', version: 2 });
+    remove(w, p);
+    expect(stored(p, pairing.pairing_id)).toEqual({
+      state: 'denied',
+      decided_by: BEN.user_id,
+      deny_reason: 'confirmation_no_longer_valid',
+      version: 3,
+    });
+    await poll(w, pairing.device_code);
+    const denied = eventsOf(p).filter((event) => event.type === 'pairing.denied');
+    expect(denied).toHaveLength(1);
+    expect(denied[0]).toMatchObject({ record_id: pairing.pairing_id });
+    expect(JSON.parse(denied[0]!.payload)).toEqual({
+      kind: 'adapter',
+      reason: 'confirmation_no_longer_valid',
+    });
+  });
+
+  it("leaves other people's pairings and undecided requests alone", async () => {
+    const { w, p, frontend } = setup();
+    const anas = await confirmed(w, p, ANA, frontend);
+    const undecided = await started(w);
+    remove(w, p);
+    expect((await poll(w, anas.device_code)).body).toMatchObject({ status: 'issued' });
+    expect((await poll(w, undecided.device_code)).body).toMatchObject({ status: 'pending' });
+  });
+
+  it('leaves it confirmed when the removal is refused', async () => {
+    const { w, p, frontend } = setup();
+    const anas = await confirmed(w, p, ANA, frontend);
+    expect(w.send(p, ANA, 'member.remove', { user_id: ANA.user_id, reason: 'Leaving.' })).toMatchObject({
+      ok: false,
+      error: { code: 'last_admin' },
+    });
+    expect((await poll(w, anas.device_code)).body).toMatchObject({ status: 'issued' });
+  });
+
+  it('leaves one that had already expired as expired', async () => {
+    const { w, p, backend } = setup();
+    const pairing = await confirmed(w, p, BEN, backend);
+    w.time.advance(DEFAULT_PAIRING_CONFIG.codeLifetimeMs);
+    remove(w, p);
+    expect((await poll(w, pairing.device_code)).body).toEqual({ status: 'expired' });
+    expect(eventsOf(p).filter((event) => event.type === 'pairing.denied')).toEqual([]);
+  });
+});
+
 describe('secret hygiene', () => {
   afterEach(() => vi.restoreAllMocks());
 

@@ -112,9 +112,9 @@ export function queueIndexUpdate(
 
 /**
  * Revokes a removed member's paired credentials (#21), in the transaction that removes them, so
- * none authenticates again. A pairing they confirmed but whose device has not claimed it yet is
- * denied when the device polls, because the confirmation no longer holds. Closing the credentials'
- * sockets, cancelling their deliveries and the revocation events arrive with #22.
+ * none authenticates again. Pairings they confirmed that no device has claimed yet have no
+ * credential here; `denyConfirmedPairings` ends those. Closing the credentials' sockets,
+ * cancelling their deliveries and the revocation events arrive with #22.
  */
 export function revokeMemberCredentials(sql: SqlPort, userId: string, now: string): void {
   sql.exec(

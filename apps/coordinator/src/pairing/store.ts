@@ -78,6 +78,30 @@ export function deleteExpiredRequests(sql: SqlPort, now: string): void {
   sql.exec("DELETE FROM pairings WHERE state = 'pending' AND expires_at <= ?", now);
 }
 
+/** Why a pairing someone confirmed was denied without a decision to deny it. */
+export const CONFIRMATION_LAPSED = 'confirmation_no_longer_valid';
+
+/**
+ * Denies the pairings a person confirmed whose device has not claimed its credential yet, and
+ * returns them. Removing a member calls it (#21): the check at the next poll would miss someone
+ * removed and added back before then. The caller bumps their records and writes their events.
+ */
+export function denyConfirmedPairings(
+  sql: SqlPort,
+  userId: string,
+  now: string,
+): readonly { readonly pairing_id: string; readonly kind: PairingKind }[] {
+  return sql
+    .exec<{ pairing_id: string; kind: PairingKind }>(
+      `UPDATE pairings SET state = 'denied', deny_reason = ?
+       WHERE decided_by = ? AND state = 'confirmed' AND expires_at > ? RETURNING pairing_id, kind`,
+      CONFIRMATION_LAPSED,
+      userId,
+      now,
+    )
+    .toArray();
+}
+
 /** A new credential of the kind pairing was asked for, with its ID and hash. */
 export function newCredential(kind: PairingKind): {
   readonly id: string;
