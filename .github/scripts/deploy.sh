@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Deploys the checked-out commit to one environment, then checks that this version is the one
-# answering. Refuses to put back an older commit than the environment runs, or one with fewer storage
-# migrations. Needs the full git history.
+# answering. Refuses to put back an older commit than the environment runs, or one without the
+# storage migrations that commit has. Needs the full git history.
 # Called by deploy-staging.yml and deploy-demo.yml. Settings: docs/runbooks/ENVIRONMENTS.md.
 #
 #   DEPLOY_ENV      staging or demo, as named in apps/coordinator/wrangler.jsonc
@@ -33,11 +33,10 @@ printf '%s\n' "$DEPLOY_COMMIT" > apps/web/dist/site/version.txt
 ATTEMPTS="${SMOKE_ATTEMPTS:-12}"
 DELAY="${SMOKE_DELAY:-5}"
 
-# How many migrations a commit gives project storage, or 0 if they can't be read. The Directory's are
-# not counted: it can read a newer schema when that schema allows it.
-# shortcut: a count misses a renamed or replaced migration, compare names if that ever happens
+# The names of a commit's project migrations, in order, or nothing if they can't be read. The
+# Directory's are left out: it can read a newer schema when that schema allows it.
 migrations() {
-  git show "$1:apps/coordinator/src/db/migrations.ts" | grep -cE '^ +version: [0-9]+,' || true
+  git show "$1:apps/coordinator/src/db/migrations.ts" | grep -oE "^ +name: '[^']+'" || true
 }
 
 # An older commit can't open storage that a newer one has migrated, so an environment only moves
@@ -55,11 +54,12 @@ if [ "$code" = 404 ]; then
 elif [ "$code" = 200 ] && [[ "$live" =~ ^[0-9a-f]{40}$ ]]; then
   git merge-base --is-ancestor "$live" "$DEPLOY_COMMIT" ||
     fail "$DEPLOY_ENV runs $live, and ${DEPLOY_COMMIT:0:12} does not come after it. See ENVIRONMENTS.md, 'If a deploy fails'."
-  # A commit that reverts a migration comes after the running one, but can't open what it migrated.
+  # A commit that reverts, replaces or renames a migration comes after the running one, but can't open
+  # what it migrated. So the running commit's names must be the start of the new commit's list.
   before="$(migrations "$live")"
   after="$(migrations "$DEPLOY_COMMIT")"
-  { [ "$before" -gt 0 ] && [ "$after" -ge "$before" ]; } ||
-    fail "$DEPLOY_ENV runs $before storage migrations, and ${DEPLOY_COMMIT:0:12} has $after. See ENVIRONMENTS.md, 'If a deploy fails'."
+  { [ -n "$before" ] && [[ "$after" == "$before"* ]]; } ||
+    fail "${DEPLOY_COMMIT:0:12} doesn't keep the storage migrations of ${live:0:12}, which $DEPLOY_ENV runs, or they can't be read. See ENVIRONMENTS.md, 'If a deploy fails'."
   echo "$DEPLOY_ENV runs ${live:0:12}, which ${DEPLOY_COMMIT:0:12} includes."
 else
   fail "Can't tell which version $DEPLOY_ENV runs, so nothing was deployed. See ENVIRONMENTS.md, 'If a deploy fails'."

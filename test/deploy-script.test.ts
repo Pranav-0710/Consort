@@ -11,6 +11,8 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 const SCRIPT = '.github/scripts/deploy.sh';
 const MIGRATIONS = 'apps/coordinator/src/db/migrations.ts';
+/** The line naming a migration, as deploy.sh reads it. */
+const NAME = /^ +name: '[^']+',$/gm;
 const real = (path: string) => readFileSync(fileURLToPath(new URL(`../${path}`, import.meta.url)), 'utf8');
 
 // The environment is one file, $LIVE, holding the version.txt it serves. Without it, nothing is deployed.
@@ -37,11 +39,11 @@ describe.skipIf(process.platform === 'win32')('deploy.sh', () => {
     writeFileSync(join(dir, path), text, { mode: 0o755 });
   };
   const git = (...args: string[]) =>
-    execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@example.test', ...args], {
-      cwd: dir,
-      encoding: 'utf8',
-      stdio: 'pipe',
-    }).trim();
+    execFileSync(
+      'git',
+      ['-c', 'user.name=test', '-c', 'user.email=test@example.test', '-c', 'commit.gpgsign=false', ...args],
+      { cwd: dir, encoding: 'utf8', stdio: 'pipe' },
+    ).trim();
   const commit = () => {
     git('add', '.');
     git('commit', '-q', '--allow-empty', '-m', 'change');
@@ -100,30 +102,36 @@ describe.skipIf(process.platform === 'win32')('deploy.sh', () => {
     expect(running()).toBe(newer);
   });
 
-  it('deploys an ordinary revert, but refuses to revert a storage migration', () => {
-    write(MIGRATIONS, real(MIGRATIONS).replace(/^ +version: 1,$/m, ''));
-    commit();
-    write(MIGRATIONS, real(MIGRATIONS));
+  it('deploys a new migration and an ordinary revert, but refuses to revert or replace a migration', () => {
+    const migrations = real(MIGRATIONS);
+    const last = migrations.match(NAME)!.at(-1)!;
+    write(MIGRATIONS, migrations.replace(last, ''));
+    const base = commit();
+    write(MIGRATIONS, migrations);
     const migration = commit();
     write('page.txt', 'a mistake');
     const mistake = commit();
     const ordinary = revert(mistake);
-    const dropsMigration = revert(migration);
+    const reverted = revert(migration);
+    // The next migration written after that revert takes the same number.
+    write(MIGRATIONS, migrations.replace(last, "    name: 'another',"));
+    const replaced = commit();
 
-    expect(deploy(mistake).status).toBe(0);
-    expect(deploy(ordinary).status).toBe(0);
-    const refused = deploy(dropsMigration);
-    expect(refused.status).toBe(1);
-    expect(refused.stdout).toContain('storage migrations');
-    expect(running()).toBe(ordinary);
+    for (const allowed of [base, mistake, ordinary]) expect(deploy(allowed).status).toBe(0);
+    for (const sha of [reverted, replaced]) {
+      const refused = deploy(sha);
+      expect(refused.status).toBe(1);
+      expect(refused.stdout).toContain('storage migrations');
+      expect(running()).toBe(ordinary);
+    }
   });
 
-  it('refuses when it cannot count the migrations', () => {
+  it('refuses when it cannot read the migrations', () => {
     write(MIGRATIONS, 'export const MIGRATIONS = [];\n');
-    const uncounted = commit();
+    const unreadable = commit();
     const next = commit();
-    expect(deploy(uncounted).status).toBe(0);
+    expect(deploy(unreadable).status).toBe(0);
     expect(deploy(next).status).toBe(1);
-    expect(running()).toBe(uncounted);
+    expect(running()).toBe(unreadable);
   });
 });
