@@ -1,0 +1,50 @@
+# Scans the logs of every deploy for credentials, with the same rules as CI's secret-scan (#18, H12).
+# It runs after the deploy ends, because GitHub offers a run's full logs only then. This repository
+# is public, so its logs are too: a finding means rotate first (docs/runbooks/SECRET_EXPOSURE.md).
+name: Deploy log scan
+
+on:
+  workflow_run:
+    workflows: [Deploy staging, Deploy demo]
+    types: [completed]
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  scan:
+    name: deploy-log-scan
+    if: github.event.workflow_run.conclusion != 'skipped'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The same pinned version as secret-scan in ci.yml. Change them together.
+      - name: Install gitleaks
+        env:
+          VERSION: 8.30.1
+          SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+        run: |
+          curl -sSfL -o gitleaks.tar.gz "https://github.com/gitleaks/gitleaks/releases/download/v${VERSION}/gitleaks_${VERSION}_linux_x64.tar.gz"
+          echo "${SHA256}  gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf gitleaks.tar.gz gitleaks
+          rm gitleaks.tar.gz
+      - name: Download the deploy's logs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$ATTEMPT/logs" > "$RUNNER_TEMP/logs.zip"
+          mkdir "$RUNNER_TEMP/logs"
+          unzip -q "$RUNNER_TEMP/logs.zip" -d "$RUNNER_TEMP/logs"
+          COUNT="$(find "$RUNNER_TEMP/logs" -type f -size +0 | wc -l)"
+          echo "Log files to scan: $COUNT"
+          # An empty download must not pass as a clean scan.
+          [ "$COUNT" -gt 0 ]
+      - name: Scan them
+        run: ./gitleaks dir "$RUNNER_TEMP/logs" --config .gitleaks.toml --redact --verbose --exit-code 1
