@@ -11,6 +11,8 @@ Local adapter for Claude Code: a daemon with a durable inbox and outbox, the std
 | Command | What it does |
 | --- | --- |
 | `consort daemon` | Runs the local daemon in the foreground until stopped. Only one runs per user and data folder. |
+| `consort pair <project-url>` | Pairs this computer with a project. It shows a code to enter in the project's connection panel, waits for approval and stores the credential in a private file. It never prints the credential. A running daemon connects at once. |
+| `consort unpair <project>` | Deletes the project's credential from this computer and disconnects. The coordinator still accepts that credential until it can be revoked there (#22). |
 | `consort status` | Prints the daemon's health, connection state, cursor positions, queue depths and last error. It never prints credentials, tokens, cursor strings or the text of items and commands. |
 
 Run `npm run build` before using `consort`. The command is a small committed launcher, `bin/consort.js`, that loads the built code from `dist/`. npm links it at install time, before anything is built, and it says so if the build is missing.
@@ -21,6 +23,7 @@ Run `npm run build` before using `consort`. The command is a small committed lau
 | --- | --- |
 | `src/store/` | `paths.ts` finds the per-user data folder and makes it private. `store.ts` is the local SQLite store. |
 | `src/daemon/` | `daemon.ts` receives inbox frames, stores them before acknowledging, and queues commands and reports. |
+| `src/connection/` | `credentials.ts` keeps the credential files. `link.ts` connects one project and reconnects it. `sender.ts` sends the outbox. |
 | `src/ipc/` | The local IPC server and client, and the endpoint and token they share. |
 | `src/cli/` | The `consort` command. |
 | `bin/` | The committed launcher npm links as `consort`. |
@@ -34,7 +37,16 @@ Run `npm run build` before using `consort`. The command is a small committed lau
 - Queues are bounded. Each run's inbox has its own limit, so one abandoned run can't block the others. Optional reports may not use the room reserved for commands. A full outbox refuses the new entry and drops nothing already queued.
 - If the store cannot be written, the daemon stops acknowledging and reporting receipt, and `consort status` shows `recovery_needed` until it is restarted.
 
-The coordinator connection arrives in #28. Until then the daemon has no link, so nothing is sent or acknowledged. MCP tools and hooks arrive in #29 and #39.
+## How the daemon connects
+
+- **Connecting.** For each paired project the daemon opens the credential's connection, which raises its generation, then follows the inbox of each registered run from its stored cursor. `connected` means that the runs' inboxes are up to date on this computer. It never means that an agent has read anything. If a run's inbox on this computer is full, that run is not followed until the next connection, and the state shows `inbox_full` as its error. Runs registered while the daemon is connected are followed from the next connection.
+- **Reconnecting.** All runs of a project share one generation, so a lost connection is closed and opened as a whole. The wait starts at 1 second, doubles up to 5 minutes and is varied so that adapters don't return together. After 20 failed attempts in a row the daemon stops and `consort status` shows `needs_attention`. Those numbers are provisional (#69).
+- **Context.** Every new connection marks each local run `context_refresh_needed`, until its next context generation starts.
+- **Another daemon took over.** If the same credential connects elsewhere, this daemon shows `needs_attention` and does not take the connection back.
+- **Pair again.** If access is revoked, or the project was restored from a backup, the daemon stops and `consort status` says to pair again. After a restore it also deletes the cursors and the credential. Items already delivered stay.
+- **Sending.** The command window is stored before a request is sent. If the answer is lost, the daemon asks the coordinator for the outcome, and sends the request again only if the coordinator never saw it and its first window is still open. Otherwise the entry is held as `needs_reconciliation`. A report from an earlier context is held as `stale_context` (#59). Held entries are never sent again, and `consort status` counts them. A command that the coordinator refuses, or that was queued for a run that has since ended, is removed and leaves only a log line.
+
+Nothing registers a run until #29, so until then a paired daemon connects but receives nothing. The coordinator accepts `delivery.observe` from #35, and reports wait in the outbox until then. MCP tools and hooks arrive in #29 and #39.
 
 ## Local security
 
@@ -43,7 +55,7 @@ The coordinator connection arrives in #28. Until then the daemon has no link, so
   - On macOS and Linux the folder is mode 0700. The store, token and endpoint files are 0600.
   - On Windows the folder's access list is cut down to one allow entry for the current user's SID. Inherited entries and any explicit entry for another account are removed, and files in the folder inherit only from it. Checks compare SIDs, not localized account names.
   - The daemon checks the folder and its token file before it starts, and refuses to run if anyone else can read them.
-- **Credentials.** The store holds only the path to each project's credential file, never the credential.
+- **Credentials.** Each project's credential is in its own private file in the data folder. The store holds only the path to it. The daemon sends it only to the address the project was paired with, over HTTPS (or HTTP on this computer), and never follows a redirect.
 - **IPC endpoint.** A unix socket in the data folder (or under a random name in the temp folder when the data folder's path is too long for a socket), or a named pipe on Windows. Its name is random for each start and recorded in `daemon.endpoint` in the data folder, so another account can't predict it and claim it first.
 - **Proof, not passwords.** Node can't restrict who opens a Windows named pipe, so every call proves it holds the token from `ipc-token` in the data folder. It sends an HMAC of a fresh nonce under the token, never the token itself. A call without a valid proof, or reusing a nonce, is refused before anything runs. Every reply carries the daemon's own proof for the same nonce, and callers accept no other answer. The daemon writes a new token each time it starts, and publishes the token and endpoint only once it is listening.
 - **Limits.** A connection must send an authorized request within one second or it is closed. Connections and request lines are capped.
@@ -51,7 +63,7 @@ The coordinator connection arrives in #28. Until then the daemon has no link, so
 
 ### Known limits
 
-- **Request parameters are not secret on Windows.** Pipe names can be listed while the daemon runs, and `daemon.endpoint` outlives a crash. Another account that claims a dead daemon's pipe gets no answer accepted, but it does see the request's parameters. Today's methods (`ping`, `status`) send none. Before MCP tools and hooks (#29, #39) send arguments, the client must check the daemon's proof before it sends parameters, and the proofs must cover parameters and results.
+- **Request parameters are not secret on Windows.** Pipe names can be listed while the daemon runs, and `daemon.endpoint` outlives a crash. Another account that claims a dead daemon's pipe gets no answer accepted, but it does see the request's parameters. Today's methods (`ping`, `status`, `reload`) send none. Before MCP tools and hooks (#29, #39) send arguments, the client must check the daemon's proof before it sends parameters, and the proofs must cover parameters and results.
 - **Local denial of service.** Another account that has listed the pipe name can hold connection slots until each one's authorization deadline. It can make hooks see `daemon_unavailable`, but it can't read or change anything.
 - **No direct reads of the store.** The store is held in exclusive locking mode, so no other process can read it, not even read-only. Hooks and MCP tools read local state through IPC.
 
@@ -66,4 +78,4 @@ Node 22 marks it experimental and prints a warning when it loads. `consort` filt
 
 ## Tests
 
-`npm test -w @consort/adapter-claude` typechecks `test/` and runs the tests against a fake coordinator link, in temporary data folders. The tests that check folder privacy use `icacls` on Windows and file modes elsewhere.
+`npm test -w @consort/adapter-claude` typechecks `test/` and runs the tests against a fake coordinator, in temporary data folders. The tests that check folder privacy use `icacls` on Windows and file modes elsewhere.

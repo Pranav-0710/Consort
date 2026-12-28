@@ -18,7 +18,7 @@
 //     its payload
 //   - runs: the Claude Code runs this daemon serves
 //   - hook_metrics: how long hook calls took, for the overhead budget
-import { canonicalPayloadHash } from '@consort/protocol';
+import { canonicalPayloadHash, type CommandWindow, type InboxItem } from '@consort/protocol';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -89,6 +89,14 @@ const MIGRATIONS: readonly (readonly string[])[] = [
   // The run's context generation when each item was received, so a receipt report queued later
   // still names the generation the item arrived under.
   ['ALTER TABLE inbox ADD COLUMN context_generation INTEGER NOT NULL DEFAULT 0'],
+  // The coordinator link (#28). An entry's window is saved before it is first sent, so after a
+  // crash the daemon still knows that it may have arrived, and until when it may be sent again.
+  [
+    "ALTER TABLE outbox ADD COLUMN state TEXT NOT NULL DEFAULT 'queued' CHECK (state IN ('queued', 'stale_context', 'needs_reconciliation'))",
+    'ALTER TABLE outbox ADD COLUMN command_window TEXT',
+    'ALTER TABLE runs ADD COLUMN context_refresh_needed INTEGER NOT NULL DEFAULT 0',
+    'ALTER TABLE runs ADD COLUMN ended INTEGER NOT NULL DEFAULT 0',
+  ],
 ];
 
 export interface StoreLimits {
@@ -157,6 +165,18 @@ export interface OutboxEntry {
   readonly payload: unknown;
   readonly attempts: number;
   readonly created_at: string;
+  /** The window it was first sent under, or null if it was never sent. */
+  readonly command_window: CommandWindow | null;
+}
+
+/** Why an entry is kept but never sent again: for #59, or for a person to inspect. */
+export type HeldState = 'stale_context' | 'needs_reconciliation';
+
+export interface LocalRun {
+  readonly run_id: string;
+  readonly checkout_id: string | null;
+  /** The connection was reopened, so the next hook must start a new context generation (#29). */
+  readonly context_refresh_needed: boolean;
 }
 
 export interface NewOutboxEntry {
@@ -320,6 +340,52 @@ export class LocalStore {
     });
   }
 
+  /**
+   * Restarts a run's subscription from a snapshot. The items it carries were never delivered and
+   * will not be sent again, so they are stored with its cursor in one transaction. Items already
+   * held stay: the coordinator settled them, so this is their only copy.
+   */
+  persistSnapshot(
+    run: { readonly project_id: string; readonly run_id: string },
+    snapshot: {
+      readonly recovery_epoch: string;
+      readonly cursor: string;
+      readonly inbox: readonly InboxItem[];
+    },
+    now: string,
+  ): void {
+    this.#transaction(() => {
+      for (const item of snapshot.inbox) {
+        // Their report waits for `queueReceipt`. A snapshot names no inbox position, so they sort
+        // after what is held. The coordinator bounds them, so `maxInbox` does not apply.
+        this.#db
+          .prepare(
+            `INSERT INTO inbox (item_id, project_id, run_id, seq, type, item, context_generation, received_at)
+             SELECT ?, ?, ?, coalesce(max(seq), 0), ?, ?, ?, ? FROM inbox WHERE project_id = ? AND run_id = ?
+             ON CONFLICT (item_id) DO NOTHING`,
+          )
+          .run(
+            item.item_id,
+            run.project_id,
+            run.run_id,
+            item.type,
+            JSON.stringify(item),
+            this.contextGeneration(run.run_id),
+            now,
+            run.project_id,
+            run.run_id,
+          );
+      }
+      this.#db
+        .prepare(
+          `INSERT OR REPLACE INTO cursors
+             (project_id, run_id, recovery_epoch, last_seq, cursor, from_snapshot, updated_at)
+           VALUES (?, ?, ?, 0, ?, 1, ?)`,
+        )
+        .run(run.project_id, run.run_id, snapshot.recovery_epoch, snapshot.cursor, now);
+    });
+  }
+
   /** Items whose receipt report is still waiting for outbox room, oldest first. */
   waitingReceipts(limit: number): WaitingReceipt[] {
     return this.#db
@@ -341,7 +407,7 @@ export class LocalStore {
 
   inboxItems(projectId: string, runId: string): { readonly item_id: string; readonly seq: number }[] {
     return this.#db
-      .prepare('SELECT item_id, seq FROM inbox WHERE project_id = ? AND run_id = ? ORDER BY seq')
+      .prepare('SELECT item_id, seq FROM inbox WHERE project_id = ? AND run_id = ? ORDER BY seq, rowid')
       .all(projectId, runId) as { item_id: string; seq: number }[];
   }
 
@@ -367,10 +433,14 @@ export class LocalStore {
     });
   }
 
+  /** Entries still to be sent, oldest first. Held ones are left out. */
   outbox(): OutboxEntry[] {
     return (
       this.#db
-        .prepare('SELECT request_id, project_id, kind, payload, attempts, created_at FROM outbox ORDER BY id')
+        .prepare(
+          `SELECT request_id, project_id, kind, payload, attempts, created_at, command_window
+           FROM outbox WHERE state = 'queued' ORDER BY id`,
+        )
         .all() as {
         request_id: string;
         project_id: string;
@@ -378,8 +448,34 @@ export class LocalStore {
         payload: string;
         attempts: number;
         created_at: string;
+        command_window: string | null;
       }[]
-    ).map((row) => ({ ...row, payload: JSON.parse(row.payload) as unknown }));
+    ).map((row) => ({
+      ...row,
+      payload: JSON.parse(row.payload) as unknown,
+      command_window: row.command_window === null ? null : (JSON.parse(row.command_window) as CommandWindow),
+    }));
+  }
+
+  /** Call before each send. The window is the first one: a resend may use no other (rule H04). */
+  markSending(requestId: string, window: CommandWindow): void {
+    this.#db
+      .prepare('UPDATE outbox SET command_window = ?, attempts = attempts + 1 WHERE request_id = ?')
+      .run(JSON.stringify(window), requestId);
+  }
+
+  /** The coordinator refused it without recording anything, so it counts as never sent. */
+  markUnsent(requestId: string): void {
+    this.#db.prepare('UPDATE outbox SET command_window = NULL WHERE request_id = ?').run(requestId);
+  }
+
+  removeOutbox(requestId: string): void {
+    this.#db.prepare('DELETE FROM outbox WHERE request_id = ?').run(requestId);
+  }
+
+  // shortcut: held entries keep their outbox room, release it when #59 ingests them.
+  holdOutbox(requestId: string, state: HeldState): void {
+    this.#db.prepare('UPDATE outbox SET state = ? WHERE request_id = ?').run(state, requestId);
   }
 
   /** Records the link's state. `error` must be a short code; anything else is stored as `error`. */
@@ -436,9 +532,42 @@ export class LocalStore {
         `INSERT INTO runs (run_id, project_id, context_generation, checkout_id, updated_at) VALUES (?, ?, ?, ?, ?)
          ON CONFLICT (run_id) DO UPDATE SET project_id = excluded.project_id,
            context_generation = excluded.context_generation, checkout_id = excluded.checkout_id,
+           context_refresh_needed = 0,
            updated_at = excluded.updated_at`,
       )
       .run(run.run_id, run.project_id, run.context_generation, run.checkout_id ?? null, now);
+  }
+
+  /** A project's runs that have not ended. */
+  runs(projectId: string): LocalRun[] {
+    return (
+      this.#db
+        .prepare(
+          'SELECT run_id, checkout_id, context_refresh_needed FROM runs WHERE project_id = ? AND ended = 0 ORDER BY run_id',
+        )
+        .all(projectId) as { run_id: string; checkout_id: string | null; context_refresh_needed: number }[]
+    ).map((row) => ({ ...row, context_refresh_needed: row.context_refresh_needed === 1 }));
+  }
+
+  setCheckout(runId: string, checkoutId: string): void {
+    this.#db.prepare('UPDATE runs SET checkout_id = ? WHERE run_id = ?').run(checkoutId, runId);
+  }
+
+  /** The coordinator ended this run: stop following it. Its items stay. */
+  endRun(runId: string): void {
+    this.#db.prepare('UPDATE runs SET ended = 1 WHERE run_id = ?').run(runId);
+  }
+
+  markContextRefresh(projectId: string): void {
+    this.#db.prepare('UPDATE runs SET context_refresh_needed = 1 WHERE project_id = ?').run(projectId);
+  }
+
+  /** Ends the project's runs and discards their cursors: a new credential can use neither. */
+  forgetConnection(projectId: string): void {
+    this.#transaction(() => {
+      this.#db.prepare('DELETE FROM cursors WHERE project_id = ?').run(projectId);
+      this.#db.prepare('UPDATE runs SET ended = 1 WHERE project_id = ?').run(projectId);
+    });
   }
 
   contextGeneration(runId: string): number {
@@ -465,12 +594,18 @@ export class LocalStore {
     readonly outbox_commands: number;
     readonly outbox_reports: number;
     readonly receipts_waiting: number;
+    readonly outbox_held: number;
   } {
     return {
       inbox: this.#count("SELECT count(*) AS n FROM inbox WHERE state = 'received'"),
-      outbox_commands: this.#count("SELECT count(*) AS n FROM outbox WHERE kind = 'command'"),
-      outbox_reports: this.#count("SELECT count(*) AS n FROM outbox WHERE kind = 'report'"),
+      outbox_commands: this.#count(
+        "SELECT count(*) AS n FROM outbox WHERE kind = 'command' AND state = 'queued'",
+      ),
+      outbox_reports: this.#count(
+        "SELECT count(*) AS n FROM outbox WHERE kind = 'report' AND state = 'queued'",
+      ),
       receipts_waiting: this.#count('SELECT count(*) AS n FROM inbox WHERE receipt_queued = 0'),
+      outbox_held: this.#count("SELECT count(*) AS n FROM outbox WHERE state <> 'queued'"),
     };
   }
 

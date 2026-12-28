@@ -14,12 +14,18 @@ const USAGE = `Usage: consort <command>
 
 Commands:
   daemon   Run the local adapter daemon in the foreground
+  pair     Pair this computer with a project: consort pair <project-url>
+  unpair   Delete a project's credential: consort unpair <project>
   status   Show the daemon's connection, cursors, queues and last error`;
 
 async function main(argv: readonly string[]): Promise<number> {
   switch (argv[0]) {
     case 'daemon':
       return (await import('./daemon.js')).runDaemon();
+    case 'pair':
+      return (await import('./pair.js')).runPair(argv[1]);
+    case 'unpair':
+      return (await import('./unpair.js')).runUnpair(argv[1]);
     case 'status':
       return (await import('./status.js')).runStatus();
     case undefined:

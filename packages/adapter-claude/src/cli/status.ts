@@ -6,6 +6,12 @@ import type { DaemonStatus } from '../daemon/daemon.js';
 import { callDaemon } from '../ipc/client.js';
 import { dataDir as defaultDataDir } from '../store/paths.js';
 
+/** What a person must do about a state that does not pass by itself. */
+const ACTIONS: Readonly<Record<string, string>> = {
+  needs_attention: '. Restart the daemon to connect again.',
+  pairing_required: '. Pair again with: consort pair <project-url>',
+};
+
 export function formatStatus(status: DaemonStatus): string {
   const lines = [`health: ${status.health}`];
   if (status.connections.length === 0) {
@@ -14,7 +20,8 @@ export function formatStatus(status: DaemonStatus): string {
     for (const c of status.connections) {
       const generation = c.connection_generation === null ? '' : ` (generation ${c.connection_generation})`;
       const error = c.last_error === null ? '' : `, last error ${c.last_error}`;
-      lines.push(`connection ${c.project_id}: ${c.state}${generation}${error}`);
+      const action = ACTIONS[c.state] ?? '';
+      lines.push(`connection ${c.project_id}: ${c.state}${generation}${error}${action}`);
     }
   }
   if (status.cursors.length === 0) {
@@ -25,6 +32,7 @@ export function formatStatus(status: DaemonStatus): string {
   const q = status.queues;
   lines.push(`queues: inbox ${q.inbox}, outbox ${q.outbox_commands} commands, ${q.outbox_reports} reports`);
   if (q.receipts_waiting > 0) lines.push(`receipts waiting for outbox room: ${q.receipts_waiting}`);
+  if (q.outbox_held > 0) lines.push(`held, never sent again: ${q.outbox_held}`);
   lines.push(`last error: ${status.last_error ?? 'none'}`);
   return lines.join('\n');
 }
