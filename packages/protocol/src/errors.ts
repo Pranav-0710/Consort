@@ -47,6 +47,12 @@ export const ERROR_MESSAGES = {
   connection_fenced:
     'A newer connection for this run exists. This connection can no longer change run state.',
   cross_project_reference: 'The command refers to a record in another project.',
+  // Runs and connections (#24)
+  scope_violation: 'This credential does not cover that work package. Pair again to change what it covers.',
+  checkout_mismatch:
+    'The checkout is of a different repository from this project. Check which folder the agent is running in.',
+  run_not_active:
+    'This run was detached or replaced by a newer one. Its history is kept, but it can no longer act. Register a new run.',
   // Membership (#20)
   invitation_invalid:
     'This invitation link is not valid for this project, or it has expired, been revoked or been used.',

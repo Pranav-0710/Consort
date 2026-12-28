@@ -41,6 +41,8 @@ export interface CatalogueEntry {
 }
 
 const HUMAN = ['human'] as const;
+/** A paired adapter acting for itself, not as one of its runs. */
+const ADAPTER = ['adapter'] as const;
 const AGENT = ['agent_run'] as const;
 const PARTICIPANT = ['human', 'agent_run'] as const;
 
@@ -154,6 +156,21 @@ export const CATALOGUE: { readonly [T in CommandType]: CatalogueEntry } = {
     placeholderFor: '#41',
   },
 
+  // An adapter's connection and its runs (#24). The coordinator limits `run.register` to the
+  // packages the credential covers.
+  'connection.open': {
+    principals: ADAPTER,
+    minRole: 'contributor',
+    ownership: 'none',
+    requiredVersions: [],
+  },
+  'run.register': {
+    principals: ADAPTER,
+    minRole: 'contributor',
+    ownership: 'none',
+    requiredVersions: [],
+  },
+
   // A run's own reports
   'plan.publish': {
     principals: AGENT,
@@ -179,14 +196,12 @@ export const CATALOGUE: { readonly [T in CommandType]: CatalogueEntry } = {
     minRole: 'contributor',
     ownership: 'own_run',
     requiredVersions: [],
-    placeholderFor: '#24',
   },
   'run.detach': {
     principals: PARTICIPANT,
     minRole: 'contributor',
     ownership: 'run_or_its_human',
     requiredVersions: ['record_version'],
-    placeholderFor: '#67',
   },
   'report.ingest_historical': {
     principals: PARTICIPANT,

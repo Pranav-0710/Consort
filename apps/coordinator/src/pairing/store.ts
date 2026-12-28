@@ -20,7 +20,7 @@ import { first, type SqlPort } from '../db/sql.js';
 import { activeMember, policyVersion } from '../membership/store.js';
 import { newId } from '../mutations/ids.js';
 import type { Principal } from '../mutations/principal.js';
-import type { AuthorityResult } from '../mutations/registry.js';
+import type { Authority, AuthorityResult } from '../mutations/registry.js';
 
 /**
  * Commands an evidence collector may send. Empty until evidence submission exists (#54): until
@@ -155,26 +155,19 @@ export function activeCredential(
 }
 
 /**
- * An evidence collector's standing: its credential is active, the person who confirmed it may
- * still act for every package in its scope, and the command is one collectors may send (none
- * yet). It acts with that person's role, inside the credential's package scope, and never as a
- * run.
+ * What a paired credential of this kind may act on now: it is active, and the person who confirmed
+ * it may still act for every package it covers. It acts with that person's role.
  */
-export function collectorStanding(
+export function credentialStanding(
   sql: SqlPort,
-  principal: Principal,
-  command?: { readonly type: CommandType },
-): AuthorityResult {
-  if (principal.kind !== 'evidence_collector') return { ok: false, error: protocolError('not_a_member') };
-  const credential = activeCredential(sql, { id: principal.collector_id });
-  if (credential?.kind !== 'evidence_collector')
-    return { ok: false, error: protocolError('unauthenticated') };
+  credentialId: string,
+  kind: PairingKind,
+): Extract<AuthorityResult, { ok: false }> | { readonly ok: true; readonly authority: Authority } {
+  const credential = activeCredential(sql, { id: credentialId });
+  if (credential?.kind !== kind) return { ok: false, error: protocolError('unauthenticated') };
   const member = activeMember(sql, credential.user_id);
   if (member === undefined || !stillEntitled(sql, credential.user_id, credential.package_ids)) {
     return { ok: false, error: protocolError('not_a_member') };
-  }
-  if (command !== undefined && !COLLECTOR_COMMANDS.has(command.type)) {
-    return { ok: false, error: protocolError('principal_not_allowed', { field: 'type' }) };
   }
   return {
     ok: true,
@@ -184,4 +177,21 @@ export function collectorStanding(
       scope: new Set(credential.package_ids),
     },
   };
+}
+
+/**
+ * An evidence collector's standing: its credential's, for the commands collectors may send (none
+ * yet). It is never a run.
+ */
+export function collectorStanding(
+  sql: SqlPort,
+  principal: Principal,
+  command?: { readonly type: CommandType },
+): AuthorityResult {
+  if (principal.kind !== 'evidence_collector') return { ok: false, error: protocolError('not_a_member') };
+  const standing = credentialStanding(sql, principal.collector_id, 'evidence_collector');
+  if (standing.ok && command !== undefined && !COLLECTOR_COMMANDS.has(command.type)) {
+    return { ok: false, error: protocolError('principal_not_allowed', { field: 'type' }) };
+  }
+  return standing;
 }

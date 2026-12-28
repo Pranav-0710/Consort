@@ -2,6 +2,7 @@
 // each key here; the type system and a test both check that.
 import type { z } from 'zod';
 
+import { connectionPayloads } from './connection.js';
 import { evidencePayloads } from './evidence.js';
 import { exchangePayloads } from './exchange.js';
 import { handoffPayloads } from './handoff.js';
@@ -13,6 +14,7 @@ import { workPayloads } from './work.js';
 export const COMMAND_PAYLOADS = {
   ...workPayloads,
   ...exchangePayloads,
+  ...connectionPayloads,
   ...runPayloads,
   ...handoffPayloads,
   ...evidencePayloads,
@@ -31,3 +33,4 @@ export function isCommandType(value: string): value is CommandType {
 }
 
 export * from './common.js';
+export { SESSION_ORIGINS, type SessionOrigin } from './connection.js';

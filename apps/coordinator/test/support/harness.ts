@@ -43,7 +43,13 @@ export const WEB_ORIGIN = 'https://consort.test';
 
 export const alice: Principal = { kind: 'human', user_id: ALICE };
 export const blair: Principal = { kind: 'human', user_id: BLAIR };
-export const aliceAgent: Principal = { kind: 'agent_run', user_id: ALICE, connection_id: CONNECTION };
+export const aliceAgent: Principal & { kind: 'agent_run' } = {
+  kind: 'agent_run',
+  user_id: ALICE,
+  connection_id: CONNECTION,
+  connection_generation: 1,
+  run_id: RUN,
+};
 
 /** The stub's read methods, for tests of routes that must never reach them. */
 /** The project methods that only creation, the project list and invitations call (#20). */
@@ -53,6 +59,7 @@ export const NO_PROJECT_CALLS: Pick<
   | 'summary'
   | 'room'
   | 'overview'
+  | 'connections'
   | 'previewInvitation'
   | 'acceptInvitation'
   | 'startPairing'
@@ -64,6 +71,7 @@ export const NO_PROJECT_CALLS: Pick<
   summary: () => Promise.reject(new Error('must not be called')),
   room: () => Promise.reject(new Error('must not be called')),
   overview: () => Promise.reject(new Error('must not be called')),
+  connections: () => Promise.reject(new Error('must not be called')),
   startPairing: () => Promise.reject(new Error('must not be called')),
   reviewPairing: () => Promise.reject(new Error('must not be called')),
   pollPairing: () => Promise.reject(new Error('must not be called')),
@@ -81,6 +89,7 @@ export const NO_READS: Pick<
   | 'summary'
   | 'room'
   | 'overview'
+  | 'connections'
   | 'previewInvitation'
   | 'acceptInvitation'
   | 'startPairing'

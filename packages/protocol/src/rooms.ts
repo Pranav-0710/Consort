@@ -45,7 +45,7 @@ export const PackageViewSchema = z.strictObject({
   owner_version: versionNumber,
   /** The current revision. */
   agreement: AgreementRevisionSchema,
-  /** Runs registered on this package, each with its separate status fields. Empty until #24. */
+  /** The package's active run, with its separate status fields. Empty until #25 assembles them. */
   runs: z.array(RunStatusSchema),
 });
 export type PackageView = z.infer<typeof PackageViewSchema>;
@@ -85,7 +85,7 @@ export const RoomSummarySchema = z.strictObject({
   packages: z.array(
     z.strictObject({ package_id: idSchema('package'), title: shortText, owner_id: idSchema('user') }),
   ),
-  /** Runs registered on any of the room's packages. Empty until #24. */
+  /** Active runs on any of the room's packages, at most one each (#24). */
   participating_run_ids: z.array(idSchema('run')),
   /** When a run last published a plan or acknowledgement here. Null until #25 and #33 record one. */
   last_report_at: when.nullable(),

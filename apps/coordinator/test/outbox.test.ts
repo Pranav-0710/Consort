@@ -31,6 +31,8 @@ const blairAgent: Principal = {
   kind: 'agent_run',
   user_id: BLAIR,
   connection_id: formatId('connection', 'connBBBBBB02'),
+  connection_generation: 1,
+  run_id: OTHER_RUN,
 };
 const START = Date.parse('2026-11-28T10:00:00.000Z');
 

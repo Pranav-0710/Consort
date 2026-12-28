@@ -46,9 +46,9 @@ export function activeAdmins(sql: SqlPort): number {
 }
 
 /**
- * Current standing, read inside every transaction (rule H01). Only people are members. Agents
- * and evidence collectors act through credentials, which pairing (#21) and run binding (#24)
- * add; until then they are refused.
+ * Current standing, read inside every transaction (rule H01). Only people are members. Adapters,
+ * their runs and evidence collectors act through credentials (mutations/production.ts), and are
+ * refused here.
  */
 export const MEMBERSHIP_AUTHORITY: AuthorityPort = {
   resolve(sql, principal) {
@@ -113,8 +113,8 @@ export function queueIndexUpdate(
 /**
  * Revokes a removed member's paired credentials (#21), in the transaction that removes them, so
  * none authenticates again. Pairings they confirmed that no device has claimed yet have no
- * credential here; `denyConfirmedPairings` ends those. Closing the credentials' sockets,
- * cancelling their deliveries and the revocation events arrive with #22.
+ * credential here; `denyConfirmedPairings` ends those, and `detachRunsOf` the credentials' runs
+ * (#24). Closing the credentials' sockets and the revocation events arrive with #22.
  */
 export function revokeMemberCredentials(sql: SqlPort, userId: string, now: string): void {
   sql.exec(

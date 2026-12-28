@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
 
 import {
+  CAPABILITY_FLAGS,
   CATALOGUE,
   COMMAND_PAYLOADS,
   COMMAND_TYPES,
@@ -77,7 +78,11 @@ describe('command catalogue', () => {
       expect(type, 'command name').not.toMatch(FORBIDDEN_NAME);
 
       const names = propertyNames(z.toJSONSchema(COMMAND_PAYLOADS[type], { unrepresentable: 'any' }));
-      for (const name of names) expect(name, `${type} property`).not.toMatch(FORBIDDEN_NAME);
+      for (const name of names) {
+        // A capability flag describes the client; it is stored as reported and grants nothing.
+        if ((CAPABILITY_FLAGS as readonly string[]).includes(name)) continue;
+        expect(name, `${type} property`).not.toMatch(FORBIDDEN_NAME);
+      }
 
       const principal = CATALOGUE[type].principals[0]!;
       for (const field of FORBIDDEN_FIELDS) {

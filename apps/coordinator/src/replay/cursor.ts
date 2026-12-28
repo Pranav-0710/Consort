@@ -25,9 +25,12 @@ export interface View {
   readonly stamp: string;
 }
 
-/** The caller's view, or undefined when its kind of principal has none (evidence collectors). */
+/**
+ * The caller's view, or undefined when its kind of principal has none: an evidence collector, or an
+ * adapter that is not acting as one of its runs.
+ */
 export function viewFor(principal: Principal, authority: Authority, meta: ProjectMeta): View | undefined {
-  if (principal.kind === 'evidence_collector') return undefined;
+  if (principal.kind === 'evidence_collector' || principal.kind === 'adapter') return undefined;
   const adapter = principal.kind === 'agent_run';
   // The core never hands over an agent without a verified run; refuse rather than guess.
   if (adapter && authority.run_id === undefined) return undefined;

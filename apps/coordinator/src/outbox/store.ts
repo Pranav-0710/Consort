@@ -32,7 +32,8 @@ import { DEFAULT_OUTBOX_CONFIG, retryDelay, type OutboxConfig } from './config.j
 import type { OutboxDelivery } from './ports.js';
 
 export type OutboxState = 'pending' | 'sent' | 'acked' | 'stalled' | 'cancelled';
-export type CancelReason = 'revoked' | 'out_of_scope' | 'epoch_changed' | 'malformed' | 'superseded';
+export type CancelReason =
+  'revoked' | 'run_ended' | 'out_of_scope' | 'epoch_changed' | 'malformed' | 'superseded';
 
 /** Rows still waiting to be delivered or settled by an acknowledgement. */
 const OPEN = "('pending', 'sent', 'stalled')";

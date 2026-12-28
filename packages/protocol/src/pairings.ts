@@ -11,7 +11,7 @@
 // a Claude, ChatGPT or GitHub credential.
 import { z } from 'zod';
 
-import { commitSha, repositoryRef, shortText, versionNumber } from './commands/common.js';
+import { reportedCheckout, shortText, versionNumber } from './commands/common.js';
 import { ProtocolVersionSchema } from './envelope.js';
 import { idSchema } from './ids.js';
 
@@ -52,13 +52,7 @@ export function displayUserCode(normalized: string): string {
 }
 
 /** The checkout the adapter reports. Reported, not verified: it never proves membership. */
-export const ReportedCheckoutSchema = z.strictObject({
-  repository: repositoryRef,
-  worktree: shortText,
-  branch: shortText,
-  commit: commitSha,
-  dirty: z.boolean(),
-});
+export const ReportedCheckoutSchema = reportedCheckout;
 
 /** `POST /v1/projects/:id/pairings`. */
 export const StartPairingRequestSchema = z.strictObject({

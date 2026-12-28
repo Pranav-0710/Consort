@@ -198,7 +198,7 @@ describe('credential scope', () => {
     authority.set(collector, member('contributor', { scope: [] }));
     expect(core.applyCommand(collector, text())).toMatchObject({
       ok: false,
-      error: { code: 'not_authorized' },
+      error: { code: 'scope_violation' },
     });
     authority.set(collector, member('contributor', { scope: [PACKAGE] }));
     expect(core.applyCommand(collector, text())).toMatchObject({ ok: true });
