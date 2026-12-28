@@ -33,10 +33,9 @@ printf '%s\n' "$DEPLOY_COMMIT" > apps/web/dist/site/version.txt
 ATTEMPTS="${SMOKE_ATTEMPTS:-12}"
 DELAY="${SMOKE_DELAY:-5}"
 
-# The names of a commit's project migrations, in order, or nothing if they can't be read. The
-# Directory's are left out: it can read a newer schema when that schema allows it.
+# The names of the migrations in one of a commit's files, in order, or nothing if they can't be read.
 migrations() {
-  git show "$1:apps/coordinator/src/db/migrations.ts" | grep -oE "^ +name: '[^']+'" || true
+  git show "$1:$2" | grep -oE "\bname: '[^']+'" || true
 }
 
 # An older commit can't open storage that a newer one has migrated, so an environment only moves
@@ -55,11 +54,14 @@ elif [ "$code" = 200 ] && [[ "$live" =~ ^[0-9a-f]{40}$ ]]; then
   git merge-base --is-ancestor "$live" "$DEPLOY_COMMIT" ||
     fail "$DEPLOY_ENV runs $live, and ${DEPLOY_COMMIT:0:12} does not come after it. See ENVIRONMENTS.md, 'If a deploy fails'."
   # A commit that reverts, replaces or renames a migration comes after the running one, but can't open
-  # what it migrated. So the running commit's names must be the start of the new commit's list.
-  before="$(migrations "$live")"
-  after="$(migrations "$DEPLOY_COMMIT")"
-  { [ -n "$before" ] && [[ "$after" == "$before"* ]]; } ||
-    fail "${DEPLOY_COMMIT:0:12} doesn't keep the storage migrations of ${live:0:12}, which $DEPLOY_ENV runs, or they can't be read. See ENVIRONMENTS.md, 'If a deploy fails'."
+  # what it migrated. So the running commit's names must be the start of the new commit's list. The
+  # Directory can outlive a revert, but not the next migration taking the reverted one's number.
+  for list in apps/coordinator/src/{db/migrations,directory/schema}.ts; do
+    before="$(migrations "$live" "$list")"
+    after="$(migrations "$DEPLOY_COMMIT" "$list")"
+    { [ -n "$before" ] && [[ "$after" == "$before"* ]]; } ||
+      fail "${DEPLOY_COMMIT:0:12} doesn't keep the storage migrations in $list of ${live:0:12}, which $DEPLOY_ENV runs, or they can't be read. See ENVIRONMENTS.md, 'If a deploy fails'."
+  done
   echo "$DEPLOY_ENV runs ${live:0:12}, which ${DEPLOY_COMMIT:0:12} includes."
 else
   fail "Can't tell which version $DEPLOY_ENV runs, so nothing was deployed. See ENVIRONMENTS.md, 'If a deploy fails'."

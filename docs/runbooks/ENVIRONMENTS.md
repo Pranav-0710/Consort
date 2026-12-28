@@ -11,7 +11,7 @@ Consort deploys to two environments. There is no production environment yet (#75
 | Gets | Every commit on `main` that passes CI | A commit promoted by hand from staging |
 | Workflow | `deploy-staging.yml` | `deploy-demo.yml`, approved by a reviewer |
 
-**State on 2026-12-23: neither environment has been deployed to.** Staging has its Cloudflare account, OAuth app, Worker secrets, API token and GitHub environment, but is not turned on (setup, step 6). Demo has only the Cloudflare account, which both share. The configuration was checked with `wrangler deploy --dry-run` and by running the staging configuration locally with `wrangler dev`. Update this page after the first deploy.
+**State on 2026-12-28: staging is live, demo has not been deployed to.** Staging was turned on and first deployed on 2026-12-27, at <https://consort-coordinator-staging.consort-app.workers.dev>. A GitHub sign-in was checked by hand, and the log scan found nothing. Demo has only the Cloudflare account, which both share. Update this page after its first deploy.
 
 The two environments share no storage, secrets, OAuth app or rate limiter counts. The Worker serves the built web app and the API from one origin, so the session cookie stays first-party and the CSRF check has exactly one site to allow ([ADR 0002](../decisions/0002-pre-project-identity-store.md), "Cookies and Origin"). Walkthrough fixtures never ship: the web build fails if one is included.
 
@@ -34,7 +34,7 @@ Allowances below are from Cloudflare's documentation, read on 2026-12-22 and 202
 | Workers Logs | 500 MB a day, kept at most 7 days | [Workers Logs][logs] |
 
 - Daily allowances reset at 00:00 UTC and apply to the whole account, so staging can use up demo's. When one runs out, requests fail until the reset.
-- The rate limiter binding counts per Cloudflare location and is approximate ([rate limiting][ratelimit]). Its page does not say which plans include it, so check that the first deploy accepts it.
+- The rate limiter binding counts per Cloudflare location and is approximate ([rate limiting][ratelimit]). Its page does not say which plans include it, but staging's first deploy, on Workers Free, accepted it.
 
 ## One-time setup
 
@@ -94,15 +94,15 @@ Cloudflare's own invocation logs are turned off on purpose, because they record 
 | A required secret is missing | Set it (setup, step 3) and re-run the job. Nothing was uploaded. |
 | "does not come after it" | The environment already runs a newer commit, or one that isn't on `main`. Nothing was uploaded. If it's newer, fix forward, as below. If it isn't on `main`, someone deployed it by hand: check that `main` has all of its storage migrations, with the same names in the same order, then deploy `main` by hand, as below. |
 | "Can't tell which version" | `/version.txt` didn't answer with a commit. Nothing was uploaded. Open it in a browser, and re-run the job once it answers. If it shows a web page, someone deployed by hand without that file: deploy the same commit by hand again, as below. |
-| "storage migrations" | The commit removes, replaces or renames a migration that the environment has already run, or `migrations.ts` could not be read. Nothing was uploaded. Put the migration back as it was and fix forward, as below. |
+| "storage migrations" | The commit removes, replaces or renames a migration that the environment has already run, or the file named in the message could not be read. It covers projects (`db/migrations.ts`) and the Directory (`directory/schema.ts`). Nothing was uploaded. Put the migration back as it was and fix forward, as below. |
 | The new version never shows | The upload worked but the old version still answers. Check what is live with `npx wrangler deployments status --env staging`, then re-run the job. |
 | Sign-in answers 503 | A secret is malformed (a key under 32 characters, an epoch that isn't a positive whole number), or the Directory could not start. The Worker's logs show which. |
 | Sign-in answers 200, or the page isn't 200 | The routing in `wrangler.jsonc` is wrong. |
 | "Deploy log scan" fails | Treat it as an exposure: follow [SECRET_EXPOSURE.md](SECRET_EXPOSURE.md), rotate first, then delete that run's logs. |
 
-**To undo a bad change, revert it on `main`** and let staging deploy the revert. **If the change added a storage migration, don't revert it: fix it with a new commit.** Storage that has been migrated can't be opened by code without that migration, so a revert would make every migrated project unavailable. The workflow refuses such a revert. Don't use `wrangler rollback`: an old version brings back its old secrets, session epoch included, and may not read storage that a newer version has migrated.
+**To undo a bad change, revert it on `main`** and let staging deploy the revert. **If the change added a storage migration, don't revert it: fix it with a new commit.** Project storage that has been migrated can't be opened by code without that migration, so a revert would make every migrated project unavailable. The Directory survives a revert, but the next migration would take the reverted one's number and nobody could sign in. The workflow refuses such a revert. Don't use `wrangler rollback`: an old version brings back its old secrets, session epoch included, and may not read storage that a newer version has migrated.
 
-**To deploy by hand**, only when a row above says so: check out the commit, run `npm ci` and `npm run build`, and write the commit's full SHA to `apps/web/dist/site/version.txt`. Then, from `apps/coordinator`, run `npx wrangler deploy --env staging --var WEB_ORIGIN:<origin>`. The workflow reads that file before the next deploy.
+**To deploy by hand**, only when a row above says so: check out the commit, run `npm ci`, run `npm run build` with the environment variable `VITE_DEPLOYMENT_ID` set to the commit's full SHA, and write the same SHA to `apps/web/dist/site/version.txt`. Then, from `apps/coordinator`, run `npx wrangler deploy --env staging --var WEB_ORIGIN:<origin> --tag <first 12 characters of the SHA>`. The workflow reads that file before the next deploy.
 
 [do-pricing]: https://developers.cloudflare.com/durable-objects/platform/pricing/
 [do-limits]: https://developers.cloudflare.com/durable-objects/platform/limits/
