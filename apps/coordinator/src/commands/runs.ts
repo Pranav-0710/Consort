@@ -11,7 +11,7 @@ import { first } from '../db/sql.js';
 import { defineHandler, type AnyHandler, type MutationContext } from '../mutations/registry.js';
 import { connectionOf, endRun, heardFrom, runOf } from '../runs/store.js';
 
-import { recordCheckout, requireProjectRepository } from './checkouts.js';
+import { ofProjectRepository, recordCheckout } from './checkouts.js';
 import { adapterOf } from './connections.js';
 
 const registerRun = defineHandler({
@@ -28,7 +28,7 @@ const registerRun = defineHandler({
       const older = payload.connection_generation < connection.generation;
       context.reject(older ? 'connection_fenced' : 'identity_mismatch', 'payload.connection_generation');
     }
-    requireProjectRepository(context, payload.checkout, 'payload.checkout.repository');
+    const checkout = ofProjectRepository(context, payload.checkout, 'payload.checkout.repository');
 
     const run = context.createRecord('run', 'run');
     const previous = first(
@@ -45,7 +45,7 @@ const registerRun = defineHandler({
         payload: { replaced_by: run.id },
       });
     }
-    const checkoutId = recordCheckout(context, run.id, payload.checkout);
+    const checkoutId = recordCheckout(context, run.id, checkout);
     sql.exec(
       `INSERT INTO runs (run_id, credential_id, user_id, package_id, checkout_id, client_session, state,
          registered_at)
@@ -82,6 +82,37 @@ const registerRun = defineHandler({
   },
 });
 
+type Ending =
+  MutationContext<'run.detach'> | MutationContext<'member.remove'> | MutationContext<'member.set_role'>;
+
+function detach(context: Ending, id: string, reason: string): void {
+  endRun(context.sql, id, { state: 'detached', reason }, context.now);
+  context.emit({
+    type: 'run.detached',
+    record: { type: 'run', id, version: context.bumpRecord(id) },
+    payload: { reason },
+  });
+}
+
+/**
+ * Detaches every active run acting for someone who may no longer act through one, in the change
+ * that stops them. Nobody else may detach those runs, so they would otherwise stay listed as
+ * active for good.
+ */
+export function detachRunsOf(
+  context: Ending,
+  userId: string,
+  reason: 'member_removed' | 'member_demoted',
+): void {
+  const runs = context.sql
+    .exec<{ run_id: string }>(
+      "SELECT run_id FROM runs WHERE user_id = ? AND state = 'active' ORDER BY registered_at, run_id",
+      userId,
+    )
+    .toArray();
+  for (const { run_id: id } of runs) detach(context, id, reason);
+}
+
 const detachRun = defineHandler({
   type: 'run.detach',
   target: (payload) => payload.run_id,
@@ -100,12 +131,7 @@ const detachRun = defineHandler({
   apply(context) {
     const { run_id: id, reason } = context.payload;
     if (runOf(context.sql, id)?.state !== 'active') context.reject('run_not_active', 'payload.run_id');
-    endRun(context.sql, id, { state: 'detached', reason }, context.now);
-    context.emit({
-      type: 'run.detached',
-      record: { type: 'run', id, version: context.bumpRecord(id) },
-      payload: { reason },
-    });
+    detach(context, id, reason);
     return { result: { run_id: id } };
   },
 });

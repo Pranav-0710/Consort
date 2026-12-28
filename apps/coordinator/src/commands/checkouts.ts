@@ -17,14 +17,19 @@ function sameRepository(a: string, b: string): boolean {
   return normalized(a) === normalized(b);
 }
 
-/** Refuses a checkout of any repository but the project's. A matching one still proves nothing. */
-export function requireProjectRepository(context: Context, reported: Reported, field: string): void {
+/**
+ * Refuses a checkout of any repository but the project's, and returns it with the repository named
+ * as the project names it, whichever case or suffix the adapter sent. A matching one still proves
+ * nothing.
+ */
+export function ofProjectRepository(context: Context, reported: Reported, field: string): Reported {
   const project = first(
     context.sql.exec<{ remote: string | null }>('SELECT repository_remote AS remote FROM meta WHERE id = 1'),
   )?.remote;
   if (project === undefined || project === null || !sameRepository(project, reported.repository)) {
     context.reject('checkout_mismatch', field);
   }
+  return { ...reported, repository: project };
 }
 
 /** Records a new checkout for a run and returns its ID. */
@@ -77,9 +82,9 @@ const updateCheckout = defineHandler({
   // The payload names no run: the sending run, which the authority port verified, is the target.
   authorize: () => undefined,
   apply(context) {
-    const { payload: reported, sql, now } = context;
+    const { payload, sql, now } = context;
     const run = runOf(sql, context.authority.run_id!)!;
-    requireProjectRepository(context, reported, 'payload.repository');
+    const reported = ofProjectRepository(context, payload, 'payload.repository');
     const previous = run.checkout_id;
     const before = currentCheckout(sql, previous);
     if (before.branch !== reported.branch || before.worktree !== reported.worktree) {

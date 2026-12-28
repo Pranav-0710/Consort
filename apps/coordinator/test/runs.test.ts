@@ -580,6 +580,47 @@ describe('registering a run', () => {
     expect((await adapter.send('run.update_checkout', update(), run, connection)).status).toBe(401);
   });
 
+  it('removing a member ends their runs in the same change', async () => {
+    const { w, p, feature, adapter, connection, run, backend, payments, search } = await running();
+    const second = value<Run>(await adapter.register(connection, payments));
+    const other = await pair(w, p, CAL, [search]);
+    const theirs = value<Run>(await other.register(await other.open(), search));
+    queueFor(w, p, run.run_id, backend);
+    const removed = w.send(p, ANA, 'member.remove', { user_id: BEN.user_id, reason: 'Left.' });
+    expect(removed.ok).toBe(true);
+    // Heard from a moment ago, but a revoked credential is never shown as connected.
+    const views = await connectionsOf(w);
+    expect(views.find((v) => v.credential_id === adapter.credential_id)).toMatchObject({
+      state: 'revoked',
+      status: { state: 'disconnected' },
+      runs: [],
+    });
+    expect(views.find((v) => v.credential_id === other.credential_id)?.runs).toHaveLength(1);
+    const overview = OverviewSchema.parse((await w.http(ANA, 'GET', `/v1/projects/${A}/overview`)).body);
+    expect(overview.rooms.find((r) => r.feature_id === feature)?.participating_run_ids).toEqual([
+      theirs.run_id,
+    ]);
+    expect(outboxOf(p, run.run_id)).toEqual([{ state: 'cancelled' }]);
+    const ended = events(p, 'run.detached');
+    expect(ended.map((e) => e.record_id).sort()).toEqual([run.run_id, second.run_id].sort());
+    for (const event of ended) {
+      expect(event).toMatchObject({ actor: { user_id: ANA.user_id }, payload: { reason: 'member_removed' } });
+    }
+  });
+
+  it('demoting a member to reader ends their runs, and promoted again they register a new one', async () => {
+    const { w, p, adapter, connection, backend } = await running();
+    const role = (to: string) =>
+      expect(w.send(p, ANA, 'member.set_role', { user_id: BEN.user_id, role: to }).ok).toBe(true);
+    role('admin');
+    expect((await connectionsOf(w))[0]?.runs).toHaveLength(1);
+    role('reader');
+    expect((await connectionsOf(w))[0]).toMatchObject({ state: 'active', runs: [] });
+    expect(events(p, 'run.detached')).toMatchObject([{ payload: { reason: 'member_demoted' } }]);
+    role('contributor');
+    expect((await adapter.register(connection, backend)).status).toBe(200);
+  });
+
   it('an adapter that names no run, or half of one, cannot act as one', async () => {
     const { w, adapter, connection, run } = await running();
     // As itself it may only connect and register.
@@ -633,11 +674,23 @@ describe('checkouts', () => {
     expect(await adapter.register(connection, payments, { checkout: elsewhere })).toMatchObject(mismatch);
     expect(await adapter.send('run.update_checkout', elsewhere, run, connection)).toMatchObject(mismatch);
     expect(events(p)).toHaveLength(before);
-    // GitHub names are the same in any case.
+    // GitHub names are the same in any case, with or without `.git`.
     expect(
       (await adapter.register(connection, payments, { checkout: update({ repository: 'Acme/Checkout' }) }))
         .status,
     ).toBe(200);
+  });
+
+  it("a checkout is stored and listed under the project's own name for the repository", async () => {
+    const { w, adapter, connection, payments } = await running();
+    const checkout = update({ repository: 'Acme/Checkout.git' });
+    const run = value<Run>(await adapter.register(connection, payments, { checkout }));
+    const listed = async () =>
+      (await connectionsOf(w))[0]?.runs.find((r) => r.run_id === run.run_id)?.checkout.repository;
+    expect(await listed()).toBe('acme/checkout');
+    const moved = { ...checkout, branch: 'feat/other' };
+    value(await adapter.send('run.update_checkout', moved, run, connection));
+    expect(await listed()).toBe('acme/checkout');
   });
 
   it('a project with no repository recorded accepts no checkout', async () => {
@@ -752,6 +805,14 @@ describe('detaching a run', () => {
       { record_id: run.run_id, payload: { reason: 'Session ended.' } },
     ]);
     expect((await connectionsOf(w))[0]?.runs).toEqual([]);
+    // The run's own retry is told the run has ended, which is what it asked for.
+    expect(
+      (
+        await adapter.send('run.detach', { run_id: run.run_id, reason: 'Session ended.' }, run, connection, {
+          expected: { record_version: run.record_version },
+        })
+      ).body.error?.code,
+    ).toBe('run_not_active');
     // The credential is unaffected: it can register again.
     expect((await adapter.register(connection, backend)).status).toBe(200);
   });
