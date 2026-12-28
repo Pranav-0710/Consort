@@ -8,8 +8,12 @@
 //
 // A send whose answer is lost has an unknown outcome. Sending that intent again first reads its
 // receipt by the original request ID, and resends only if the coordinator holds no outcome and
-// the original window is still valid. Otherwise the caller must reconcile current state and
-// prepare a new intent. While any outcome is unknown, no new intent can be prepared.
+// the original window is still valid. While any outcome is unknown, no new intent can be prepared.
+//
+// Near the end of the window it is too late to resend, but the original send may still arrive
+// and commit (#111). The outcome then stays unknown until the window has ended by the device
+// clock plus `clockMarginMs`, and the receipt is read once more after that. Only then is the
+// intent final, and the caller must reconcile current state before preparing a new one.
 import {
   formatId,
   PROTOCOL_VERSION,
@@ -79,7 +83,14 @@ export type CommandOutcome =
         | 'unreadable_response'
         | 'coordinator_unsure'
         | 'receipt_unavailable'
-        | 'client_outdated';
+        | 'client_outdated'
+        /**
+         * Too late to resend, but the original send could still commit. Send again after
+         * `settles_at` (device clock) to read the receipt once the window has ended.
+         */
+        | 'window_closing';
+      /** `window_closing` only: when the outcome can be settled. */
+      readonly settles_at?: string;
     }
   /** Nothing was sent, because no command window could be obtained. Safe to send again. */
   | { readonly status: 'not_sent'; readonly request_id: string; readonly error?: ProtocolError };
@@ -119,6 +130,11 @@ export interface ClientOptions {
   readonly agentIdentity?: () => AgentIdentity;
   /** How long to wait for any one response. Default 15 seconds. */
   readonly timeoutMs?: number;
+  /**
+   * How far the device clock may run ahead of the coordinator's without an unknown outcome
+   * becoming final too early. Default 5 minutes. See the README for the limit.
+   */
+  readonly clockMarginMs?: number;
   /** Clock in milliseconds. Default `Date.now`. */
   readonly now?: () => number;
   /** Request ID factory. Default: 26 random letters and digits. */
@@ -177,6 +193,7 @@ export class CoordinatorClient {
   readonly #principal: PrincipalKind;
   readonly #agentIdentity: (() => AgentIdentity) | undefined;
   readonly #timeoutMs: number;
+  readonly #clockMarginMs: number;
   readonly #now: () => number;
   readonly #newRequestId: () => string;
   readonly #records = new Map<string, IntentRecord>();
@@ -188,6 +205,7 @@ export class CoordinatorClient {
     this.#principal = options.principal;
     this.#agentIdentity = options.agentIdentity;
     this.#timeoutMs = options.timeoutMs ?? 15_000;
+    this.#clockMarginMs = options.clockMarginMs ?? 5 * 60_000;
     this.#now = options.now ?? Date.now;
     this.#newRequestId = options.newRequestId ?? newRequestId;
   }
@@ -327,6 +345,8 @@ export class CoordinatorClient {
 
   /** An earlier send's outcome is unknown: ask by request ID, and resend only if safe. */
   async #settle(record: IntentRecord): Promise<CommandOutcome> {
+    // Read the clock before the receipt, so a receipt read as final began after the deadline.
+    const startedAt = this.#now();
     const fromReceipt = await this.#fromReceipt(record);
     if (fromReceipt === undefined) {
       return { status: 'outcome_unknown', request_id: record.request_id, reason: 'receipt_unavailable' };
@@ -334,9 +354,25 @@ export class CoordinatorClient {
     if (fromReceipt !== 'unknown') return fromReceipt;
 
     // No outcome is held. Resending is safe only under the original window, and only if the
-    // request can arrive before that window closes; otherwise reconcile, never replay.
+    // request can arrive before that window closes; otherwise never replay.
     const window = record.window;
-    if (window === undefined || this.#now() + this.#timeoutMs >= Date.parse(window.expires_at)) {
+    if (window === undefined) {
+      return { status: 'reconcile_required', request_id: record.request_id, reason: 'window_expired' };
+    }
+    const expiresAt = Date.parse(window.expires_at);
+    if (this.#now() + this.#timeoutMs >= expiresAt) {
+      // An earlier send may still arrive and commit until the window ends. Final only once a
+      // receipt read that began after the end, with a margin for a fast device clock, says
+      // nothing was applied.
+      const settlesAt = expiresAt + this.#clockMarginMs;
+      if (startedAt < settlesAt) {
+        return {
+          status: 'outcome_unknown',
+          request_id: record.request_id,
+          reason: 'window_closing',
+          settles_at: new Date(settlesAt).toISOString(),
+        };
+      }
       return { status: 'reconcile_required', request_id: record.request_id, reason: 'window_expired' };
     }
     const outcome = await this.#post(record);

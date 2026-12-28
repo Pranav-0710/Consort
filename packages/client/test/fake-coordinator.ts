@@ -25,6 +25,9 @@ export class FakeCoordinator implements Transport {
   windowsUnavailable = false;
   /** Record refusals from `nextCommandAnswer` against the request ID, as the project does. */
   recordRefusals = false;
+  /** Hold the next command on the network, unprocessed, until `deliverHeld`. */
+  holdNextCommand = false;
+  #heldCommand: { body: string; resolve: (response: TransportResponse) => void } | undefined;
   /** Keep receipt reads unanswered until `releaseReceipts`. */
   holdReceipts = false;
   readonly #held: (() => void)[] = [];
@@ -72,6 +75,10 @@ export class FakeCoordinator implements Transport {
   }
 
   #command(body: string): Promise<TransportResponse> {
+    if (this.holdNextCommand) {
+      this.holdNextCommand = false;
+      return new Promise((resolve) => (this.#heldCommand = { body, resolve }));
+    }
     if (this.nextCommandAnswer !== undefined) {
       const answer = this.nextCommandAnswer;
       this.nextCommandAnswer = undefined;
@@ -146,6 +153,16 @@ export class FakeCoordinator implements Transport {
 
   releaseReceipts(): void {
     for (const release of this.#held.splice(0)) release();
+  }
+
+  /** The held command reaches the coordinator now, and is processed like any other. */
+  async deliverHeld(): Promise<TransportResponse> {
+    const held = this.#heldCommand;
+    if (held === undefined) throw new Error('no command is held');
+    this.#heldCommand = undefined;
+    const response = await this.#command(held.body);
+    held.resolve(response);
+    return response;
   }
 
   /** A send that was slow reaches the coordinator now and commits. */

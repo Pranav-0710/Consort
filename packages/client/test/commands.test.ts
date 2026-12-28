@@ -1,5 +1,5 @@
 import { isId, protocolError } from '@consort/protocol';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { CoordinatorClient, fetchTransport, OutcomeUnknownError, WEB_CLIENT_HEADER } from '../src/index.js';
 import { FakeCoordinator, PROJECT } from './fake-coordinator.js';
@@ -8,14 +8,15 @@ const TIMEOUT_MS = 25;
 const ACCEPT = { change_request_id: 'cr_changerequest01' } as const;
 const AUTHORITY = { record_version: 3, owner_version: 1, membership_policy_version: 2 } as const;
 
-function setup() {
+/** `clockAheadMs`: how far the device clock runs ahead of the coordinator's. */
+function setup(clockAheadMs = 0) {
   const coordinator = new FakeCoordinator();
   const client = new CoordinatorClient({
     transport: coordinator,
     projectId: PROJECT,
     principal: 'human',
     timeoutMs: TIMEOUT_MS,
-    now: () => coordinator.now,
+    now: () => coordinator.now + clockAheadMs,
   });
   const accept = () => client.prepare('change_request.accept', ACCEPT, AUTHORITY);
   return { coordinator, client, accept };
@@ -156,7 +157,7 @@ describe('commands', () => {
         status: 'outcome_unknown',
         reason: 'unreadable_response',
       });
-      coordinator.now += 16 * 60 * 1000;
+      coordinator.now += 21 * 60 * 1000;
       expect(await client.send(intent)).toMatchObject({
         status: 'reconcile_required',
         reason: 'window_expired',
@@ -387,5 +388,99 @@ describe('commands', () => {
       agent?: { context_generation: number };
     };
     expect(sent.agent?.context_generation).toBe(4);
+  });
+});
+
+describe('the end of a command window (#111)', () => {
+  const MINUTE = 60 * 1000;
+  const WINDOW_MS = 15 * MINUTE;
+  const windowsIssued = (coordinator: FakeCoordinator) =>
+    coordinator.requests.filter((r) => r.path.endsWith('/command-windows')).length;
+
+  // The client resends only while one timeout (here TIMEOUT_MS) is left in the window.
+  /** Sends one intent `leftMs` before the end of a fresh window, held up on the network. */
+  async function heldNearTheEnd(clockAheadMs = 0, leftMs = 1_000) {
+    const { coordinator, client, accept } = setup(clockAheadMs);
+    const issuedAt = coordinator.now;
+    await client.send(accept()); // caches the window
+    const end = issuedAt + WINDOW_MS;
+    coordinator.now = end - leftMs;
+    const intent = accept();
+    coordinator.holdNextCommand = true;
+    expect(await client.send(intent)).toMatchObject({ status: 'outcome_unknown', reason: 'timeout' });
+    expect(windowsIssued(coordinator)).toBe(1); // sent under the first window
+    return { coordinator, client, accept, intent, end };
+  }
+
+  it('a send held up near the end of its window and arriving late applies once', async () => {
+    const { coordinator, client, accept, intent, end } = await heldNearTheEnd();
+    const posts = coordinator.commandPosts.length;
+
+    // Less than one timeout is left: too late to resend, but the held send can still commit.
+    coordinator.now = end - TIMEOUT_MS / 2;
+    expect(await client.send(intent)).toMatchObject({ status: 'outcome_unknown', reason: 'window_closing' });
+    expect(intent.state).toBe('outcome_unknown');
+    expect(coordinator.commandPosts).toHaveLength(posts);
+    expect(() => accept()).toThrow(OutcomeUnknownError);
+
+    // The held send arrives and commits.
+    expect(await coordinator.deliverHeld()).toMatchObject({ status: 200 });
+    expect(await client.send(intent)).toMatchObject({ status: 'committed', replayed: true });
+    expect(coordinator.committedCount()).toBe(2); // the first intent, and this one once
+  });
+
+  it('becomes reconcile-required only once the window has really ended, after reading the receipt again', async () => {
+    const { coordinator, client, accept, intent, end } = await heldNearTheEnd();
+
+    coordinator.now = end + 60_000; // just past the end, inside the margin for the device clock
+    expect(await client.send(intent)).toMatchObject({ status: 'outcome_unknown', reason: 'window_closing' });
+    expect(() => accept()).toThrow(OutcomeUnknownError);
+
+    // The held send arrives after the end and is refused, so it can never apply.
+    expect(await coordinator.deliverHeld()).toMatchObject({ status: 409 });
+
+    coordinator.now = end + 5 * MINUTE;
+    const reads = coordinator.receiptReads.length;
+    expect(await client.send(intent)).toMatchObject({
+      status: 'reconcile_required',
+      reason: 'window_expired',
+    });
+    expect(coordinator.receiptReads).toHaveLength(reads + 1);
+    expect(coordinator.commandPosts.length).toBe(2);
+    expect(() => accept()).not.toThrow();
+  });
+
+  it('a receipt read that began before the deadline never makes the outcome final', async () => {
+    const { coordinator, client, intent, end } = await heldNearTheEnd();
+    coordinator.now = end + 5 * MINUTE - 1;
+    coordinator.holdReceipts = true;
+    const reads = coordinator.receiptReads.length;
+    const settling = client.send(intent);
+    await vi.waitFor(() => expect(coordinator.receiptReads).toHaveLength(reads + 1));
+    // The read is slow, and the deadline passes before it is answered.
+    coordinator.now = end + 6 * MINUTE;
+    coordinator.holdReceipts = false;
+    coordinator.releaseReceipts();
+    expect(await settling).toMatchObject({ status: 'outcome_unknown', reason: 'window_closing' });
+  });
+
+  it('a commit that arrives in the last moment is found by the final receipt read', async () => {
+    const { coordinator, client, intent, end } = await heldNearTheEnd();
+    coordinator.now = end - 1;
+    await coordinator.deliverHeld();
+    coordinator.now = end + 10 * MINUTE;
+    expect(await client.send(intent)).toMatchObject({ status: 'committed' });
+  });
+
+  it('a device clock running fast does not make the outcome final early', async () => {
+    // Four minutes fast: the device thinks the window ended before it really did.
+    const { coordinator, client, accept, intent, end } = await heldNearTheEnd(4 * MINUTE, 4 * MINUTE + 1_000);
+    coordinator.now = end - TIMEOUT_MS / 2;
+    expect(await client.send(intent)).toMatchObject({ status: 'outcome_unknown', reason: 'window_closing' });
+    expect(() => accept()).toThrow(OutcomeUnknownError);
+
+    await coordinator.deliverHeld();
+    expect(await client.send(intent)).toMatchObject({ status: 'committed' });
+    expect(coordinator.committedCount()).toBe(2);
   });
 });
