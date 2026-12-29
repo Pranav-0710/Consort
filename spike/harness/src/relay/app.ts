@@ -122,6 +122,8 @@ export function createRelayHandler({ cfg, store, host, port }: RelayOptions): Re
         if (!KINDS.includes(kind)) throw new HttpError(400, `"kind" must be one of ${KINDS.join(', ')}`);
         const replyTo = str(body, 'replyTo', false);
         const clientId = str(body, 'clientId', false);
+        const fromSession = str(body, 'fromSession', false);
+        const fromBinding = str(body, 'fromBinding', false);
         const version = body['version'];
         // A client that timed out and retries with the same clientId gets the original item back.
         const existing = clientId === undefined ? undefined : store.findByClientId(from, clientId);
@@ -136,6 +138,8 @@ export function createRelayHandler({ cfg, store, host, port }: RelayOptions): Re
           body: str(body, 'body', true),
           ...(replyTo === undefined ? {} : { replyTo }),
           ...(clientId === undefined ? {} : { clientId }),
+          ...(fromSession === undefined ? {} : { fromSession }),
+          ...(fromBinding === undefined ? {} : { fromBinding }),
           ...(typeof version === 'number' && Number.isInteger(version) && version > 0 ? { version } : {}),
         });
         logEvent(cfg, 'relay', { op: 'create', id: item.id, kind, from, to: item.to });

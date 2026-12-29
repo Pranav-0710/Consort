@@ -37,6 +37,10 @@ export interface Item {
   replyTo?: string;
   /** Client-chosen idempotency key, unique per sender. */
   clientId?: string;
+  /** Session the sender's MCP server is bound to by handshake (#100). Absent when it was unbound. */
+  fromSession?: string;
+  /** How the sender's session was attributed, or why it was not. Never written by the model. */
+  fromBinding?: string;
   createdAt: string;
   observations: Observation[];
 }
@@ -48,6 +52,8 @@ export interface NewItem {
   body: string;
   replyTo?: string;
   clientId?: string;
+  fromSession?: string;
+  fromBinding?: string;
   version?: number;
 }
 
@@ -106,6 +112,8 @@ export class ItemStore {
       body: input.body,
       ...(input.replyTo === undefined ? {} : { replyTo: input.replyTo }),
       ...(input.clientId === undefined ? {} : { clientId: input.clientId }),
+      ...(input.fromSession === undefined ? {} : { fromSession: input.fromSession }),
+      ...(input.fromBinding === undefined ? {} : { fromBinding: input.fromBinding }),
       createdAt: new Date().toISOString(),
       observations: [],
     };
