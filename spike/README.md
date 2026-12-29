@@ -108,7 +108,7 @@ Every hook payload, tool call and relay change is appended, already redacted, to
 npm run redact -w @consort/spike-harness -- raw/hooks.jsonl excerpt.jsonl
 ```
 
-After each run, check that no credential reached the relay or the logs. Set `SPIKE_TOKEN_FILE` so the relay token is checked too. The scan exits 1 if anything matched:
+After each run, check that no credential reached the relay or the logs. Set `SPIKE_TOKEN_FILE` so the relay token is checked too. The scan exits 1 if anything matched, or if a credential was already redacted from a log:
 
 ```bash
 npm run scan -w @consort/spike-harness

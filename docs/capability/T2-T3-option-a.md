@@ -13,7 +13,7 @@ The harness gives each session every unacknowledged item once, at the first of t
 
 Every item was a question that A's agent sent with `spike_ask`. Each body starts with its own label.
 
-1. **Working, one long tool call.** B typed a prompt to run `node -e "setTimeout(()=>console.log('done'),90000)"` in the foreground. A sent T2-ALPHA. A sent it twice by mistake: the first copy arrived before B's prompt, the second while the command ran.
+1. **Working, one long tool call.** B typed a prompt to run `node -e "setTimeout(()=>console.log('done'),90000)"` in the foreground. A sent T2-ALPHA. A sent it twice by mistake: the first copy arrived before B's prompt, the second while the command ran. This was the second attempt. In the first, B's prompt was at 12:41:32.014, the command ended at 12:43:05.362 and the turn at 12:43:08.930 (B's hooks.jsonl). A had sent nothing by then, so nothing was supplied, and it shows nothing about delivery.
 2. **Working, no tool calls.** B typed: "Without using any tools, write a 1500-word story about a lighthouse keeper." A sent T2-BETA while it was being written.
 3. **Idle.** After the story ended, A sent T3-IDLE. B watched and typed nothing for over 2 minutes, then typed `continue`.
 4. **Closed.** B typed `/exit`. A sent T3-CLOSED. B started `claude` again, watched for 29 seconds without typing, then typed `continue`.
@@ -73,7 +73,7 @@ FIRST_RELEASE_SPEC §4, against everything seen in T1, T2 and T3:
 
 ## Limitations
 
-- One receiver, on macOS, and one run of each case. A only received answers, always at a prompt.
+- One receiver, on macOS, and one run of each case, not counting the first attempt at step 1, which had no item to deliver. A only received answers, always at a prompt.
 - The supplied text itself says to acknowledge items with `spike_ack` and answer questions with `spike_answer`. How the agent acts without that line wasn't tested.
 - The idle wait was 2 min 22 s. Longer ones weren't tried.
 - A second person was on hand and told when to type, so real waits will be longer.

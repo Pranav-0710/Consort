@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { countRedactions, findCredentials, redact } from './redact.js';
+import { countRedactions, findCredentials, redact, redactedCredentials } from './redact.js';
 
 // Synthetic values only. None of these is a real credential. Token-shaped samples are
 // assembled at runtime from fragments, so no complete token literal appears in source
@@ -102,6 +102,14 @@ describe('findCredentials', () => {
     const token = fake('relay', '-token-', 'Zq9vXw2L');
     expect(findCredentials(`a ${token} b ${token}`, [token, 'abc'])).toEqual({ 'known-secret': 2 });
     expect(findCredentials('abc abc', ['abc'])).toEqual({});
+  });
+});
+
+describe('redactedCredentials', () => {
+  it('counts a credential the redactor already removed, and not an email or a home path', () => {
+    expect(redactedCredentials(redact(TOKENS.anthropic))).toBe(1);
+    expect(redactedCredentials(redact('Authorization: Bearer abc.def-ghi_jkl012345'))).toBeGreaterThan(0);
+    expect(redactedCredentials(redact('alice.example@example.com in /home/alice/consort'))).toBe(0);
   });
 });
 

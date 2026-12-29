@@ -15,7 +15,7 @@ What was observed and nothing else. A result nobody saw is **Not observed** or *
 | Claude Code version (`claude --version`) | 2.1.358 | 2.1.358 |
 | Launch context | Interactive `claude` in a terminal tab of the desktop app | Interactive `claude` in Terminal |
 | Model | Opus 5.6 | Opus 5.6 (reported after the run) |
-| Harness commit | `07e4254` | Branch `feat/6-exchange-delivery-runs`, built that day; the hash was not recorded |
+| Harness commit | `07e4254` | `07e4254` |
 | Delivery settings | `SPIKE_DELIVER_ON=SessionStart,UserPromptSubmit,PostToolUse`, no Stop delivery, listen tool off | The same |
 | Other relevant settings | Hook deadline 1,500 ms (default). Hosted the relay, with a token, on the same local network. ECC plugin off; other user-level plugins were on. | Two machines. Other plugins were not recorded. |
 
@@ -60,13 +60,14 @@ Each tester used their own machine, account and scratch repo. Session IDs are sh
 | Was the answer correct? | Observed: yes. The value, file and line matched B's file. | Excerpt |
 | Was the answer schema-valid? | Observed: `spike_answer` accepted it and linked it to an open question addressed to B. That schema only asks for a question ID and text. The product's exchange schema was **not tested**. | 12:39:14.783 |
 | Does attribution come from the session binding? | Observed: yes. All 12 questions and answers of the sitting carry the sender's session from the SessionStart handshake, and it matches each tester's `spike_whoami`. The tools give the model no field for a sender. | relay |
-| Did a provider credential or the relay token reach the relay or the logs? | Observed: none found on either machine. `npm run scan` found no match in A's hook, tool, handshake and relay logs, or in B's hook, tool and handshake logs. | scan output, both testers |
+| Did a provider credential or the relay token reach the relay or the logs? | Observed: none found on either machine. `npm run scan` found no match in A's hook, tool, handshake and relay logs, or in B's hook, tool and handshake logs. Its "already redacted" count was `none` for every one of those files, so nothing was removed before the scan read them. | scan output, both testers |
 
 ## Limitations
 
 - One exchange with a nudge on each side. The later questions in T2 and T3 repeated the pattern.
 - B's nudge came after 50 seconds, so this run alone doesn't show a longer wait. T3 has one of over two minutes.
 - The scan knows a fixed list of credential patterns. It can't show that no secret of another shape was there.
+- The harness redacts its logs as it writes them, so there only the "already redacted" count can show a leak. The relay's own log (`relay.jsonl`) holds item IDs and names, not the text of items. The text is in the relay's item file (`relay-items.jsonl`), which is not redacted and was scanned too.
 - The participant names `A` and `B` are set in each tester's own settings and the relay doesn't check them. The session is proved by the handshake on the sender's machine, not by the relay.
 - The question was easy, and its answer was one line in a one-file repo.
 

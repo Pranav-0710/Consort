@@ -74,3 +74,14 @@ export function countRedactions(text: string): Record<string, number> {
   }
   return counts;
 }
+
+/**
+ * Counts the markers left for credentials: every kind but an email. One credential can leave two.
+ * Harness logs are redacted before they are written, so there a marker is the only trace of a leak.
+ */
+export function redactedCredentials(text: string): number {
+  return Object.entries(countRedactions(text)).reduce(
+    (sum, [kind, n]) => sum + (kind === 'email' ? 0 : n),
+    0,
+  );
+}
