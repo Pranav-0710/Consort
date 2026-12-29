@@ -4,9 +4,13 @@
 //   1. Open the store. That takes the single-instance lock, so a second daemon stops here.
 //   2. Listen on a fresh endpoint with a fresh token held in memory.
 //   3. Only then publish the token and endpoint files, and check they are private.
-import { Daemon, NO_LINK, type CoordinatorLink } from '../daemon/daemon.js';
+//   4. Connect to the coordinator of every paired project.
+import { credentialFiles, deleteCredential, readCredential } from '../connection/credentials.js';
+import { ProjectLink, type LinkOptions } from '../connection/link.js';
+import { Daemon } from '../daemon/daemon.js';
 import { newEndpoint, newToken, publish, unpublish } from '../ipc/endpoint.js';
 import { startIpcServer, type IpcServer } from '../ipc/server.js';
+import { createLogger } from '../log/log.js';
 import { checkPrivate, dataDir as defaultDataDir, NotPrivateError } from '../store/paths.js';
 import { LocalStore, type StoreLimits } from '../store/store.js';
 
@@ -22,8 +26,8 @@ export interface RunningDaemon {
 
 export interface StartOptions {
   readonly dataDir?: string;
-  /** The coordinator link. None until #28, so nothing is sent or acknowledged. */
-  readonly link?: CoordinatorLink;
+  /** For tests: overrides how each project connects. */
+  readonly link?: Pick<LinkOptions, 'transport' | 'retryDelayMs' | 'maxAttempts'>;
   readonly limits?: Partial<StoreLimits>;
 }
 
@@ -37,18 +41,56 @@ export async function startDaemon(options: StartOptions = {}): Promise<RunningDa
   const store = LocalStore.open(dir, options.limits);
   let server: IpcServer | undefined;
   try {
-    const daemon = new Daemon(store, { link: options.link ?? NO_LINK });
+    const logger = createLogger();
+    const daemon = new Daemon(store, { logger });
+    let links: ProjectLink[] = [];
+    daemon.onQueued = () => links.forEach((link) => link.wake());
+    const connect = () => {
+      const files = new Map(credentialFiles(dir).map((file) => [file.projectId, file]));
+      const now = new Date().toISOString();
+      for (const { project_id, state } of store.connections()) {
+        if (!files.has(project_id) && state !== 'pairing_required') {
+          store.setConnection(project_id, 'not_paired', now);
+        }
+      }
+      links = [...files.values()].flatMap((file) => {
+        const credential = readCredential(file);
+        if (credential === undefined) {
+          store.setConnection(file.projectId, 'pairing_required', now, { error: 'credential_unreadable' });
+          return [];
+        }
+        if (store.credentialRef(file.projectId) !== file.path) {
+          store.forgetConnection(file.projectId);
+          store.setCredentialRef(file.projectId, file.path);
+        }
+        const onEpochMismatch = () => void deleteCredential(dir, file.projectId);
+        return [new ProjectLink({ ...options.link, credential, store, daemon, logger, onEpochMismatch })];
+      });
+      for (const link of links) link.start();
+    };
+    const disconnect = () => Promise.all(links.map((link) => link.stop()));
+    // One at a time, so two callers can't leave two connections for one project.
+    let reloading: Promise<void> = Promise.resolve();
+    let stopped = false;
     const token = newToken();
     server = await startIpcServer(newEndpoint(dir), token, {
       ping: () => ({ pong: true }),
       status: () => daemon.status(),
+      reload: () => {
+        const result = reloading.then(async () => {
+          await disconnect();
+          if (!stopped) connect();
+        });
+        reloading = result.catch(() => {});
+        return result;
+      },
     });
     publish(dir, server.endpoint, token);
     for (const path of [dir, join(dir, 'ipc-token')]) {
       const check = checkPrivate(path);
       if (!check.private) throw new NotPrivateError(check.reason);
     }
-    let stopped = false;
+    connect();
     const listening = server;
     return {
       daemon,
@@ -60,6 +102,8 @@ export async function startDaemon(options: StartOptions = {}): Promise<RunningDa
         stopped = true;
         unpublish(dir);
         await listening.close();
+        await reloading;
+        await disconnect();
         store.close();
       },
     };

@@ -11,16 +11,7 @@ import { Daemon } from '../src/daemon/daemon.js';
 import { checkPrivate, dataDir, parseAllowTrustees } from '../src/store/paths.js';
 import { LocalStore, StoreLockedError } from '../src/store/store.js';
 
-import {
-  cleanupTempDirs,
-  cursorAt,
-  fakeLink,
-  inboxFrame,
-  PROJECT,
-  RUN,
-  SUBSCRIPTION,
-  tempDir,
-} from './support.js';
+import { cleanupTempDirs, inboxFrame, PROJECT, RUN, SUBSCRIPTION, tempDir } from './support.js';
 
 afterAll(cleanupTempDirs);
 
@@ -131,21 +122,6 @@ describe('the local store', () => {
 });
 
 describe('receiving inbox items', () => {
-  it('an inbox item is persisted before the cursor is acknowledged', () => {
-    const store = LocalStore.open(tempDir());
-    const link = fakeLink(() => {
-      // At the moment of acknowledgement the transaction has committed: nothing is pending, and
-      // the item and the cursor are there.
-      expect(store.inTransaction).toBe(false);
-      expect(store.inboxItems(PROJECT, RUN).map((i) => i.seq)).toEqual([1]);
-      expect(store.cursor(PROJECT, RUN)).toMatchObject({ last_seq: 1, cursor: cursorAt(1) });
-    });
-    const daemon = new Daemon(store, { link });
-    expect(daemon.receive(SUBSCRIPTION, inboxFrame(1))).toEqual({ action: 'stored', duplicate: false });
-    expect(link.acks).toEqual([cursorAt(1)]);
-    store.close();
-  });
-
   it('a crash partway through storing a frame leaves neither the item nor the cursor, so it is sent again (C05)', () => {
     const dir = tempDir();
     const store = LocalStore.open(dir);
@@ -176,79 +152,58 @@ describe('receiving inbox items', () => {
     expect(restarted.cursor(PROJECT, RUN)).toBeUndefined();
     expect(restarted.outbox()).toEqual([]);
     // The coordinator never got an acknowledgement, resends, and the item is stored as new.
-    const link = fakeLink();
-    expect(new Daemon(restarted, { link }).receive(SUBSCRIPTION, frame)).toEqual({
+    expect(new Daemon(restarted).receive(SUBSCRIPTION, frame)).toEqual({
       action: 'stored',
       duplicate: false,
     });
-    expect(link.acks).toEqual([cursorAt(1)]);
     restarted.close();
   });
 
   it('a write that fails before anything is stored re-delivers the item (C05)', () => {
     const dir = tempDir();
     const first = LocalStore.open(dir);
-    const firstLink = fakeLink();
     // The write fails before the transaction commits: nothing it wrote is on disk.
     first.simulateWriteFailure();
-    expect(new Daemon(first, { link: firstLink }).receive(SUBSCRIPTION, inboxFrame(1))).toEqual({
+    expect(new Daemon(first).receive(SUBSCRIPTION, inboxFrame(1))).toEqual({
       action: 'recovery_needed',
     });
-    expect(firstLink.acks).toEqual([]);
     first.close();
 
     // After restart the cursor never moved, so the coordinator sends the item again.
     const restarted = LocalStore.open(dir);
     expect(restarted.cursor(PROJECT, RUN)).toBeUndefined();
     expect(restarted.inboxItems(PROJECT, RUN)).toEqual([]);
-    const link = fakeLink();
-    expect(new Daemon(restarted, { link }).receive(SUBSCRIPTION, inboxFrame(1))).toEqual({
+    expect(new Daemon(restarted).receive(SUBSCRIPTION, inboxFrame(1))).toEqual({
       action: 'stored',
       duplicate: false,
     });
-    expect(link.acks).toEqual([cursorAt(1)]);
     restarted.close();
   });
 
   it('the same inbox item ID received twice is stored once (C04)', () => {
     const store = LocalStore.open(tempDir());
-    const link = fakeLink();
-    const daemon = new Daemon(store, { link });
+    const daemon = new Daemon(store);
     expect(daemon.receive(SUBSCRIPTION, inboxFrame(1))).toEqual({ action: 'stored', duplicate: false });
-    // A resend of the same frame is a duplicate by position; it is acknowledged again.
+    // A resend of the same frame is a duplicate by position.
     expect(daemon.receive(SUBSCRIPTION, inboxFrame(1))).toEqual({ action: 'stored', duplicate: true });
     // The same item at a new position (say, after a resync) is still stored once.
     const sameItem = inboxFrame(2, { itemId: inboxFrame(1).item.item_id });
     expect(daemon.receive(SUBSCRIPTION, sameItem)).toEqual({ action: 'stored', duplicate: true });
     expect(store.inboxItems(PROJECT, RUN)).toHaveLength(1);
     expect(store.cursor(PROJECT, RUN)).toMatchObject({ last_seq: 2 });
-    expect(link.acks).toEqual([cursorAt(1), cursorAt(1), cursorAt(2)]);
     // Only the first receipt is reported to the coordinator.
     expect(store.outbox().filter((e) => e.kind === 'report')).toHaveLength(1);
     store.close();
   });
 
-  it('a resent earlier frame is acknowledged at the current position, never an older one', () => {
-    const store = LocalStore.open(tempDir());
-    const link = fakeLink();
-    const daemon = new Daemon(store, { link });
-    daemon.receive(SUBSCRIPTION, inboxFrame(1));
-    daemon.receive(SUBSCRIPTION, inboxFrame(2));
-    expect(daemon.receive(SUBSCRIPTION, inboxFrame(1))).toEqual({ action: 'stored', duplicate: true });
-    expect(link.acks).toEqual([cursorAt(1), cursorAt(2), cursorAt(2)]);
-    store.close();
-  });
-
   it('a stored position that arrives with an item never stored asks for a resync and stores nothing', () => {
     const store = LocalStore.open(tempDir());
-    const link = fakeLink();
-    const daemon = new Daemon(store, { link });
+    const daemon = new Daemon(store);
     daemon.receive(SUBSCRIPTION, inboxFrame(1));
     daemon.receive(SUBSCRIPTION, inboxFrame(2));
     const conflicting = inboxFrame(2, { itemId: formatId('inbox_item', 'differentItem01') });
     expect(daemon.receive(SUBSCRIPTION, conflicting)).toEqual({ action: 'resync' });
     expect(store.inboxItems(PROJECT, RUN).map((i) => i.seq)).toEqual([1, 2]);
-    expect(link.acks).toEqual([cursorAt(1), cursorAt(2)]);
     store.close();
   });
 
@@ -299,24 +254,21 @@ describe('receiving inbox items', () => {
     roomier.close();
   });
 
-  it('a gap is reported for fetching and nothing is stored or acknowledged', () => {
+  it('a gap is reported for fetching and nothing is stored', () => {
     const store = LocalStore.open(tempDir());
-    const link = fakeLink();
-    const daemon = new Daemon(store, { link });
+    const daemon = new Daemon(store);
     expect(daemon.receive(SUBSCRIPTION, inboxFrame(3, { prev: 2 }))).toEqual({
       action: 'fetch_gap',
       after_seq: 0,
       before_seq: 3,
     });
     expect(store.inboxItems(PROJECT, RUN)).toEqual([]);
-    expect(link.acks).toEqual([]);
     store.close();
   });
 
   it('a frame from another epoch asks for a resync, and a malformed or misdirected frame is refused', () => {
     const store = LocalStore.open(tempDir());
-    const link = fakeLink();
-    const daemon = new Daemon(store, { link });
+    const daemon = new Daemon(store);
     daemon.receive(SUBSCRIPTION, inboxFrame(1));
     const restored = inboxFrame(2, { epoch: formatId('recovery_epoch', 'epochBBBBB02') });
     expect(daemon.receive(SUBSCRIPTION, restored)).toEqual({ action: 'resync' });
@@ -329,18 +281,15 @@ describe('receiving inbox items', () => {
       action: 'refused',
       reason: 'wrong_subscription',
     });
-    expect(link.acks).toEqual([cursorAt(1)]);
     store.close();
   });
 
-  it('a full inbox refuses the item without acknowledging it, and blocks only its own run', () => {
+  it('a full inbox refuses the item, and blocks only its own run', () => {
     const store = LocalStore.open(tempDir(), { maxInbox: 1 });
-    const link = fakeLink();
-    const daemon = new Daemon(store, { link });
+    const daemon = new Daemon(store);
     daemon.receive(SUBSCRIPTION, inboxFrame(1));
     expect(daemon.receive(SUBSCRIPTION, inboxFrame(2))).toEqual({ action: 'refused', reason: 'inbox_full' });
     expect(store.cursor(PROJECT, RUN)).toMatchObject({ last_seq: 1 });
-    expect(link.acks).toEqual([cursorAt(1)]);
 
     // Another run's inbox has its own room, so one abandoned run cannot block the rest.
     const other = formatId('run', 'runBBBBBBB02');
@@ -354,8 +303,7 @@ describe('receiving inbox items', () => {
 
   it('when the store cannot write, the daemon stops reporting adapter_received and reports recovery_needed (H02)', () => {
     const store = LocalStore.open(tempDir());
-    const link = fakeLink();
-    const daemon = new Daemon(store, { link });
+    const daemon = new Daemon(store);
     daemon.receive(SUBSCRIPTION, inboxFrame(1));
     store.simulateWriteFailure();
 
@@ -365,8 +313,7 @@ describe('receiving inbox items', () => {
       health: 'recovery_needed',
       last_error: expect.stringMatching(/^store_write_failed/),
     });
-    // No acknowledgement and no receipt report for anything after the failure.
-    expect(link.acks).toEqual([cursorAt(1)]);
+    // No receipt report for anything after the failure.
     expect(store.outbox().filter((e) => e.kind === 'report')).toHaveLength(1);
     // It stays that way: later frames and queued work are refused, not half-handled.
     expect(daemon.receive(SUBSCRIPTION, inboxFrame(2))).toEqual({ action: 'recovery_needed' });
@@ -429,12 +376,10 @@ describe('the outbox', () => {
     const dir = tempDir();
     // Room for one report only.
     const store = LocalStore.open(dir, { maxOutbox: 3, reservedForCommands: 2 });
-    const link = fakeLink();
-    const daemon = new Daemon(store, { link });
+    const daemon = new Daemon(store);
     daemon.receive(SUBSCRIPTION, inboxFrame(1));
     expect(daemon.receive(SUBSCRIPTION, inboxFrame(2))).toEqual({ action: 'stored', duplicate: false });
-    // The item is stored and acknowledged; its report waits instead of being dropped.
-    expect(link.acks).toEqual([cursorAt(1), cursorAt(2)]);
+    // The item is stored; its report waits instead of being dropped.
     expect(store.outbox()).toHaveLength(1);
     expect(daemon.status().queues).toMatchObject({ outbox_reports: 1, receipts_waiting: 1 });
     store.close();
