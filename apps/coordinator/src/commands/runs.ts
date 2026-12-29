@@ -9,6 +9,7 @@ import { protocolError } from '@consort/protocol';
 
 import { first } from '../db/sql.js';
 import { defineHandler, type AnyHandler, type MutationContext } from '../mutations/registry.js';
+import type { CancelReason } from '../outbox/store.js';
 import { connectionOf, endRun, heardFrom, runOf } from '../runs/store.js';
 
 import { ofProjectRepository, recordCheckout } from './checkouts.js';
@@ -83,10 +84,14 @@ const registerRun = defineHandler({
 });
 
 type Ending =
-  MutationContext<'run.detach'> | MutationContext<'member.remove'> | MutationContext<'member.set_role'>;
+  | MutationContext<'run.detach'>
+  | MutationContext<'member.remove'>
+  | MutationContext<'member.set_role'>
+  | MutationContext<'credential.revoke'>
+  | MutationContext<'credential.revoke_self'>;
 
-function detach(context: Ending, id: string, reason: string): void {
-  endRun(context.sql, id, { state: 'detached', reason }, context.now);
+function detach(context: Ending, id: string, reason: string, cancel?: CancelReason): void {
+  endRun(context.sql, id, { state: 'detached', reason }, context.now, cancel);
   context.emit({
     type: 'run.detached',
     record: { type: 'run', id, version: context.bumpRecord(id) },
@@ -95,22 +100,23 @@ function detach(context: Ending, id: string, reason: string): void {
 }
 
 /**
- * Detaches every active run acting for someone who may no longer act through one, in the change
- * that stops them. Nobody else may detach those runs, so they would otherwise stay listed as
- * active for good.
+ * Detaches every active run acting for a person, or registered by a credential, that may no longer
+ * act, in the change that stops them. Otherwise the runs would stay listed as active for good.
  */
 export function detachRunsOf(
   context: Ending,
-  userId: string,
-  reason: 'member_removed' | 'member_demoted',
+  of: { readonly user: string } | { readonly credential: string },
+  reason: 'member_removed' | 'member_demoted' | 'credential_revoked',
 ): void {
   const runs = context.sql
     .exec<{ run_id: string }>(
-      "SELECT run_id FROM runs WHERE user_id = ? AND state = 'active' ORDER BY registered_at, run_id",
-      userId,
+      `SELECT run_id FROM runs WHERE ${'user' in of ? 'user_id' : 'credential_id'} = ? AND state = 'active'
+       ORDER BY registered_at, run_id`,
+      'user' in of ? of.user : of.credential,
     )
     .toArray();
-  for (const { run_id: id } of runs) detach(context, id, reason);
+  const cancel = reason === 'member_demoted' ? 'run_ended' : 'revoked';
+  for (const { run_id: id } of runs) detach(context, id, reason, cancel);
 }
 
 const detachRun = defineHandler({

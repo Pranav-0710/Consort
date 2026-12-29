@@ -478,6 +478,7 @@ export class EventStream {
     switch (code) {
       case 'unauthenticated':
         throw new Finished({ state: 'access_removed', reason: 'session_ended', code, cleared: true });
+      case 'credential_revoked':
       case 'not_a_member':
       case 'not_authorized':
       case 'principal_not_allowed':

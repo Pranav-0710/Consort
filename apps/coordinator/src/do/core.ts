@@ -64,7 +64,7 @@ import { DEFAULT_RETRY_CONFIG, issueWindow, windowScope, type RetryConfig } from
 import { DEFAULT_OUTBOX_CONFIG, type OutboxConfig } from '../outbox/config.js';
 import { DEFAULT_PAIRING_CONFIG, type PairingConfig } from '../pairing/config.js';
 import {
-  activeCredential,
+  credentialBy,
   CONFIRMATION_LAPSED,
   deleteExpiredRequests,
   newCredential,
@@ -457,7 +457,7 @@ export class CoordinatorCore {
     return this.#outbox.acknowledge(runId, seq);
   }
 
-  /** Stops delivery to a run, for example when its credential is revoked (#22). */
+  /** Stops delivery to a run. Ending a run does this itself, in its own change (runs/store.ts). */
   cancelDeliveries(runId: string, reason: CancelReason): number | undefined {
     if (this.#state.status !== 'ready' || !isId('run', runId)) return undefined;
     return this.#outbox.cancelRun(runId, reason);
@@ -537,7 +537,8 @@ export class CoordinatorCore {
 
   /**
    * Closes every matching subscription with a `closing` frame and a close code, and returns how
-   * many. For membership changes (#20) and revocation (#22), after their commit.
+   * many. For ending web sessions and operators: a revoked credential's sockets close by
+   * themselves after the commit, when their standing is resolved again.
    */
   closeSubscriptions(filter: SubscriptionFilter, reason: ClosingReason, code?: ErrorCode): number {
     const closed = this.#subscriptions.close(filter, reason, code);
@@ -958,7 +959,9 @@ export class CoordinatorCore {
       return refuseCode('unauthenticated');
     }
     return this.#guarded((sql) => {
-      const credential = activeCredential(sql, { hash: credentialHash });
+      const credential = credentialBy(sql, { hash: credentialHash });
+      // Told apart from an unknown one, so its holder knows to pair again (#22).
+      if (credential?.state === 'revoked') throw new Rejection(protocolError('credential_revoked'));
       if (credential === undefined || !stillEntitled(sql, credential.user_id, credential.package_ids)) {
         throw new Rejection(protocolError('unauthenticated'));
       }

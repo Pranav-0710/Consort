@@ -29,7 +29,12 @@ export const ConnectionStatusSchema = z.discriminatedUnion('state', [
       path: ['observation_expires_at'],
       message: 'an observation must expire after it was made',
     }),
-  z.strictObject({ state: z.literal('disconnected'), last_observed_at: when.optional() }),
+  z.strictObject({
+    state: z.literal('disconnected'),
+    last_observed_at: when.optional(),
+    /** Set when its credential was revoked, so it cannot come back (#22). Absent for silence. */
+    reason: z.literal('revoked').optional(),
+  }),
   z.strictObject({
     state: z.literal('needs_attention'),
     reason: reasonText,

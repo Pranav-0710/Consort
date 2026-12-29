@@ -14,12 +14,12 @@ import {
   newInvitationToken,
   queueIndexUpdate,
   raisePolicy,
-  revokeMemberCredentials,
 } from '../membership/store.js';
 import type { Principal } from '../mutations/principal.js';
 import { defineHandler, type AnyHandler, type MutationContext } from '../mutations/registry.js';
 import { CONFIRMATION_LAPSED, denyConfirmedPairings } from '../pairing/store.js';
 
+import { revokeCredentialsOf } from './credentials.js';
 import { detachRunsOf } from './runs.js';
 
 type MemberChange = MutationContext<'member.set_role'> | MutationContext<'member.remove'>;
@@ -146,7 +146,7 @@ const setMemberRole = defineHandler({
     if (changed) setRole(context, target, member.role, role);
     if (member.role === 'admin' && role !== 'admin') revokeInvitationsBy(context, target);
     // A reader's credentials act for nothing. If they are promoted again, the adapter registers anew.
-    if (role === 'reader') detachRunsOf(context, target, 'member_demoted');
+    if (role === 'reader') detachRunsOf(context, { user: target }, 'member_demoted');
     const promoted = keepAnAdmin(context, target);
     if (!changed && !promoted) return { result: { changed: false } };
     return { result: { changed: true, membership_policy_version: raisePolicy(context.sql) } };
@@ -174,8 +174,7 @@ const removeMember = defineHandler({
       { user_id: target, membership_version: version, listed: false },
       context.now,
     );
-    revokeMemberCredentials(context.sql, target, context.now);
-    detachRunsOf(context, target, 'member_removed');
+    revokeCredentialsOf(context, target);
     for (const { pairing_id: id, kind } of denyConfirmedPairings(context.sql, target, context.now)) {
       context.emit({
         type: 'pairing.denied',

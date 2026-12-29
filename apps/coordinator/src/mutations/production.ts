@@ -3,6 +3,7 @@
 // handlers of every issue that owns a record type. A command with no handler yet is refused.
 import { CHECKOUT_HANDLERS } from '../commands/checkouts.js';
 import { CONNECTION_HANDLERS } from '../commands/connections.js';
+import { CREDENTIAL_HANDLERS } from '../commands/credentials.js';
 import { MEMBERSHIP_HANDLERS } from '../commands/membership.js';
 import { PAIRING_HANDLERS } from '../commands/pairing.js';
 import { ROOM_HANDLERS } from '../commands/rooms.js';
@@ -33,6 +34,7 @@ export const PRODUCTION_HANDLERS: readonly AnyHandler[] = [
   ...MEMBERSHIP_HANDLERS,
   ...ROOM_HANDLERS,
   ...PAIRING_HANDLERS,
+  ...CREDENTIAL_HANDLERS,
   ...CONNECTION_HANDLERS,
   ...RUN_HANDLERS,
   ...CHECKOUT_HANDLERS,

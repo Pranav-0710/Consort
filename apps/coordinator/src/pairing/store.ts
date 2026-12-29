@@ -22,11 +22,8 @@ import { newId } from '../mutations/ids.js';
 import type { Principal } from '../mutations/principal.js';
 import type { Authority, AuthorityResult } from '../mutations/registry.js';
 
-/**
- * Commands an evidence collector may send. Empty until evidence submission exists (#54): until
- * then a collector credential can hold a command window and nothing else.
- */
-export const COLLECTOR_COMMANDS: ReadonlySet<CommandType> = new Set<CommandType>();
+/** Commands an evidence collector may send. Evidence submission adds its own (#54). */
+export const COLLECTOR_COMMANDS: ReadonlySet<CommandType> = new Set<CommandType>(['credential.revoke_self']);
 
 /** Lowercase hex SHA-256, the same as the Worker's `sha256Hex`. */
 export function secretHash(secret: string): string {
@@ -136,17 +133,24 @@ export interface CredentialRow {
   readonly kind: PairingKind;
   readonly user_id: string;
   readonly package_ids: readonly string[];
+  readonly state: 'active' | 'revoked';
 }
 
-/** An active credential, found by its hash or its ID. */
-export function activeCredential(
+/** A credential, active or revoked, found by its hash or its ID. */
+export function credentialBy(
   sql: SqlPort,
   by: { readonly hash: string } | { readonly id: string },
 ): CredentialRow | undefined {
   const row = first(
-    sql.exec<{ credential_id: string; kind: PairingKind; user_id: string; package_ids: string }>(
-      `SELECT credential_id, kind, user_id, package_ids FROM credentials
-       WHERE ${'hash' in by ? 'credential_hash' : 'credential_id'} = ? AND state = 'active'`,
+    sql.exec<{
+      credential_id: string;
+      kind: PairingKind;
+      user_id: string;
+      package_ids: string;
+      state: CredentialRow['state'];
+    }>(
+      `SELECT credential_id, kind, user_id, package_ids, state FROM credentials
+       WHERE ${'hash' in by ? 'credential_hash' : 'credential_id'} = ?`,
       'hash' in by ? by.hash : by.id,
     ),
   );
@@ -163,8 +167,9 @@ export function credentialStanding(
   credentialId: string,
   kind: PairingKind,
 ): Extract<AuthorityResult, { ok: false }> | { readonly ok: true; readonly authority: Authority } {
-  const credential = activeCredential(sql, { id: credentialId });
+  const credential = credentialBy(sql, { id: credentialId });
   if (credential?.kind !== kind) return { ok: false, error: protocolError('unauthenticated') };
+  if (credential.state === 'revoked') return { ok: false, error: protocolError('credential_revoked') };
   const member = activeMember(sql, credential.user_id);
   if (member === undefined || !stillEntitled(sql, credential.user_id, credential.package_ids)) {
     return { ok: false, error: protocolError('not_a_member') };
@@ -180,8 +185,8 @@ export function credentialStanding(
 }
 
 /**
- * An evidence collector's standing: its credential's, for the commands collectors may send (none
- * yet). It is never a run.
+ * An evidence collector's standing: its credential's, for the commands collectors may send. It is
+ * never a run.
  */
 export function collectorStanding(
   sql: SqlPort,

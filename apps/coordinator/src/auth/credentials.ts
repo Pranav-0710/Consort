@@ -55,7 +55,7 @@ export function credentialAuthenticator(deps: {
       deps.log.error('auth.credential_lookup_failed', { project_id: target.projectId });
       return { refused: protocolError('project_unavailable') };
     }
-    if (!result.ok) return null;
+    if (!result.ok) return result.error.code === 'credential_revoked' ? { refused: result.error } : null;
     const { kind, credential_id, user_id, connection_id } = result.value;
     if (kind === 'evidence_collector') return { kind, collector_id: credential_id };
     const run_id = request.headers.get(RUN_HEADER);
