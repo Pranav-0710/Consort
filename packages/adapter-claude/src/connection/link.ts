@@ -6,7 +6,8 @@
 // all of it is closed and opened again, because the runs share one generation.
 //
 // `connected` means that the runs' inboxes are up to date on this computer. It never means that an
-// agent is awake or has read anything.
+// agent is awake or has read anything. With no run to follow there is no socket, so nothing would
+// show a lost connection: that is `idle`, never `connected`.
 import {
   CoordinatorClient,
   EventStream,
@@ -36,7 +37,8 @@ import type { Credential } from './credentials.js';
 import { LINK_CODES, LinkError, REQUEST_TIMEOUT_MS, Sender } from './sender.js';
 
 /** `needs_attention` and `pairing_required` last until a person acts. */
-export type LinkState = 'connecting' | 'connected' | 'reconnecting' | 'needs_attention' | 'pairing_required';
+export type LinkState =
+  'connecting' | 'connected' | 'idle' | 'reconnecting' | 'needs_attention' | 'pairing_required';
 
 /** Why a connection ended. `retry` when connecting again may help. */
 interface End {
@@ -179,12 +181,17 @@ export class ProjectLink {
       });
       let opened = false;
       let full = false;
-      const connected = () => this.#set('connected', full ? 'inbox_full' : undefined, connection_generation);
+      const report = () => {
+        if (this.#live?.streams !== streams) return;
+        const error = full ? 'inbox_full' : undefined;
+        if (streams.size === 0) this.#set('idle', error);
+        else this.#set('connected', error, connection_generation);
+      };
       // Nothing is sent until every inbox is current: a restored project shows itself there first.
       const ready = () => {
         if (opened || waiting.size > 0 || this.#live?.streams !== streams) return;
         opened = true;
-        connected();
+        report();
         this.#wake = this.#pump(sender, () => this.#live?.streams === streams, end);
         this.#wake();
       };
@@ -192,7 +199,8 @@ export class ProjectLink {
         streams.get(runId)?.close();
         streams.delete(runId);
         waiting.delete(runId);
-        ready();
+        if (opened) report();
+        else ready();
       };
       const runs = this.#o.store.runs(this.#project);
       for (const { run_id } of runs) waiting.add(run_id);
@@ -204,7 +212,6 @@ export class ProjectLink {
           drop: () => drop(run_id),
           full: () => {
             full = true;
-            if (opened) connected();
             drop(run_id);
           },
           end,
@@ -420,7 +427,7 @@ function endFor(code: ErrorCode | undefined): End {
 function refusal(outcome: Exclude<CommandOutcome, { status: 'committed' }>): End {
   const code = 'error' in outcome ? outcome.error?.code : undefined;
   if (code === 'unrecognised') return { state: 'needs_attention', error: 'client_outdated' };
-  if (outcome.status === 'rejected' && code !== undefined && !LINK_CODES.has(code)) {
+  if (outcome.status === 'rejected' && code !== undefined && !LINK_CODES.has(code) && !PAIR_AGAIN.has(code)) {
     return { state: 'needs_attention', error: code };
   }
   return endFor(code);

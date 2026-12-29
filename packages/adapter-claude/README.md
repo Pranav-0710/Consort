@@ -39,14 +39,14 @@ Run `npm run build` before using `consort`. The command is a small committed lau
 
 ## How the daemon connects
 
-- **Connecting.** For each paired project the daemon opens the credential's connection, which raises its generation, then follows the inbox of each registered run from its stored cursor. `connected` means that the runs' inboxes are up to date on this computer. It never means that an agent has read anything. If a run's inbox on this computer is full, that run is not followed until the next connection, and the state shows `inbox_full` as its error. Runs registered while the daemon is connected are followed from the next connection.
+- **Connecting.** For each paired project the daemon opens the credential's connection, which raises its generation, then follows the inbox of each registered run from its stored cursor. `connected` means that the runs' inboxes are up to date on this computer. It never means that an agent has read anything. With no run to follow the state is `idle`: no socket is open, so a revoked credential, a takeover or a coordinator that is down would not show until the next connection. If a run's inbox on this computer is full, that run is not followed until the next connection, and `inbox_full` is shown as the error. Runs registered while the daemon is connected are followed from the next connection.
 - **Reconnecting.** All runs of a project share one generation, so a lost connection is closed and opened as a whole. The wait starts at 1 second, doubles up to 5 minutes and is varied so that adapters don't return together. After 20 failed attempts in a row the daemon stops and `consort status` shows `needs_attention`. Those numbers are provisional (#69).
 - **Context.** Every new connection marks each local run `context_refresh_needed`, until its next context generation starts.
-- **Another daemon took over.** If the same credential connects elsewhere, this daemon shows `needs_attention` and does not take the connection back.
+- **Another daemon took over.** If the same credential connects elsewhere while this daemon follows a run, it shows `needs_attention` and does not take the connection back.
 - **Pair again.** If access is revoked, or the project was restored from a backup, the daemon stops and `consort status` says to pair again. After a restore it also deletes the cursors and the credential. Items already delivered stay.
 - **Sending.** The command window is stored before a request is sent. If the answer is lost, the daemon asks the coordinator for the outcome, and sends the request again only if the coordinator never saw it and its first window is still open. Otherwise the entry is held as `needs_reconciliation`. A report from an earlier context is held as `stale_context` (#59). Held entries are never sent again, and `consort status` counts them. A command that the coordinator refuses, or that was queued for a run that has since ended, is removed and leaves only a log line.
 
-Nothing registers a run until #29, so until then a paired daemon connects but receives nothing. The coordinator accepts `delivery.observe` from #35, and reports wait in the outbox until then. MCP tools and hooks arrive in #29 and #39.
+Nothing registers a run until #29, so until then a paired daemon is `idle` and receives nothing. The coordinator accepts `delivery.observe` from #35, and reports wait in the outbox until then. MCP tools and hooks arrive in #29 and #39.
 
 ## Local security
 

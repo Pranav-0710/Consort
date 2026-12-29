@@ -31,12 +31,14 @@ export class LinkError extends Error {
   }
 }
 
-/** Refusals about the connection or the coordinator, not about the entry. */
+/**
+ * Refusals about the connection or the coordinator, not about the entry. `not_authorized` is not
+ * one: the coordinator also answers it for a single command, such as detaching another run.
+ */
 export const LINK_CODES: ReadonlySet<ErrorCode> = new Set<ErrorCode>([
   'unauthenticated',
   'account_deleting',
   'not_a_member',
-  'not_authorized',
   'project_not_found',
   'connection_fenced',
   'unsupported_protocol_version',

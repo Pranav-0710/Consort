@@ -130,6 +130,36 @@ describe('connecting', () => {
     expect(formatStatus(first.daemon.status())).toContain('Restart the daemon to connect again.');
   });
 
+  it('with no run to follow it never claims to be connected, so a takeover leaves no false state (D06)', async () => {
+    const coordinator = new FakeCoordinator();
+    const first = await start(coordinator, pairedDir([]));
+    await until(() => expect(state(first)).toBe('idle'));
+    const second = await start(coordinator, pairedDir([]));
+    await until(() => expect(state(second)).toBe('idle'));
+    expect(coordinator.generation).toBe(2);
+    expect(coordinator.sockets).toEqual([]);
+    expect(connection(first)).toMatchObject({ state: 'idle', connection_generation: null });
+    expect(formatStatus(first.daemon.status())).toContain('the connection is not being checked');
+  });
+
+  it('goes idle when its last run ends', async () => {
+    const coordinator = new FakeCoordinator();
+    const d = await start(coordinator);
+    await connected(d);
+    coordinator.endedRuns.add(RUN);
+    coordinator.socket.closing('fenced', 'run_not_active');
+    await until(() => expect(state(d)).toBe('idle'));
+  });
+
+  it('not_authorized on connection.open asks for a new pairing', async () => {
+    const coordinator = new FakeCoordinator();
+    coordinator.refuse.set('connection.open', { code: 'not_authorized' });
+    const d = await start(coordinator);
+    await until(() =>
+      expect(connection(d)).toMatchObject({ state: 'pairing_required', last_error: 'not_authorized' }),
+    );
+  });
+
   it('a takeover first noticed while sending also stops it, and the report stays queued (D06)', async () => {
     const coordinator = new FakeCoordinator();
     const d = await start(coordinator);
@@ -257,7 +287,8 @@ describe('receiving', () => {
     const d = await start(coordinator, undefined, {}, { maxInbox: 1 });
     await connected(d);
     coordinator.commit(2);
-    await until(() => expect(connection(d)).toMatchObject({ state: 'connected', last_error: 'inbox_full' }));
+    // It was the only run, so nothing is followed any more.
+    await until(() => expect(connection(d)).toMatchObject({ state: 'idle', last_error: 'inbox_full' }));
     expect(items(d)).toEqual(itemIds(1));
     expect(coordinator.socket.acks).not.toContain(cursorAt(2));
   });
@@ -425,6 +456,22 @@ describe('sending the outbox', () => {
     await until(() => expect(queues(d)).toMatchObject({ outbox_reports: 0, outbox_held: 1 }));
   });
 
+  it('one command refused as not_authorized is dropped, and the connection stays', async () => {
+    const coordinator = new FakeCoordinator();
+    coordinator.refuse.set('run.detach', { code: 'not_authorized', field: 'payload.run_id' });
+    const d = await start(coordinator);
+    await connected(d);
+    d.daemon.queueCommand(PROJECT, formatId('request', 'command00001'), {
+      type: 'run.detach',
+      agent: { run_id: RUN, context_generation: 1 },
+      payload: { run_id: OTHER_RUN, reason: 'done' },
+    });
+    await until(() => expect(queues(d).outbox_commands).toBe(0));
+    expect(queues(d).outbox_held).toBe(0);
+    expect(state(d)).toBe('connected');
+    expect(coordinator.generation).toBe(1);
+  });
+
   it('a command the coordinator does not accept yet stays queued and does not block the rest', async () => {
     const coordinator = new FakeCoordinator();
     coordinator.refuse.set('delivery.observe', { code: 'command_unavailable' });
@@ -504,7 +551,7 @@ describe('pairing', () => {
     // It waits as long as the coordinator asks, each time.
     expect(waits).toEqual([5000, 7000]);
     // The running daemon picks the credential up, without it crossing IPC.
-    await connected(d);
+    await until(() => expect(state(d)).toBe('idle'));
     const seen = [output, logged.join(''), formatStatus(d.daemon.status())].join('\n');
     expect(logged.length).toBeGreaterThan(0);
     for (const secret of [SECRET, DEVICE]) expect(seen).not.toContain(secret);

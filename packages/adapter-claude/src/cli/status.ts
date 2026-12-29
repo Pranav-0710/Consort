@@ -6,8 +6,9 @@ import type { DaemonStatus } from '../daemon/daemon.js';
 import { callDaemon } from '../ipc/client.js';
 import { dataDir as defaultDataDir } from '../store/paths.js';
 
-/** What a person must do about a state that does not pass by itself. */
-const ACTIONS: Readonly<Record<string, string>> = {
+/** What a state means for the person reading it, where the name does not say. */
+const NOTES: Readonly<Record<string, string>> = {
+  idle: '. No run to follow, so the connection is not being checked.',
   needs_attention: '. Restart the daemon to connect again.',
   pairing_required: '. Pair again with: consort pair <project-url>',
 };
@@ -20,8 +21,8 @@ export function formatStatus(status: DaemonStatus): string {
     for (const c of status.connections) {
       const generation = c.connection_generation === null ? '' : ` (generation ${c.connection_generation})`;
       const error = c.last_error === null ? '' : `, last error ${c.last_error}`;
-      const action = ACTIONS[c.state] ?? '';
-      lines.push(`connection ${c.project_id}: ${c.state}${generation}${error}${action}`);
+      const note = NOTES[c.state] ?? '';
+      lines.push(`connection ${c.project_id}: ${c.state}${generation}${error}${note}`);
     }
   }
   if (status.cursors.length === 0) {
