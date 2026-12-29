@@ -10,6 +10,7 @@ import {
   A,
   connectionsOf,
   events,
+  OPEN,
   outboxOf,
   pair,
   queueFor,
@@ -153,6 +154,56 @@ describe('revoking a credential', () => {
       expect(await gone.send('credential.revoke_self', { reason: 'Again.' })).toMatchObject(REVOKED);
     }
   });
+
+  it.each(['is demoted to reader', 'loses a package'])(
+    'once its person %s, a credential can still revoke itself, and do nothing else',
+    async (change) => {
+      const { w, p, adapter, connection, run, payments } = await running();
+      const collector = await pair(w, p, BEN, [payments], 'evidence_collector');
+      const get = (path: string, headers: Record<string, string>, method = 'GET') =>
+        w.http(null, method, `/v1/projects/${A}/${path}`, undefined, headers);
+      const asRun = adapter.as(run, connection);
+      const { cursor } = (await get('snapshot', asRun)).body as unknown as { cursor: string };
+      const role = (to: string) =>
+        expect(w.send(p, ANA, 'member.set_role', { user_id: BEN.user_id, role: to }).ok).toBe(true);
+      // No command moves a package to a new owner yet, so this stands in for one.
+      const own = (who: Human) =>
+        p.storage.db
+          .prepare('UPDATE packages SET owner_user_id = ? WHERE package_id = ?')
+          .run(who.user_id, payments);
+      if (change === 'loses a package') own(CAL);
+      else role('reader');
+
+      const refused = { status: 403, body: { error: { code: 'not_a_member' } } };
+      expect(await adapter.send('connection.open', OPEN)).toMatchObject(refused);
+      expect(await adapter.register(connection, payments)).toMatchObject(refused);
+      expect(await adapter.send('run.update_checkout', update(), run, connection)).toMatchObject(refused);
+      // Its run gets no window either: only the credential itself can revoke itself.
+      expect(await get('command-windows', asRun, 'POST')).toMatchObject(refused);
+      for (const path of [
+        'snapshot',
+        `events?cursor=${encodeURIComponent(cursor)}`,
+        `commands/${requestId()}`,
+      ]) {
+        expect(await get(path, asRun), path).toMatchObject(refused);
+        expect(await get(path, collector.bearer), path).toMatchObject(refused);
+      }
+      const socket = { principal: adapter.principal(run, connection), credential: connection.connection_id };
+      expect(p.core.openSocket(socket)).toMatchObject({ ok: false, error: { code: 'not_a_member' } });
+
+      for (const device of [adapter, collector]) {
+        expect(value(await device.send('credential.revoke_self', { reason: 'Unpaired.' }))).toEqual({
+          credential_id: device.credential_id,
+          changed: true,
+        });
+      }
+      expect(credentials(p).map((c) => c.state)).toEqual(['revoked', 'revoked']);
+      if (change === 'loses a package') own(BEN);
+      else role('contributor');
+      expect(await adapter.send('connection.open', OPEN)).toMatchObject(REVOKED);
+      expect(await collector.send('credential.revoke_self', { reason: 'Again.' })).toMatchObject(REVOKED);
+    },
+  );
 });
 
 describe('what a revoked credential can still do', () => {

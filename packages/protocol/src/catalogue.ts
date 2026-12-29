@@ -339,7 +339,7 @@ export const CATALOGUE: { readonly [T in CommandType]: CatalogueEntry } = {
   },
   'credential.revoke_self': {
     principals: CREDENTIAL,
-    minRole: 'contributor',
+    minRole: 'reader',
     ownership: 'none',
     requiredVersions: [],
   },

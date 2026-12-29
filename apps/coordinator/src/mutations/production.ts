@@ -16,16 +16,16 @@ import { createRegistry, type AnyHandler, type AuthorityPort } from './registry.
 
 /** Current standing for every kind of principal, read inside the transaction (rule H01). */
 export const PROJECT_AUTHORITY: AuthorityPort = {
-  resolve: (sql, principal, command) => {
+  resolve: (sql, principal, request) => {
     switch (principal.kind) {
       case 'human':
-        return MEMBERSHIP_AUTHORITY.resolve(sql, principal, command);
+        return MEMBERSHIP_AUTHORITY.resolve(sql, principal, request);
       case 'adapter':
-        return adapterStanding(sql, principal);
+        return adapterStanding(sql, principal, request);
       case 'agent_run':
-        return runStanding(sql, principal, command);
+        return runStanding(sql, principal, request === 'window' ? undefined : request);
       case 'evidence_collector':
-        return collectorStanding(sql, principal, command);
+        return collectorStanding(sql, principal, request);
     }
   },
 };

@@ -951,8 +951,9 @@ export class CoordinatorCore {
 
   /**
    * Who an active paired credential belongs to, for the Worker's bearer authentication (#21).
-   * A revoked credential, or one whose confirming person may no longer act for its packages, is
-   * `unauthenticated`. The Worker passes the credential's hash, never the credential.
+   * Whether its person may still act for its packages is left to its standing, which every request
+   * resolves: one who no longer may can still have it revoke itself (#22). The Worker passes the
+   * credential's hash, never the credential.
    */
   authenticateCredential(credentialHash: unknown): ReadResult<CredentialIdentity> {
     if (typeof credentialHash !== 'string' || !SHA256_HEX.test(credentialHash)) {
@@ -962,9 +963,7 @@ export class CoordinatorCore {
       const credential = credentialBy(sql, { hash: credentialHash });
       // Told apart from an unknown one, so its holder knows to pair again (#22).
       if (credential?.state === 'revoked') throw new Rejection(protocolError('credential_revoked'));
-      if (credential === undefined || !stillEntitled(sql, credential.user_id, credential.package_ids)) {
-        throw new Rejection(protocolError('unauthenticated'));
-      }
+      if (credential === undefined) throw new Rejection(protocolError('unauthenticated'));
       return {
         ok: true as const,
         value: {
@@ -1172,16 +1171,20 @@ export class CoordinatorCore {
   issueCommandWindow(principal: unknown): WindowResult {
     this.#prune();
     this.#heard(principal);
-    return this.#withStanding(principal, (sql, acting, standing) => ({
-      ok: true,
-      window: issueWindow(sql, {
-        principal: acting,
-        authority: standing.authority,
-        recoveryEpoch: standing.meta.recovery_epoch,
-        now: this.#now(),
-        config: this.#retry,
+    return this.#withStanding(
+      principal,
+      (sql, acting, standing) => ({
+        ok: true,
+        window: issueWindow(sql, {
+          principal: acting,
+          authority: standing.authority,
+          recoveryEpoch: standing.meta.recovery_epoch,
+          now: this.#now(),
+          config: this.#retry,
+        }),
       }),
-    }));
+      'window',
+    );
   }
 
   /**
@@ -1283,6 +1286,7 @@ export class CoordinatorCore {
   #withStanding<T extends { readonly ok: boolean }>(
     principal: unknown,
     body: (sql: SqlPort, acting: Principal, standing: Standing) => T,
+    request?: 'window',
   ): T | { readonly ok: false; readonly error: ProtocolError } {
     if (!isPrincipal(principal)) return this.#internalError(new TypeError('malformed principal'));
     if (this.#state.status === 'failed') return refuse('project_unavailable');
@@ -1294,7 +1298,7 @@ export class CoordinatorCore {
           const sql = this.#storage.sql;
           const meta = loadMeta(sql);
           if (meta === undefined) throw new Rejection(protocolError('project_not_found'));
-          const standing = this.#options.registry.authority.resolve(sql, principal);
+          const standing = this.#options.registry.authority.resolve(sql, principal, request);
           if (!standing.ok) throw new Rejection(standing.error);
           // An agent acts only through a run the authority port has verified (#24).
           if (principal.kind === 'agent_run' && standing.authority.run_id === undefined) {
