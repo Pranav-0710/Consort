@@ -28,6 +28,8 @@ export async function runUnpair(
   }
   await callDaemon('reload', null, { dataDir: dir, deadlineMs: 20_000 });
   console.log(`Deleted the credential for ${id} from this computer.`);
-  console.log('The coordinator still accepts it until it is revoked there, which is not possible yet (#22).');
+  console.log(
+    'The coordinator still accepts it until you or an admin revokes it. The web app has no button for that yet (#31).',
+  );
   return 0;
 }

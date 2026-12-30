@@ -151,14 +151,15 @@ describe('connecting', () => {
     await until(() => expect(state(d)).toBe('idle'));
   });
 
-  it('not_authorized on connection.open asks for a new pairing', async () => {
-    const coordinator = new FakeCoordinator();
-    coordinator.refuse.set('connection.open', { code: 'not_authorized' });
-    const d = await start(coordinator);
-    await until(() =>
-      expect(connection(d)).toMatchObject({ state: 'pairing_required', last_error: 'not_authorized' }),
-    );
-  });
+  it.each(['not_authorized', 'credential_revoked'] as const)(
+    '%s on connection.open asks for a new pairing',
+    async (code) => {
+      const coordinator = new FakeCoordinator();
+      coordinator.refuse.set('connection.open', { code });
+      const d = await start(coordinator);
+      await until(() => expect(connection(d)).toMatchObject({ state: 'pairing_required', last_error: code }));
+    },
+  );
 
   it('a takeover first noticed while sending also stops it, and the report stays queued (D06)', async () => {
     const coordinator = new FakeCoordinator();
@@ -472,6 +473,23 @@ describe('sending the outbox', () => {
     expect(coordinator.generation).toBe(1);
   });
 
+  it('a revoked credential first noticed while sending asks for a new pairing, and the command stays queued', async () => {
+    const coordinator = new FakeCoordinator();
+    coordinator.refuse.set('run.detach', { code: 'credential_revoked' });
+    const d = await start(coordinator);
+    await connected(d);
+    d.daemon.queueCommand(PROJECT, formatId('request', 'command00001'), {
+      type: 'run.detach',
+      agent: { run_id: RUN, context_generation: 1 },
+      payload: { run_id: RUN, reason: 'done' },
+    });
+    await until(() =>
+      expect(connection(d)).toMatchObject({ state: 'pairing_required', last_error: 'credential_revoked' }),
+    );
+    expect(queues(d)).toMatchObject({ outbox_commands: 1, outbox_held: 0 });
+    expect(coordinator.generation).toBe(1);
+  });
+
   it('a command the coordinator does not accept yet stays queued and does not block the rest', async () => {
     const coordinator = new FakeCoordinator();
     coordinator.refuse.set('delivery.observe', { code: 'command_unavailable' });
@@ -578,14 +596,14 @@ describe('pairing', () => {
     expect(readdirSync(dir).filter((f) => f.startsWith('credential.'))).toHaveLength(1);
   });
 
-  it('unpair deletes the credential, disconnects, and says the coordinator still accepts it', async () => {
+  it('unpair deletes the credential, disconnects, and says the coordinator accepts it until it is revoked there', async () => {
     const coordinator = new FakeCoordinator();
     const dir = pairedDir();
     const d = await start(coordinator, dir);
     await connected(d);
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
     expect(await runUnpair(URL_, { dataDir: dir })).toBe(0);
-    expect(log.mock.calls.join('\n')).toContain('still accepts it');
+    expect(log.mock.calls.join('\n')).toContain('still accepts it until you or an admin revokes it');
     log.mockRestore();
     expect(state(d)).toBe('not_paired');
     expect(readdirSync(dir).filter((f) => f.startsWith('credential.'))).toEqual([]);

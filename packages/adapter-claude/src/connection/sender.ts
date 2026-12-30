@@ -37,6 +37,7 @@ export class LinkError extends Error {
  */
 export const LINK_CODES: ReadonlySet<ErrorCode> = new Set<ErrorCode>([
   'unauthenticated',
+  'credential_revoked',
   'account_deleting',
   'not_a_member',
   'project_not_found',
