@@ -90,14 +90,16 @@ export function authConfig(env: AuthEnv): AuthConfig | undefined {
   if (!/^[1-9][0-9]{0,14}$/.test(env.SESSION_EPOCH ?? '') || !Number.isSafeInteger(epoch)) return undefined;
   if (userIdKey === undefined || userIdKey.length < MIN_KEY_LENGTH) return undefined;
   if (stateKey === undefined || stateKey.length < MIN_KEY_LENGTH) return undefined;
-  if (webOrigin === undefined || !isHttpsOrigin(webOrigin)) return undefined;
+  if (webOrigin === undefined || !isWebOrigin(webOrigin)) return undefined;
   return { epoch, userIdKey, stateKey, webOrigin };
 }
 
-function isHttpsOrigin(value: string): boolean {
+/** An https origin, or `http://localhost` for local development. `deploy.sh` accepts only https. */
+function isWebOrigin(value: string): boolean {
   try {
     const url = new URL(value);
-    return url.protocol === 'https:' && url.origin === value;
+    const local = url.protocol === 'http:' && url.hostname === 'localhost';
+    return (url.protocol === 'https:' || local) && url.origin === value;
   } catch {
     return false;
   }
