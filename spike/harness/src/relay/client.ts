@@ -56,6 +56,8 @@ export class RelayClient {
     body: string;
     replyTo?: string;
     version?: number;
+    fromSession?: string;
+    fromBinding?: string;
   }): Promise<Item> {
     const body = { ...input, clientId: randomUUID() };
     try {

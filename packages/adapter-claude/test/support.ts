@@ -1,11 +1,15 @@
-// Shared test helpers: temp data folders, inbox frames and a fake coordinator link.
+// Shared test helpers: temp data folders and inbox frames.
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { formatId, untrusted } from '@consort/protocol';
 
-import type { CoordinatorLink, Subscription } from '../src/daemon/daemon.js';
+import type { Subscription } from '../src/daemon/daemon.js';
+import { vi } from 'vitest';
+
+// Most tests run several Windows permission commands, and the test files run at the same time.
+vi.setConfig({ testTimeout: 60_000 });
 
 export const PROJECT = formatId('project', 'projectAAAA01');
 export const RUN = formatId('run', 'runAAAAAAA01');
@@ -50,18 +54,6 @@ export function inboxFrame(
       from: { kind: 'human', user_id: formatId('user', 'aliceAAAAA01') },
       question_id: formatId('question', 'questionAAA1'),
       answer: untrusted(options.text ?? `answer ${seq}`),
-    },
-  };
-}
-
-/** Records every acknowledgement, and lets a test check state at the moment one is sent. */
-export function fakeLink(onAck?: (cursor: string) => void): CoordinatorLink & { readonly acks: string[] } {
-  const acks: string[] = [];
-  return {
-    acks,
-    acknowledge: (_subscription, cursor) => {
-      onAck?.(cursor);
-      acks.push(cursor);
     },
   };
 }

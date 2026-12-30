@@ -19,7 +19,7 @@ import {
 import { AUTH_DEADLINE_MS, MAX_REQUEST_BYTES, startIpcServer } from '../src/ipc/server.js';
 import { checkPrivate, securePrivateDir } from '../src/store/paths.js';
 
-import { cleanupTempDirs, fakeLink, inboxFrame, PROJECT, SUBSCRIPTION, tempDir } from './support.js';
+import { cleanupTempDirs, inboxFrame, PROJECT, SUBSCRIPTION, tempDir } from './support.js';
 
 afterAll(cleanupTempDirs);
 
@@ -260,7 +260,7 @@ describe('local IPC', () => {
 
 describe('consort status', () => {
   it('prints connection state, cursor, queue depths and last error, with no credentials or message bodies', async () => {
-    const running = await startDaemon({ dataDir: freshDir(), link: fakeLink() });
+    const running = await startDaemon({ dataDir: freshDir() });
     try {
       running.store.setCredentialRef(PROJECT, 'C:/secret-place/project.cred');
       running.store.setConnection(PROJECT, 'disconnected', new Date().toISOString(), { error: 'network' });
@@ -302,11 +302,12 @@ describe('consort status', () => {
         { project_id: PROJECT, state: 'disconnected', connection_generation: 2, last_error: 'error' },
       ],
       cursors: [],
-      queues: { inbox: 0, outbox_commands: 0, outbox_reports: 0, receipts_waiting: 3 },
+      queues: { inbox: 0, outbox_commands: 0, outbox_reports: 0, receipts_waiting: 3, outbox_held: 2 },
       last_error: null,
     });
     expect(output).toContain(`connection ${PROJECT}: disconnected (generation 2), last error error`);
     expect(output).toContain('receipts waiting for outbox room: 3');
+    expect(output).toContain('held, never sent again: 2');
   });
 
   it('says plainly when the daemon is not running', async () => {
@@ -326,7 +327,7 @@ describe('consort status', () => {
         health: 'recovery_needed',
         connections: [],
         cursors: [],
-        queues: { inbox: 0, outbox_commands: 0, outbox_reports: 0, receipts_waiting: 0 },
+        queues: { inbox: 0, outbox_commands: 0, outbox_reports: 0, receipts_waiting: 0, outbox_held: 0 },
         last_error: 'store_write_failed',
       }),
     ).toBe(

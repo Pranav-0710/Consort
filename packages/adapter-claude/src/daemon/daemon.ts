@@ -6,15 +6,14 @@
 //   2. Its position is checked against the stored cursor (protocol gap.ts).
 //   3. The item and the new cursor are written in one transaction, with an `adapter_received`
 //      report queued beside them.
-//   4. Only then is the cursor acknowledged to the coordinator.
+//   4. Only then does the connection (#28) acknowledge the cursor to the coordinator.
 // If the process dies before step 3 commits, the cursor never moved, the coordinator never got
 // an acknowledgement, and it sends the item again (stress C05). If the store cannot be written,
 // the daemon stops acknowledging and reporting receipt, and says so (stress H02).
 //
-// The coordinator connection itself arrives in #28; until then the link is a port, and tests
-// drive it with a fake.
+// The coordinator connection is in `src/connection/`.
 //
-// An outbox payload is what #28 will wrap in a command envelope: `{ type, payload }`, where
+// An outbox payload is what the connection wraps in a command envelope: `{ type, payload }`, where
 // `payload` is exactly the command's protocol payload. A command the daemon sends on a run's
 // behalf also carries `agent: { run_id, context_generation }`, fixed when it is queued, because
 // the generation it was observed under must not change if the run moves on before it is sent.
@@ -33,19 +32,11 @@ import {
   normalizeText,
   type CommandPayload,
   type SecretKind,
+  type Snapshot,
 } from '@consort/protocol';
 
 import { createLogger, type Logger } from '../log/log.js';
 import type { LocalStore, NewOutboxEntry } from '../store/store.js';
-
-/** The coordinator side, as #28 will provide it. */
-export interface CoordinatorLink {
-  /** Confirms the client durably stored everything up to `cursor` on this run's subscription. */
-  acknowledge(subscription: Subscription, cursor: string): void;
-}
-
-/** No coordinator connection: nothing is acknowledged. The daemon's default until #28. */
-export const NO_LINK: CoordinatorLink = { acknowledge: () => {} };
 
 export interface Subscription {
   readonly project_id: string;
@@ -53,9 +44,9 @@ export interface Subscription {
 }
 
 export type ReceiveOutcome =
-  /** Stored (or already stored) and acknowledged. */
+  /** Stored (or already stored), so it may be acknowledged. */
   | { readonly action: 'stored'; readonly duplicate: boolean }
-  /** Earlier positions are missing: fetch them first (#28). Nothing was stored. */
+  /** Earlier positions are missing: fetch them first. Nothing was stored. */
   | { readonly action: 'fetch_gap'; readonly after_seq: number; readonly before_seq: number }
   /** The stream disagrees with what was stored, or the project was restored: take a snapshot. */
   | { readonly action: 'resync' }
@@ -86,6 +77,8 @@ export interface DaemonStatus {
     readonly outbox_reports: number;
     /** Stored items whose `adapter_received` report is waiting for outbox room. */
     readonly receipts_waiting: number;
+    /** Entries kept but never sent again: a stale context, or an outcome nobody could settle. */
+    readonly outbox_held: number;
   };
   /**
    * The most recent problem since the daemon started, as a short code, or null. Either a store
@@ -123,18 +116,15 @@ const RECEIPT_SWEEP = 50;
 
 export class Daemon {
   readonly #store: LocalStore;
-  readonly #link: CoordinatorLink;
   readonly #now: () => Date;
   readonly #logger: Logger;
   #health: Health = 'ok';
   #lastError: string | null = null;
+  /** Called after something was queued to send. */
+  onQueued: () => void = () => {};
 
-  constructor(
-    store: LocalStore,
-    options: { link?: CoordinatorLink; now?: () => Date; logger?: Logger } = {},
-  ) {
+  constructor(store: LocalStore, options: { now?: () => Date; logger?: Logger } = {}) {
     this.#store = store;
-    this.#link = options.link ?? NO_LINK;
     this.#now = options.now ?? (() => new Date());
     this.#logger = options.logger ?? createLogger();
   }
@@ -152,14 +142,13 @@ export class Daemon {
     if (frame.item.run_id !== subscription.run_id || frame.item.project_id !== subscription.project_id) {
       return { action: 'refused', reason: 'wrong_subscription' };
     }
-    let outcome: ReceiveOutcome;
-    let ackCursor: string | null;
     try {
       const stored = this.#store.cursor(subscription.project_id, subscription.run_id);
       const decision = checkSequence(
         {
           recovery_epoch: stored?.recovery_epoch ?? frame.recovery_epoch,
-          last_seq: stored?.last_seq ?? 0,
+          // A snapshot names no inbox position, so its first frame says where the cursor stands.
+          last_seq: stored?.from_snapshot === true ? frame.prev_seq : (stored?.last_seq ?? 0),
           from_snapshot: stored?.from_snapshot ?? false,
         },
         { recovery_epoch: frame.recovery_epoch, prev_seq: frame.prev_seq, seq: frame.seq },
@@ -169,47 +158,48 @@ export class Daemon {
         // A position already stored. If it carries an item that was never stored, the stream
         // disagrees with what this daemon holds, and only a snapshot can settle it.
         if (!this.#store.hasItem(frame.item.item_id)) return { action: 'resync' };
-        outcome = { action: 'stored', duplicate: true };
-        // Acknowledge where the subscription actually is, never an older position.
-        ackCursor = stored?.cursor ?? null;
-      } else {
-        const now = this.#now().toISOString();
-        const result = this.#store.persistFrame(
-          {
-            project_id: subscription.project_id,
-            run_id: subscription.run_id,
-            recovery_epoch: frame.recovery_epoch,
-            seq: frame.seq,
-            cursor: frame.cursor,
-            item: { item_id: frame.item.item_id, type: frame.item.type },
-          },
-          frame.item,
-          now,
-          (generation) => this.#receivedReport(frame.item.item_id, subscription, generation),
-        );
-        if (!result.ok) return { action: 'refused', reason: result.reason };
-        outcome = { action: 'stored', duplicate: !result.stored };
-        ackCursor = frame.cursor;
-        this.#sweepReceipts();
+        return { action: 'stored', duplicate: true };
       }
+      const result = this.#store.persistFrame(
+        {
+          project_id: subscription.project_id,
+          run_id: subscription.run_id,
+          recovery_epoch: frame.recovery_epoch,
+          seq: frame.seq,
+          cursor: frame.cursor,
+          item: { item_id: frame.item.item_id, type: frame.item.type },
+        },
+        frame.item,
+        this.#now().toISOString(),
+        (generation) => this.#receivedReport(frame.item.item_id, subscription, generation),
+      );
+      if (!result.ok) return { action: 'refused', reason: result.reason };
+      this.#sweepReceipts();
+      this.onQueued();
+      return { action: 'stored', duplicate: !result.stored };
     } catch (error) {
       this.#fail(error);
       return { action: 'recovery_needed' };
     }
-    // Only now is the position on disk, so only now may the coordinator stop resending it.
-    if (ackCursor !== null) {
-      try {
-        this.#link.acknowledge(subscription, ackCursor);
-      } catch {
-        // The item is stored; the link (#28) resends the acknowledgement when it reconnects.
-      }
+  }
+
+  /** Restarts a run's subscription from a snapshot. False if it could not be stored. */
+  receiveSnapshot(subscription: Subscription, snapshot: Snapshot): boolean {
+    if (this.#health === 'recovery_needed') return false;
+    try {
+      this.#store.persistSnapshot(subscription, snapshot, this.#now().toISOString());
+      this.#sweepReceipts();
+      this.onQueued();
+      return true;
+    } catch (error) {
+      this.#fail(error);
+      return false;
     }
-    return outcome;
   }
 
   /**
    * Moves waiting receipt reports into the outbox while there is room. Called after each stored
-   * item, and by the coordinator link (#28) whenever the outbox drains. Never throws.
+   * item, and by the connection whenever the outbox drains. Never throws.
    */
   sweepReceipts(): void {
     if (this.#health === 'recovery_needed') return;
@@ -265,7 +255,7 @@ export class Daemon {
         health: this.#health,
         connections: [],
         cursors: [],
-        queues: { inbox: 0, outbox_commands: 0, outbox_reports: 0, receipts_waiting: 0 },
+        queues: { inbox: 0, outbox_commands: 0, outbox_reports: 0, receipts_waiting: 0, outbox_held: 0 },
         last_error: this.#lastError,
       };
     }
@@ -281,6 +271,7 @@ export class Daemon {
         waiting.context_generation,
       );
       if (!this.#store.queueReceipt(waiting.item_id, entry, now)) return;
+      this.onQueued();
     }
   }
 
@@ -306,6 +297,7 @@ export class Daemon {
     }
     try {
       const result = this.#store.enqueue(snapshot, this.#now().toISOString());
+      if (result.ok && result.queued) this.onQueued();
       return result.ok
         ? { ok: true, request_id: entry.request_id, queued: result.queued }
         : { ok: false, reason: result.reason };

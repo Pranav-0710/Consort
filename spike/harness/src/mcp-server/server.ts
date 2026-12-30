@@ -60,6 +60,26 @@ function whoami() {
   };
 }
 
+/**
+ * Who sent an item or acknowledgement: the session the handshake binds this server to, never a
+ * value the model supplied (#6). Unbound, it carries no session, and the note says why.
+ */
+async function attribution(): Promise<{ sessionId?: string; note: string }> {
+  const bound = await binding();
+  return bound.bound
+    ? {
+        sessionId: bound.binding.sessionId,
+        note: `bound by handshake via ${bound.binding.shared.name || 'pid'} ${bound.binding.shared.pid}`,
+      }
+    : { note: `unbound: ${bound.reason}` };
+}
+
+/** Sender fields for a new item, from attribution(). */
+async function sender(): Promise<{ fromSession?: string; fromBinding: string }> {
+  const { sessionId, note } = await attribution();
+  return { ...(sessionId === undefined ? {} : { fromSession: sessionId }), fromBinding: note };
+}
+
 type ToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
 
 async function run(tool: string, args: unknown, fn: () => Promise<unknown>): Promise<ToolResult> {
@@ -82,6 +102,7 @@ const summary = (item: Item) => ({
   to: item.to,
   body: item.body,
   ...(item.replyTo ? { replyTo: item.replyTo } : {}),
+  ...(item.fromSession ? { fromSession: item.fromSession } : {}),
 });
 
 const server = new McpServer({ name: 'consort-spike', version: '0.0.0' });
@@ -116,7 +137,10 @@ server.registerTool(
     description: 'Ask another participant a question. Returns the question id.',
     inputSchema: { to: z.string().min(1), body: z.string().min(1) },
   },
-  (args) => run('spike_ask', args, async () => summary(await relay.create({ kind: 'question', ...args }))),
+  (args) =>
+    run('spike_ask', args, async () =>
+      summary(await relay.create({ kind: 'question', ...args, ...(await sender()) })),
+    ),
 );
 
 server.registerTool(
@@ -137,8 +161,13 @@ server.registerTool(
         to: question.from,
         body: args.body,
         replyTo: question.id,
+        ...(await sender()),
       });
-      await relay.observe(question.id, { type: 'answered', detail: `answer ${answer.id}` });
+      await relay.observe(question.id, {
+        type: 'answered',
+        ...(answer.fromSession === undefined ? {} : { sessionId: answer.fromSession }),
+        detail: `answer ${answer.id}`,
+      });
       return summary(answer);
     }),
 );
@@ -160,16 +189,12 @@ server.registerTool(
       const detail = `version ${args.version}${args.version === item.version ? '' : ` (current is ${item.version})`}${
         args.note ? `: ${args.note}` : ''
       }`;
-      // Attribute the acknowledgement to the session the handshake found, never to a value the model
-      // supplied. Unbound, it carries no session, and the log says why.
-      const bound = await binding();
+      const { sessionId, note } = await attribution();
       return summary(
         await relay.observe(args.item_id, {
           type: 'acked',
-          ...(bound.bound ? { sessionId: bound.binding.sessionId } : {}),
-          detail: bound.bound
-            ? `${detail} [bound by handshake via ${bound.binding.shared.name || 'pid'} ${bound.binding.shared.pid}]`
-            : `${detail} [unbound: ${bound.reason}]`,
+          ...(sessionId === undefined ? {} : { sessionId }),
+          detail: `${detail} [${note}]`,
         }),
       );
     }),
