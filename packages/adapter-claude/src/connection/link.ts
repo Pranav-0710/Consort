@@ -69,6 +69,7 @@ const STABLE_MS = 60_000;
 /** Refusals that the same credential would only meet again. */
 const PAIR_AGAIN: ReadonlySet<ErrorCode> = new Set<ErrorCode>([
   'unauthenticated',
+  'credential_revoked',
   'account_deleting',
   'not_a_member',
   'not_authorized',

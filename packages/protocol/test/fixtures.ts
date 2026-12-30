@@ -136,6 +136,8 @@ export const EXAMPLE_PAYLOADS: { readonly [T in CommandType]: Record<string, unk
   'member.remove': { user_id: id('user', 2), reason: 'Left the team.' },
   'pairing.confirm': { pairing_id: id('pairing'), package_ids: [id('package')] },
   'pairing.deny': { pairing_id: id('pairing'), reason: 'Not my machine.' },
+  'credential.revoke': { credential_id: id('credential'), reason: 'Laptop lost.' },
+  'credential.revoke_self': { reason: 'Unpaired on this machine.' },
 };
 
 /** The versions a command's catalogue entry requires, all set to plausible values. */

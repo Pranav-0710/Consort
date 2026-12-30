@@ -22,11 +22,8 @@ import { newId } from '../mutations/ids.js';
 import type { Principal } from '../mutations/principal.js';
 import type { Authority, AuthorityResult } from '../mutations/registry.js';
 
-/**
- * Commands an evidence collector may send. Empty until evidence submission exists (#54): until
- * then a collector credential can hold a command window and nothing else.
- */
-export const COLLECTOR_COMMANDS: ReadonlySet<CommandType> = new Set<CommandType>();
+/** Commands an evidence collector may send. Evidence submission adds its own (#54). */
+export const COLLECTOR_COMMANDS: ReadonlySet<CommandType> = new Set<CommandType>(['credential.revoke_self']);
 
 /** Lowercase hex SHA-256, the same as the Worker's `sha256Hex`. */
 export function secretHash(secret: string): string {
@@ -136,17 +133,24 @@ export interface CredentialRow {
   readonly kind: PairingKind;
   readonly user_id: string;
   readonly package_ids: readonly string[];
+  readonly state: 'active' | 'revoked';
 }
 
-/** An active credential, found by its hash or its ID. */
-export function activeCredential(
+/** A credential, active or revoked, found by its hash or its ID. */
+export function credentialBy(
   sql: SqlPort,
   by: { readonly hash: string } | { readonly id: string },
 ): CredentialRow | undefined {
   const row = first(
-    sql.exec<{ credential_id: string; kind: PairingKind; user_id: string; package_ids: string }>(
-      `SELECT credential_id, kind, user_id, package_ids FROM credentials
-       WHERE ${'hash' in by ? 'credential_hash' : 'credential_id'} = ? AND state = 'active'`,
+    sql.exec<{
+      credential_id: string;
+      kind: PairingKind;
+      user_id: string;
+      package_ids: string;
+      state: CredentialRow['state'];
+    }>(
+      `SELECT credential_id, kind, user_id, package_ids, state FROM credentials
+       WHERE ${'hash' in by ? 'credential_hash' : 'credential_id'} = ?`,
       'hash' in by ? by.hash : by.id,
     ),
   );
@@ -154,19 +158,27 @@ export function activeCredential(
   return { ...row, package_ids: JSON.parse(row.package_ids) as string[] };
 }
 
+/** What a credential asks to do: send a command, or get a window for one. Absent for other reads. */
+export type CredentialRequest = { readonly type: CommandType } | 'window';
+
 /**
  * What a paired credential of this kind may act on now: it is active, and the person who confirmed
- * it may still act for every package it covers. It acts with that person's role.
+ * it may still act for every package it covers. It acts with that person's role. When they no
+ * longer may, it can still revoke itself, and get the window that needs, but nothing else: refused,
+ * it would work again once they are promoted, after its machine was told to unpair it.
  */
 export function credentialStanding(
   sql: SqlPort,
   credentialId: string,
   kind: PairingKind,
+  request?: CredentialRequest,
 ): Extract<AuthorityResult, { ok: false }> | { readonly ok: true; readonly authority: Authority } {
-  const credential = activeCredential(sql, { id: credentialId });
+  const credential = credentialBy(sql, { id: credentialId });
   if (credential?.kind !== kind) return { ok: false, error: protocolError('unauthenticated') };
+  if (credential.state === 'revoked') return { ok: false, error: protocolError('credential_revoked') };
   const member = activeMember(sql, credential.user_id);
-  if (member === undefined || !stillEntitled(sql, credential.user_id, credential.package_ids)) {
+  const ending = request === 'window' || request?.type === 'credential.revoke_self';
+  if (member === undefined || (!ending && !stillEntitled(sql, credential.user_id, credential.package_ids))) {
     return { ok: false, error: protocolError('not_a_member') };
   }
   return {
@@ -180,17 +192,17 @@ export function credentialStanding(
 }
 
 /**
- * An evidence collector's standing: its credential's, for the commands collectors may send (none
- * yet). It is never a run.
+ * An evidence collector's standing: its credential's, for the commands collectors may send. It is
+ * never a run.
  */
 export function collectorStanding(
   sql: SqlPort,
   principal: Principal,
-  command?: { readonly type: CommandType },
+  request?: CredentialRequest,
 ): AuthorityResult {
   if (principal.kind !== 'evidence_collector') return { ok: false, error: protocolError('not_a_member') };
-  const standing = credentialStanding(sql, principal.collector_id, 'evidence_collector');
-  if (standing.ok && command !== undefined && !COLLECTOR_COMMANDS.has(command.type)) {
+  const standing = credentialStanding(sql, principal.collector_id, 'evidence_collector', request);
+  if (standing.ok && typeof request === 'object' && !COLLECTOR_COMMANDS.has(request.type)) {
     return { ok: false, error: protocolError('principal_not_allowed', { field: 'type' }) };
   }
   return standing;

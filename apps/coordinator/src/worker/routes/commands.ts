@@ -84,6 +84,7 @@ async function call<T>(
 
 const STATUS: Partial<Record<ErrorCode, number>> = {
   unauthenticated: 401,
+  credential_revoked: 401,
   origin_refused: 403,
   sign_in_unavailable: 503,
   account_deleting: 403,

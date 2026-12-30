@@ -238,6 +238,22 @@ describe('event stream', () => {
     expect(store.records()).toEqual([]);
   });
 
+  it('a revoked credential stops the client for good instead of retrying', async () => {
+    const server = new FakeStream();
+    server.commit(3);
+    const { store, done, until } = follow(server);
+    await until('current');
+    server.refusal = 'credential_revoked';
+    server.socket.handlers.closed(1006);
+    expect(await done).toMatchObject({
+      state: 'access_removed',
+      reason: 'revoked',
+      code: 'credential_revoked',
+      cleared: true,
+    });
+    expect(store.records()).toEqual([]);
+  });
+
   it('an ended session clears the state and asks for sign-in, not for access', async () => {
     const server = new FakeStream();
     const { store, done, until } = follow(server);

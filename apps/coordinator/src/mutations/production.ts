@@ -3,6 +3,7 @@
 // handlers of every issue that owns a record type. A command with no handler yet is refused.
 import { CHECKOUT_HANDLERS } from '../commands/checkouts.js';
 import { CONNECTION_HANDLERS } from '../commands/connections.js';
+import { CREDENTIAL_HANDLERS } from '../commands/credentials.js';
 import { MEMBERSHIP_HANDLERS } from '../commands/membership.js';
 import { PAIRING_HANDLERS } from '../commands/pairing.js';
 import { ROOM_HANDLERS } from '../commands/rooms.js';
@@ -15,16 +16,16 @@ import { createRegistry, type AnyHandler, type AuthorityPort } from './registry.
 
 /** Current standing for every kind of principal, read inside the transaction (rule H01). */
 export const PROJECT_AUTHORITY: AuthorityPort = {
-  resolve: (sql, principal, command) => {
+  resolve: (sql, principal, request) => {
     switch (principal.kind) {
       case 'human':
-        return MEMBERSHIP_AUTHORITY.resolve(sql, principal, command);
+        return MEMBERSHIP_AUTHORITY.resolve(sql, principal, request);
       case 'adapter':
-        return adapterStanding(sql, principal);
+        return adapterStanding(sql, principal, request);
       case 'agent_run':
-        return runStanding(sql, principal, command);
+        return runStanding(sql, principal, request === 'window' ? undefined : request);
       case 'evidence_collector':
-        return collectorStanding(sql, principal, command);
+        return collectorStanding(sql, principal, request);
     }
   },
 };
@@ -33,6 +34,7 @@ export const PRODUCTION_HANDLERS: readonly AnyHandler[] = [
   ...MEMBERSHIP_HANDLERS,
   ...ROOM_HANDLERS,
   ...PAIRING_HANDLERS,
+  ...CREDENTIAL_HANDLERS,
   ...CONNECTION_HANDLERS,
   ...RUN_HANDLERS,
   ...CHECKOUT_HANDLERS,

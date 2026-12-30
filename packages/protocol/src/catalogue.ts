@@ -28,7 +28,9 @@ export type OwnershipRule =
   /** A declared consumer run or person. */
   | 'consumer'
   /** The run itself or the human it belongs to. */
-  | 'run_or_its_human';
+  | 'run_or_its_human'
+  /** The person the credential acts for, or an admin. */
+  | 'credential_holder_or_admin';
 
 export interface CatalogueEntry {
   readonly principals: readonly PrincipalKind[];
@@ -43,6 +45,8 @@ export interface CatalogueEntry {
 const HUMAN = ['human'] as const;
 /** A paired adapter acting for itself, not as one of its runs. */
 const ADAPTER = ['adapter'] as const;
+/** A paired credential acting for itself. */
+const CREDENTIAL = ['adapter', 'evidence_collector'] as const;
 const AGENT = ['agent_run'] as const;
 const PARTICIPANT = ['human', 'agent_run'] as const;
 
@@ -323,5 +327,20 @@ export const CATALOGUE: { readonly [T in CommandType]: CatalogueEntry } = {
     minRole: 'contributor',
     ownership: 'none',
     requiredVersions: ['record_version'],
+  },
+
+  // Revoking a paired credential (#22). Any role: a person demoted to reader may still revoke what
+  // acts for them.
+  'credential.revoke': {
+    principals: HUMAN,
+    minRole: 'reader',
+    ownership: 'credential_holder_or_admin',
+    requiredVersions: [],
+  },
+  'credential.revoke_self': {
+    principals: CREDENTIAL,
+    minRole: 'reader',
+    ownership: 'none',
+    requiredVersions: [],
   },
 };

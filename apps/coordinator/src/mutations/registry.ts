@@ -52,8 +52,8 @@ export type AuthorityResult =
  * bindings (#24) provide the real one (production.ts); tests inject their own.
  */
 export interface AuthorityPort {
-  /** `command` is absent when the principal asks for a window or a receipt rather than a change. */
-  resolve(sql: SqlPort, principal: Principal, command?: ValidatedCommand): AuthorityResult;
+  /** `request` is the command, `'window'` for a command window, or absent for any other read. */
+  resolve(sql: SqlPort, principal: Principal, request?: ValidatedCommand | 'window'): AuthorityResult;
 }
 
 /** The default: nobody is a member, so every command fails closed. */

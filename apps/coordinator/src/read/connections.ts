@@ -56,7 +56,10 @@ function statusOf(row: Row, now: Date): ConnectionStatus {
   if (row.connection_id === null) return { state: 'not_connected' };
   const expires = Date.parse(row.last_seen_at) + OBSERVATION_PERIOD_MS;
   // A revoked credential can do nothing more, however recently it was heard from.
-  if (row.state === 'revoked' || expires <= now.getTime()) {
+  if (row.state === 'revoked') {
+    return { state: 'disconnected', last_observed_at: row.last_seen_at, reason: 'revoked' };
+  }
+  if (expires <= now.getTime()) {
     return { state: 'disconnected', last_observed_at: row.last_seen_at };
   }
   return {

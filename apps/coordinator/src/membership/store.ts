@@ -110,21 +110,6 @@ export function queueIndexUpdate(
   );
 }
 
-/**
- * Revokes a removed member's paired credentials (#21), in the transaction that removes them, so
- * none authenticates again. Pairings they confirmed that no device has claimed yet have no
- * credential here; `denyConfirmedPairings` ends those, and `detachRunsOf` the credentials' runs
- * (#24). Closing the credentials' sockets and the revocation events arrive with #22.
- */
-export function revokeMemberCredentials(sql: SqlPort, userId: string, now: string): void {
-  sql.exec(
-    `UPDATE credentials SET state = 'revoked', revoked_at = ?, revoked_reason = 'member_removed'
-     WHERE user_id = ? AND state = 'active'`,
-    now,
-    userId,
-  );
-}
-
 /** A new invitation token and the hash that is stored in its place. */
 export function newInvitationToken(): { readonly token: string; readonly hash: string } {
   const token = `consort_invite_${base64url(crypto.getRandomValues(new Uint8Array(32)))}`;

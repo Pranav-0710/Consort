@@ -3,6 +3,7 @@
 import type { z } from 'zod';
 
 import { connectionPayloads } from './connection.js';
+import { credentialPayloads } from './credential.js';
 import { evidencePayloads } from './evidence.js';
 import { exchangePayloads } from './exchange.js';
 import { handoffPayloads } from './handoff.js';
@@ -20,6 +21,7 @@ export const COMMAND_PAYLOADS = {
   ...evidencePayloads,
   ...membershipPayloads,
   ...pairingPayloads,
+  ...credentialPayloads,
 } as const;
 
 export type CommandType = keyof typeof COMMAND_PAYLOADS;

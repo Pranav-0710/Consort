@@ -7,8 +7,8 @@ import { protocolError, type AgentEnvelope, type ErrorCode, type ValidatedComman
 import { first, type SqlPort } from '../db/sql.js';
 import type { Principal } from '../mutations/principal.js';
 import type { AuthorityResult } from '../mutations/registry.js';
-import { cancelRun } from '../outbox/store.js';
-import { credentialStanding } from '../pairing/store.js';
+import { cancelRun, type CancelReason } from '../outbox/store.js';
+import { credentialStanding, type CredentialRequest } from '../pairing/store.js';
 
 /**
  * How long after an adapter was last heard from it still counts as connected (invariant 8).
@@ -67,9 +67,13 @@ export function runOf(sql: SqlPort, runId: string): RunRow | undefined {
 }
 
 /** An adapter acting for itself: whatever its credential covers. */
-export function adapterStanding(sql: SqlPort, principal: Principal): AuthorityResult {
+export function adapterStanding(
+  sql: SqlPort,
+  principal: Principal,
+  request?: CredentialRequest,
+): AuthorityResult {
   if (principal.kind !== 'adapter') return refuse('not_a_member');
-  return credentialStanding(sql, principal.credential_id, 'adapter');
+  return credentialStanding(sql, principal.credential_id, 'adapter', request);
 }
 
 /**
@@ -133,6 +137,7 @@ export function endRun(
   runId: string,
   end: { readonly state: 'detached' | 'replaced'; readonly reason?: string; readonly replacedBy?: string },
   now: string,
+  cancel: CancelReason = 'run_ended',
 ): void {
   sql.exec(
     'UPDATE runs SET state = ?, ended_at = ?, ended_reason = ?, replaced_by = ? WHERE run_id = ?',
@@ -142,7 +147,7 @@ export function endRun(
     end.replacedBy ?? null,
     runId,
   );
-  cancelRun(sql, runId, 'run_ended', now);
+  cancelRun(sql, runId, cancel, now);
 }
 
 /**

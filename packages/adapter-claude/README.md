@@ -12,7 +12,7 @@ Local adapter for Claude Code: a daemon with a durable inbox and outbox, the std
 | --- | --- |
 | `consort daemon` | Runs the local daemon in the foreground until stopped. Only one runs per user and data folder. |
 | `consort pair <project-url>` | Pairs this computer with a project. It shows a code to enter in the project's connection panel, waits for approval and stores the credential in a private file. It never prints the credential. A running daemon connects at once. |
-| `consort unpair <project>` | Deletes the project's credential from this computer and disconnects. The coordinator still accepts that credential until it can be revoked there (#22). |
+| `consort unpair <project>` | Deletes the project's credential from this computer and disconnects. The coordinator still accepts that credential until the person it acts for or an admin revokes it with `credential.revoke`, which the web app can't send yet (#31). |
 | `consort status` | Prints the daemon's health, connection state, cursor positions, queue depths and last error. It never prints credentials, tokens, cursor strings or the text of items and commands. |
 
 Run `npm run build` before using `consort`. The command is a small committed launcher, `bin/consort.js`, that loads the built code from `dist/`. npm links it at install time, before anything is built, and it says so if the build is missing.

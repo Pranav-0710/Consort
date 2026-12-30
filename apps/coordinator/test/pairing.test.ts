@@ -699,7 +699,7 @@ describe('using a paired credential', () => {
     });
   });
 
-  it('a collector credential calling run.register, or any command, is forbidden', async () => {
+  it('a collector credential calling run.register, or any command but revoking itself, is forbidden', async () => {
     const { w, p, backend } = setup();
     const { issued } = await paired(w, p, backend, 'evidence_collector');
     const collector: Principal = { kind: 'evidence_collector', collector_id: issued.credential_id };
@@ -728,9 +728,13 @@ describe('using a paired credential', () => {
     expect((await send('run.register', { package_id: backend })).body.error?.code).toBe(
       'principal_not_allowed',
     );
-    // The two commands the catalogue opens to collectors are refused until #54 enables them.
+    // Of the commands the catalogue opens to collectors, two are refused until #54 enables them.
     const open = COMMAND_TYPES.filter((type) => CATALOGUE[type].principals.includes('evidence_collector'));
-    expect(open.sort()).toEqual(['evidence.submit_collected', 'handoff.record_retrieval']);
+    expect(open.sort()).toEqual([
+      'credential.revoke_self',
+      'evidence.submit_collected',
+      'handoff.record_retrieval',
+    ]);
     const payloads: Record<string, object> = {
       'handoff.record_retrieval': { handoff_id: 'ho_test00000001', result: 'matched', observed_commit: SHA },
       'evidence.submit_collected': {
@@ -743,6 +747,7 @@ describe('using a paired credential', () => {
       },
     };
     for (const type of COMMAND_TYPES) {
+      if (type === 'credential.revoke_self') continue; // credentials.test.ts
       const response = await send(type, payloads[type] ?? {});
       expect(response.status, type).toBe(403);
       expect(response.body.error?.code, type).toBe('principal_not_allowed');
