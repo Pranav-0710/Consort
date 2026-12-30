@@ -403,6 +403,47 @@ describe('sessions', () => {
       expect(authConfig(bad)).toBeUndefined();
     }
   });
+
+  describe('a local WEB_ORIGIN (#122)', () => {
+    const configured = (webOrigin: string) =>
+      authConfig({
+        SESSION_EPOCH: '1',
+        USER_ID_KEY: CONFIG.userIdKey,
+        OAUTH_STATE_KEY: CONFIG.stateKey,
+        WEB_ORIGIN: webOrigin,
+      });
+
+    it.each(['http://localhost', 'http://localhost:5173'])(
+      'a local http origin is accepted: %s',
+      (origin) => {
+        expect(configured(origin)).toEqual({ ...CONFIG, webOrigin: origin });
+      },
+    );
+
+    it.each([
+      'http://localhost.example.com',
+      'http://app.localhost:5173',
+      'http://127.0.0.1:5173',
+      'http://localhost:5173/',
+      'http://localhost:5173/app',
+      'http://localhost@evil.test',
+      'ftp://localhost',
+    ])('http is refused for any host but localhost, and so is anything but an origin: %s', (origin) => {
+      expect(configured(origin)).toBeUndefined();
+    });
+
+    it('a request from another localhost port is refused', async () => {
+      const { deps } = world();
+      const local = { ...deps, config: configured('http://localhost:5173')! };
+      const { token } = await signIn(local, 'alice');
+      const logout = (origin: string) =>
+        handleAuth(post('/auth/logout', { ...fromWeb(token!), origin }), local);
+      for (const origin of ['http://localhost:5174', 'http://localhost', 'https://localhost:5173']) {
+        expect((await logout(origin)).status, origin).toBe(403);
+      }
+      expect((await logout('http://localhost:5173')).status).toBe(204);
+    });
+  });
 });
 
 describe('the cookie authenticator on project routes', () => {
