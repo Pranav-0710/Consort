@@ -38,7 +38,7 @@ export function FeatureRoomScreen() {
             <h1>Feature room not found</h1>
             <p>
               No feature room with this ID is visible to you.{' '}
-              <Link to={ROUTES.overview}>Back to the project overview</Link>
+              <Link to={ROUTES.home}>Back to your projects</Link>
             </p>
           </>
         ) : (

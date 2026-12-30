@@ -16,7 +16,7 @@
 // expires, as a real one would.
 import type { Capabilities, Capability, RunStatus } from '@consort/protocol';
 
-import { once, type DataSource } from '../data/source';
+import { once, type Account, type DataSource } from '../data/source';
 import type {
   BundleVersions,
   ConnectionPanel,
@@ -24,6 +24,7 @@ import type {
   HandoffView,
   PackageView,
   Person,
+  ProjectList,
   ProjectOverview,
   VerificationFact,
 } from '../data/types';
@@ -217,8 +218,8 @@ const overview: ProjectOverview = {
       goal: room.goal,
       people: [alex, blair],
       agents: [
-        { agent: 'Alex’s Claude Code', status: alexStatus },
-        { agent: 'Blair’s Claude Code', status: blairStatus },
+        { run_id: alexStatus.run_id, agent: 'Alex’s Claude Code', status: alexStatus },
+        { run_id: blairStatus.run_id, agent: 'Blair’s Claude Code', status: blairStatus },
       ],
       last_report: {
         by: 'Alex’s Claude Code',
@@ -227,6 +228,7 @@ const overview: ProjectOverview = {
       },
       open_obligations: 0,
       open_questions: 1,
+      open_change_requests: 0,
       evidence: [backendVerification, frontendVerification],
     },
   ],
@@ -293,7 +295,61 @@ const connections: ConnectionPanel = {
   ],
 };
 
-export const walkthrough = { overview, room, connections } as const;
+const projects: ProjectList = {
+  projects: [
+    {
+      project_id: PROJECT.project_id,
+      name: PROJECT.name,
+      repository_remote: 'example-org/checkout',
+      role: 'admin',
+    },
+  ],
+  incomplete: false,
+};
+
+export const walkthrough = { overview, room, connections, projects } as const;
+
+/** A token that is not a real invitation: the fixture accepts any well-formed one. */
+const FIXTURE_TOKEN = `consort_invite_${'f'.repeat(43)}`;
+
+/** Signed in as Alex for good. Nothing here talks to a coordinator. */
+function fixtureAccount(clock: () => number): Account {
+  return {
+    session: (listener) => {
+      listener({
+        state: 'signed_in',
+        user: { user_id: alex.user_id, login: 'alex' },
+        expires_at: new Date(clock() + 7 * 24 * 60 * 60 * 1000).toISOString(),
+      });
+      return () => undefined;
+    },
+    signInUrl: undefined,
+    signOut: () => Promise.resolve(false),
+    previewInvitation: (projectId) =>
+      Promise.resolve(
+        projectId === PROJECT.project_id
+          ? {
+              state: 'ready',
+              preview: {
+                project_name: PROJECT.name,
+                role: 'contributor',
+                inviter: { user_id: alex.user_id, login: 'alex' },
+              },
+            }
+          : { state: 'unusable' },
+      ),
+    acceptInvitation: () => Promise.resolve({ state: 'already_a_member' }),
+    inviteMember: (_projectId, role) => ({
+      send: () =>
+        Promise.resolve({
+          state: 'created',
+          token: FIXTURE_TOKEN,
+          role,
+          expires_at: new Date(clock() + 7 * 24 * 60 * 60 * 1000).toISOString(),
+        }),
+    }),
+  };
+}
 
 /**
  * The walkthrough as a data source.
@@ -306,7 +362,13 @@ export function createFixtureSource(now?: () => number): DataSource {
   return {
     kind: 'fixture',
     now: clock,
-    overview: once(() => Promise.resolve(overview)),
+    account: fixtureAccount(clock),
+    projects: once(() => Promise.resolve(projects)),
+    overview: (projectId, listener) => {
+      if (projectId === PROJECT.project_id) return once(() => Promise.resolve(overview))(listener);
+      listener({ state: 'no_access' });
+      return () => undefined;
+    },
     featureRoom: (featureId, listener) =>
       once(() => Promise.resolve(featureId === room.feature_id ? room : null))(listener),
     connections: once(() => Promise.resolve(connections)),

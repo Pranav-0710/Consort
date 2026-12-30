@@ -3,6 +3,7 @@ import { NavLink, Outlet, useLocation } from 'react-router';
 
 import { ScreenErrorBoundary } from '../components/ErrorBoundary';
 import type { DataSource } from '../data/source';
+import { AccountMenu } from '../routes/auth/AccountMenu';
 import { ROUTES } from './routes';
 
 /**
@@ -41,8 +42,8 @@ export function Layout({ sourceKind }: { sourceKind: DataSource['kind'] }) {
         <nav aria-label="Main">
           <ul className="nav-list">
             <li>
-              <NavLink to={ROUTES.overview} end>
-                Project overview
+              <NavLink to={ROUTES.home} end>
+                Your projects
               </NavLink>
             </li>
             <li>
@@ -50,6 +51,7 @@ export function Layout({ sourceKind }: { sourceKind: DataSource['kind'] }) {
             </li>
           </ul>
         </nav>
+        <AccountMenu />
       </header>
       {sourceKind === 'fixture' && (
         <p className="fixture-banner" role="note">
