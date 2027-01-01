@@ -445,11 +445,15 @@ describe('sending the outbox', () => {
     },
   );
 
-  it.each(['stale_context_generation', 'identity_mismatch'] as const)(
-    'a report from an earlier context (%s) is kept for #59, not sent again or dropped',
-    async (code) => {
+  it.each([
+    ['stale_context_generation', 'agent.context_generation'],
+    ['identity_mismatch', 'agent.context_generation'],
+    ['stale_version', 'payload.bundle_digest'],
+  ] as const)(
+    'a report from an earlier context or bundle (%s) is kept for #59, not sent again or dropped',
+    async (code, field) => {
       const coordinator = new FakeCoordinator();
-      coordinator.refuse.set('delivery.observe', { code, field: 'agent.context_generation' });
+      coordinator.refuse.set('delivery.observe', { code, field });
       const d = await start(coordinator);
       await connected(d);
       coordinator.commit();

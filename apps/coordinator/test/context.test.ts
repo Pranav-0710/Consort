@@ -154,6 +154,20 @@ describe('context generations', () => {
       expect(seen, JSON.stringify(payload)).toBe(expected);
     }
   });
+
+  it('the session a run registered with confirms no resume until the run starts or clears in it', async () => {
+    const s = await running();
+    let run = value<Run>(await s.adapter.register(s.connection, s.payments, { client_session: 'one' }));
+    for (const [reason, expected] of [
+      ['resume', 'unconfirmed'],
+      ['resume', 'unconfirmed'],
+      ['startup', 'confirmed'],
+      ['resume', 'confirmed'],
+    ] as const) {
+      ({ run } = await begin(s, run, { reason, client_session: 'one' }));
+      expect((await statusOf(s, run.run_id)).context.continuity).toBe(expected);
+    }
+  });
 });
 
 describe('the context bundle', () => {

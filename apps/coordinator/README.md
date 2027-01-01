@@ -208,7 +208,7 @@ A connected agent may hold an old agreement, or none. So what it was given, what
 - **Only `acknowledgement.record` writes an acknowledgement.** It must name the current generation (`stale_context_generation`) and the digest of the current bundle (`stale_version`), or nothing is recorded. It proves neither understanding nor completion.
 - **The bundle is worked out when it is read**, so a revised agreement changes the digest at once, and the status shows an acknowledgement of the one before as `outdated`.
 - **A new generation starts unacknowledged.** The status is `pending`, with the last acknowledgement under `earlier`. Commands that name an older generation get `stale_context_generation`, except `context.begin`, whose lost answer would otherwise leave the adapter unable to go on.
-- **Continuity is `confirmed`** after `startup` or `clear`, which continue nothing, and otherwise only when `client_session` is the session the run last started or cleared in. It is what the adapter reported, not proof.
+- **Continuity is `confirmed`** after `startup` or `clear`, which continue nothing, and otherwise only when `client_session` is the session the run last started or cleared in. The session it registered with does not count. It is what the adapter reported, not proof.
 - **Each acknowledgement keeps the checkout it was made in.** It clears `changed_since_ack`, which a later branch or worktree change sets again.
 - **An ended, revoked or silent run keeps its acknowledgements**, and its connection shows `disconnected`.
 - **Empty until their issues record them:** plans (#33), inbox items an agent acknowledged (#35), reconciliation (#44) and uncertain effects (#59).

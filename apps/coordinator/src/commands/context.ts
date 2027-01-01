@@ -15,16 +15,17 @@ const beginContext = defineHandler({
     const run = ownRun(sql, context.authority);
     const generation = run.context_generation + 1;
     const session = payload.client_session ?? null;
+    // The session it registered with was never seen to start, so it confirms nothing.
+    const known = run.context_generation === 0 ? null : run.client_session;
     // A new or cleared session has nothing to continue, and its session is the one that later
     // resumes are compared with. Anything else continues it only if the adapter names that session.
     const fresh = payload.reason === 'startup' || payload.reason === 'clear';
-    const continuity =
-      fresh || (session !== null && session === run.client_session) ? 'confirmed' : 'unconfirmed';
+    const continuity = fresh || (session !== null && session === known) ? 'confirmed' : 'unconfirmed';
     sql.exec(
       'UPDATE runs SET context_generation = ?, context_continuity = ?, client_session = ? WHERE run_id = ?',
       generation,
       continuity,
-      fresh ? session : run.client_session,
+      fresh ? session : known,
       run.run_id,
     );
     const { agreement, bundle_digest } = currentBundle(sql, run.package_id);
