@@ -169,7 +169,10 @@ export class Sender {
     if (code === 'run_not_active' && agent !== undefined) store.endRun(agent.run_id);
     if (entry.command_window !== null) return store.holdOutbox(entry.request_id, 'needs_reconciliation');
     // It was true of an earlier context. #59 submits it as history, never as current.
-    if (code === 'identity_mismatch' && field === 'agent.context_generation') {
+    if (
+      code === 'stale_context_generation' ||
+      (code === 'identity_mismatch' && field === 'agent.context_generation')
+    ) {
       return store.holdOutbox(entry.request_id, 'stale_context');
     }
     switch (code) {

@@ -26,6 +26,8 @@ import {
   type StartPairingResponse,
   type Role,
   type RoomView,
+  type RunContext,
+  type RunStatus,
   type CommandCommitted,
   type CommandWindow,
   type ErrorCode,
@@ -57,8 +59,10 @@ import { newId } from '../mutations/ids.js';
 import { isPrincipal, principalKey, type Principal } from '../mutations/principal.js';
 import { pruneExpired, receiptStatus, writeReceipt } from '../mutations/receipts.js';
 import { connections } from '../read/connections.js';
+import { runContext } from '../read/context.js';
 import { overview } from '../read/overview.js';
 import { roomView } from '../read/room.js';
+import { runStatus } from '../read/runStatus.js';
 import type { Authority, MutationRegistry } from '../mutations/registry.js';
 import { DEFAULT_RETRY_CONFIG, issueWindow, windowScope, type RetryConfig } from '../mutations/windows.js';
 import { DEFAULT_OUTBOX_CONFIG, type OutboxConfig } from '../outbox/config.js';
@@ -83,7 +87,7 @@ import {
   type ReplayConfig,
   type Snapshot,
 } from '../replay/replay.js';
-import { connectionOf, heardFrom } from '../runs/store.js';
+import { connectionOf, heardFrom, ownRun } from '../runs/store.js';
 import {
   attachmentOf,
   isSocketIdentity,
@@ -987,7 +991,7 @@ export class CoordinatorCore {
     }
     return this.#withStanding(principal, (sql, acting, standing) => {
       requirePerson(acting);
-      const view = roomView(sql, featureId, standing.authority.membership_policy_version);
+      const view = roomView(sql, featureId, standing.authority.membership_policy_version, this.#now());
       if (view === undefined)
         throw new Rejection(protocolError('unknown_reference', { field: 'feature_id' }));
       return { ok: true as const, value: view };
@@ -1010,6 +1014,35 @@ export class CoordinatorCore {
     return this.#withStanding(principal, (sql, acting, standing) => {
       requirePerson(acting);
       return { ok: true as const, value: connections(sql, standing.meta.project_id, this.#now()) };
+    });
+  }
+
+  /** A run's separate status facts (#25), ended runs included. People only, as for a room. */
+  runStatus(principal: unknown, runId: unknown): ReadResult<RunStatus> {
+    return this.#withStanding(principal, (sql, acting) => {
+      requirePerson(acting);
+      const value = isId('run', runId) ? runStatus(sql, runId, this.#now()) : undefined;
+      if (value === undefined) throw new Rejection(protocolError('unknown_reference', { field: 'run_id' }));
+      return { ok: true as const, value };
+    });
+  }
+
+  /**
+   * The context of the calling run's current generation (#25). Any other run, known or not, is
+   * `identity_mismatch`, as it is for a command.
+   */
+  runContext(principal: unknown, runId: unknown): ReadResult<RunContext> {
+    this.#heard(principal);
+    return this.#withStanding(principal, (sql, acting, standing) => {
+      if (acting.kind !== 'agent_run') throw new Rejection(protocolError('principal_not_allowed'));
+      if (standing.authority.run_id !== runId) {
+        throw new Rejection(protocolError('identity_mismatch', { field: 'run_id' }));
+      }
+      const value = runContext(sql, ownRun(sql, standing.authority));
+      if (value === undefined) {
+        throw new Rejection(protocolError('stale_context_generation', { field: 'context_generation' }));
+      }
+      return { ok: true as const, value };
     });
   }
 

@@ -104,6 +104,7 @@ const STATUS: Partial<Record<ErrorCode, number>> = {
   request_id_conflict: 409,
   recovery_epoch_mismatch: 409,
   connection_fenced: 409,
+  stale_context_generation: 409,
   command_window_invalid: 409,
   invitation_invalid: 404,
   pairing_invalid: 404,

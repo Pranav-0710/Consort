@@ -1,9 +1,12 @@
 // The registry the deployed coordinator uses: current membership as the authority for people
 // (#20), paired credentials for evidence collectors (#21), adapters and their runs (#24), and the
 // handlers of every issue that owns a record type. A command with no handler yet is refused.
+import { ACK_HANDLERS } from '../commands/acks.js';
 import { CHECKOUT_HANDLERS } from '../commands/checkouts.js';
 import { CONNECTION_HANDLERS } from '../commands/connections.js';
+import { CONTEXT_HANDLERS } from '../commands/context.js';
 import { CREDENTIAL_HANDLERS } from '../commands/credentials.js';
+import { DELIVERY_HANDLERS } from '../commands/delivery.js';
 import { MEMBERSHIP_HANDLERS } from '../commands/membership.js';
 import { PAIRING_HANDLERS } from '../commands/pairing.js';
 import { ROOM_HANDLERS } from '../commands/rooms.js';
@@ -38,6 +41,9 @@ export const PRODUCTION_HANDLERS: readonly AnyHandler[] = [
   ...CONNECTION_HANDLERS,
   ...RUN_HANDLERS,
   ...CHECKOUT_HANDLERS,
+  ...CONTEXT_HANDLERS,
+  ...DELIVERY_HANDLERS,
+  ...ACK_HANDLERS,
 ];
 
 export const PRODUCTION_REGISTRY = createRegistry({

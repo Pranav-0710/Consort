@@ -52,7 +52,12 @@ type ActiveRun = {
   readonly reported_at: string;
 };
 
-function statusOf(row: Row, now: Date): ConnectionStatus {
+/** What a credential's connection status is worked out from. */
+export type Observed = Pick<Row, 'state' | 'generation' | 'last_seen_at'> & {
+  readonly connection_id: string | null;
+};
+
+export function connectionStatus(row: Observed, now: Date): ConnectionStatus {
   if (row.connection_id === null) return { state: 'not_connected' };
   const expires = Date.parse(row.last_seen_at) + OBSERVATION_PERIOD_MS;
   // A revoked credential can do nothing more, however recently it was heard from.
@@ -121,7 +126,7 @@ export function connections(sql: SqlPort, projectId: string, now: Date): Connect
       package_ids: JSON.parse(row.package_ids) as string[],
       state: row.state,
       issued_at: row.created_at,
-      status: statusOf(row, now),
+      status: connectionStatus(row, now),
       connection:
         row.connection_id === null
           ? null

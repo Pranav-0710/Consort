@@ -264,6 +264,19 @@ describe('second review of #87', () => {
     expect(run({ item_id: id('inbox_item'), observation: 'adapter_received' })).toBe(true);
   });
 
+  it('a context-supplied report names one subject: an inbox item or a bundle digest (#25)', () => {
+    const run = (subject: object) =>
+      validateCommand(
+        envelope('delivery.observe', {
+          payload: { observation: 'context_supplied', checkpoint: 'SessionStart', ...subject },
+        }),
+        { principal: 'agent_run' },
+      ).ok;
+    expect(run({ bundle_digest: 'a'.repeat(64) })).toBe(true);
+    expect(run({})).toBe(false);
+    expect(run({ item_id: id('inbox_item'), bundle_digest: 'a'.repeat(64) })).toBe(false);
+  });
+
   it('a connection cannot expire before it was observed (N9)', () => {
     const connection = {
       state: 'connected',

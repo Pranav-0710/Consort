@@ -40,6 +40,9 @@ export const commitSha = z
   .string()
   .regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/, 'expected a full 40- or 64-character commit SHA');
 
+/** The `bundle_digest` of the context a run was given (context.ts). */
+export const bundleDigest = z.string().regex(/^[0-9a-f]{64}$/, 'expected a bundle digest');
+
 export const role = z.enum(ROLES);
 
 /** A requirement or acceptance criterion with a stable ID. */

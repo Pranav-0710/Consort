@@ -416,6 +416,41 @@ export const MIGRATIONS: readonly Migration[] = [
       'DROP TABLE run_connections',
     ],
   },
+  {
+    version: 10,
+    name: 'context',
+    statements: [
+      // Whether the run's current context generation is known to continue the same client session
+      // (#25, rule H07). Earlier generations are in the event log.
+      `ALTER TABLE runs ADD COLUMN context_continuity TEXT NOT NULL DEFAULT 'unconfirmed'
+        CHECK (context_continuity IN ('confirmed', 'unconfirmed'))`,
+      // What an adapter reported delivering. `subject` is an inbox item's ID or a context bundle's
+      // digest. The key keeps a repeated report from counting twice (stress C04).
+      `CREATE TABLE delivery_observations (
+        run_id TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('adapter_received', 'context_supplied')),
+        context_generation INTEGER NOT NULL CHECK (context_generation >= 0),
+        checkpoint TEXT,
+        observed_at TEXT NOT NULL,
+        PRIMARY KEY (run_id, subject, kind, context_generation)
+      )`,
+      // What agents themselves acknowledged, with the checkout they were in. Only ever inserted, by
+      // `acknowledgement.record` alone (invariant 6). `contract_versions` is JSON.
+      `CREATE TABLE acknowledgements (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        run_id TEXT NOT NULL,
+        context_generation INTEGER NOT NULL CHECK (context_generation >= 1),
+        checkout_id TEXT NOT NULL,
+        agreement_version INTEGER NOT NULL,
+        contract_versions TEXT NOT NULL,
+        bundle_digest TEXT NOT NULL,
+        concerns TEXT,
+        acknowledged_at TEXT NOT NULL
+      )`,
+      'CREATE INDEX acknowledgements_by_run ON acknowledgements (run_id, id)',
+    ],
+  },
 ];
 
 export type MigrationState =

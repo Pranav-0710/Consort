@@ -6,7 +6,7 @@ import { protocolError, type AgentEnvelope, type ErrorCode, type ValidatedComman
 
 import { first, type SqlPort } from '../db/sql.js';
 import type { Principal } from '../mutations/principal.js';
-import type { AuthorityResult } from '../mutations/registry.js';
+import type { Authority, AuthorityResult } from '../mutations/registry.js';
 import { cancelRun, type CancelReason } from '../outbox/store.js';
 import { credentialStanding, type CredentialRequest } from '../pairing/store.js';
 
@@ -45,6 +45,8 @@ export interface RunRow {
   readonly package_id: string;
   readonly checkout_id: string;
   readonly context_generation: number;
+  /** The client session its context was last started in, as reported. */
+  readonly client_session: string | null;
   readonly state: 'active' | 'detached' | 'replaced';
 }
 
@@ -57,14 +59,30 @@ export function runOf(sql: SqlPort, runId: string): RunRow | undefined {
       package_id: string;
       checkout_id: string;
       context_generation: number;
+      client_session: string | null;
       state: RunRow['state'];
     }>(
-      `SELECT run_id, credential_id, user_id, package_id, checkout_id, context_generation, state
+      `SELECT run_id, credential_id, user_id, package_id, checkout_id, context_generation, client_session, state
        FROM runs WHERE run_id = ?`,
       runId,
     ),
   );
 }
+
+/** The sending run, which the authority port verified. */
+export function ownRun(sql: SqlPort, authority: Authority): RunRow {
+  const run = authority.run_id === undefined ? undefined : runOf(sql, authority.run_id);
+  if (run === undefined) throw new Error('this command needs a verified run');
+  return run;
+}
+
+/** For a run's reports about itself: the payload names no run, so the sending one is the target. */
+export const OWN_RUN = {
+  scope: ({ sql, authority }: { readonly sql: SqlPort; readonly authority: Authority }) => [
+    ownRun(sql, authority).package_id,
+  ],
+  authorize: () => undefined,
+};
 
 /** An adapter acting for itself: whatever its credential covers. */
 export function adapterStanding(
@@ -100,8 +118,13 @@ export function runStanding(sql: SqlPort, principal: Principal, command?: Valida
   if (run.state !== 'active') return refuse('run_not_active', 'agent.run_id');
   const agent = (command?.envelope as Partial<AgentEnvelope> | undefined)?.agent;
   if (agent !== undefined) {
-    if (agent.context_generation !== run.context_generation) {
+    if (agent.context_generation > run.context_generation) {
       return refuse('identity_mismatch', 'agent.context_generation');
+    }
+    // Starting the next generation may name an earlier one, which is all an adapter knows when the
+    // answer that carried the current one was lost. It only ever asks for a new acknowledgement.
+    if (agent.context_generation < run.context_generation && command?.type !== 'context.begin') {
+      return refuse('stale_context_generation', 'agent.context_generation');
     }
     // A checkout report may name an earlier checkout of this run: that is what a retry names,
     // when the answer that carried the new checkout's ID was lost.

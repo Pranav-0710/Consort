@@ -60,6 +60,8 @@ export const NO_PROJECT_CALLS: Pick<
   | 'room'
   | 'overview'
   | 'connections'
+  | 'runStatus'
+  | 'runContext'
   | 'previewInvitation'
   | 'acceptInvitation'
   | 'startPairing'
@@ -72,6 +74,8 @@ export const NO_PROJECT_CALLS: Pick<
   room: () => Promise.reject(new Error('must not be called')),
   overview: () => Promise.reject(new Error('must not be called')),
   connections: () => Promise.reject(new Error('must not be called')),
+  runStatus: () => Promise.reject(new Error('must not be called')),
+  runContext: () => Promise.reject(new Error('must not be called')),
   startPairing: () => Promise.reject(new Error('must not be called')),
   reviewPairing: () => Promise.reject(new Error('must not be called')),
   pollPairing: () => Promise.reject(new Error('must not be called')),
@@ -90,6 +94,8 @@ export const NO_READS: Pick<
   | 'room'
   | 'overview'
   | 'connections'
+  | 'runStatus'
+  | 'runContext'
   | 'previewInvitation'
   | 'acceptInvitation'
   | 'startPairing'

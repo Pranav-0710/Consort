@@ -185,6 +185,8 @@ export function world() {
       room: (who, feature) => guard(() => p.core.room(who, feature)),
       overview: (who) => guard(() => p.core.overview(who)),
       connections: (who) => guard(() => p.core.connections(who)),
+      runStatus: (who, run) => guard(() => p.core.runStatus(who, run)),
+      runContext: (who, run) => guard(() => p.core.runContext(who, run)),
       startPairing: (input, client) => guard(() => p.core.startPairing(input, client)),
       reviewPairing: (who, hash) => guard(() => p.core.reviewPairing(who, hash)),
       pollPairing: (hash) => guard(() => p.core.pollPairing(hash)),
