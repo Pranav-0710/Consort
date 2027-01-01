@@ -43,7 +43,7 @@ export function fakeFetch(routes: Record<string, Handler | Answer>) {
   return { fetch, sent, paths: () => sent.map((s) => `${s.method} ${s.path}`) };
 }
 
-export const me = (expiresAt = '2026-12-31T00:00:00Z'): Answer => ({
+export const me = (expiresAt = '2099-12-31T00:00:00Z'): Answer => ({
   status: 200,
   body: { user: USER, session: { expires_at: expiresAt }, projects: [{ project_id: PROJECT }] },
 });
