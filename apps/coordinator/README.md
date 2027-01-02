@@ -192,7 +192,26 @@ Everything an agent does is checked against one chain, read from storage on ever
 - **Ending a run**, by `run.detach` or replacement, cancels its undelivered inbox items and keeps its record, checkouts and events. Nothing is moved to the run that replaced it (COLLABORATION_PROTOCOL §6). Further commands get `run_not_active`, and its sockets close as `fenced`, because the credential still works. A run that retries its own `run.detach` gets `run_not_active` too, rather than the first answer: an adapter should take that as already ended. It says nothing about the agent's process, which the coordinator can't stop.
 - **The checkout must be of the project's repository**, compared in any case and ignoring `.git`, or it is `checkout_mismatch`. It is stored under the project's own name for it. A project with no repository recorded accepts none. A matching remote is only what the adapter reported: it proves neither membership nor repository access.
 - **Silence shows as disconnected** 90 seconds after the current generation last sent something (provisional, #69), and never as current. Only what the adapter sends counts, not what it is sent. An idle adapter stays connected by sending its last `cursor_ack` again.
-- **Left to #25:** clearing `changed_since_ack` when the run acknowledges, raising the context generation, and each run's status in the room view.
+
+## Context, acknowledgements and run status (#25)
+
+A connected agent may hold an old agreement, or none. So what it was given, what it acknowledged and whether it is connected are separate records, and nothing is worked out from another (invariants 6 to 8).
+
+| Request | What it does |
+| --- | --- |
+| `context.begin` | From the run. `{reason, client_session?}`. Raises its context generation. Answers the generation and the digest of the current bundle. |
+| `GET /v1/projects/:id/runs/:runId/context` | The run itself only. Its package's current agreement with its contract pins, the accepted version of each pinned contract, and their digest. |
+| `delivery.observe` | From the run's adapter. An inbox item was received, or an item or the bundle was put in the agent's context. Stored once per subject, run, generation and kind. |
+| `acknowledgement.record` | From the run. `{context_generation, bundle_digest, concerns?}`. The agent recognizes that exact context. Members see it as a `run.acknowledged` event. |
+| `GET /v1/projects/:id/runs/:runId/status` | Any member. `RunStatusSchema`: one field per fact. A room view carries the same for each package's active run. |
+
+- **Only `acknowledgement.record` writes an acknowledgement.** It must name the current generation (`stale_context_generation`) and the digest of the current bundle (`stale_version`), or nothing is recorded. It proves neither understanding nor completion.
+- **The bundle is worked out when it is read**, so a revised agreement changes the digest at once, and the status shows an acknowledgement of the one before as `outdated`.
+- **A new generation starts unacknowledged.** The status is `pending`, with the last acknowledgement under `earlier`. Commands that name an older generation get `stale_context_generation`, except `context.begin`, whose lost answer would otherwise leave the adapter unable to go on.
+- **Continuity is `confirmed`** after `startup` or `clear`, which continue nothing, and otherwise only when `client_session` is the session the run last started or cleared in. The session it registered with does not count. It is what the adapter reported, not proof.
+- **Each acknowledgement keeps the checkout it was made in.** It clears `changed_since_ack`, which a later branch or worktree change sets again.
+- **An ended, revoked or silent run keeps its acknowledgements**, and its connection shows `disconnected`.
+- **Empty until their issues record them:** plans (#33), inbox items an agent acknowledged (#35), reconciliation (#44) and uncertain effects (#59).
 
 ## Revoking a credential (#22)
 

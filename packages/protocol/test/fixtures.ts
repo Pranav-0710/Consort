@@ -89,10 +89,8 @@ export const EXAMPLE_PAYLOADS: { readonly [T in CommandType]: Record<string, unk
       { id: 's2', text: 'Return stored result on retry', status: 'in_progress', depends_on: ['s1'] },
     ],
   },
-  'acknowledgement.record': {
-    kind: 'agent_acknowledged',
-    versions: { agreement_version: 3, contract_versions: {} },
-  },
+  'context.begin': { reason: 'resume', client_session: 'session-1' },
+  'acknowledgement.record': { context_generation: 2, bundle_digest: 'a'.repeat(64) },
   'delivery.observe': {
     item_id: id('inbox_item'),
     observation: 'context_supplied',

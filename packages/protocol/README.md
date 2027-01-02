@@ -21,6 +21,7 @@ One command shape, one table of who may send each command, and one validator, sh
 | `events.ts` | `EventRecord`: sequence, recovery epoch, type, record, actor, source, causal request ID, server time and payload. |
 | `inbox.ts` | The closed set of seven inbox item types. Participant text is wrapped as `{trust: 'untrusted', text}`. |
 | `delivery.ts` | Delivery observations (queued, adapter received, context supplied) and agent acknowledgements, as separate schemas. |
+| `context.ts` | `RunContext`: the agreement, contract pins and targets a run is given, with the digest it acknowledges. |
 | `status.ts` | `RunStatus` with one field per dimension and no combined status. |
 | `capabilities.ts` | Capability flags, each documented, detected, verified or disabled with a reason. |
 | `frames.ts`, `gap.ts` | WebSocket frames (agents get `AgentServerFrameSchema`, which has no raw events), and `checkSequence`, which tells a client to apply, ignore, fetch a gap or resync. |

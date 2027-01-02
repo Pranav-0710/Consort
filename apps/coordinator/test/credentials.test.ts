@@ -1,8 +1,8 @@
 // Revoking paired credentials (#22; AC01; rules H06, H11 and H12; invariant 10; stress E02, E03,
 // E04), through the Worker's routes and the production registry.
 //
-// Acknowledgements and plans arrive with #25 and #33, so "keeps its acknowledgements and plans" is
-// tested on what a run has today: its record, checkouts, receipts and events.
+// Plans arrive with #33, so "keeps its acknowledgements and plans" is tested on what a run has today:
+// its record, checkouts, receipts and events here, and its acknowledgements in context.test.ts (#25).
 import { PROTOCOL_VERSION, type CommandType, type ExpectedVersions } from '@consort/protocol';
 import { describe, expect, it } from 'vitest';
 

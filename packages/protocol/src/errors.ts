@@ -53,6 +53,8 @@ export const ERROR_MESSAGES = {
     'The checkout is of a different repository from this project. Check which folder the agent is running in.',
   run_not_active:
     'This run was detached or replaced by a newer one. Its history is kept, but it can no longer act. Register a new run.',
+  stale_context_generation:
+    "The agent's context was established again since this was prepared, or never was. Read the current context, then try again.",
   // Membership (#20)
   invitation_invalid:
     'This invitation link is not valid for this project, or it has expired, been revoked or been used.',

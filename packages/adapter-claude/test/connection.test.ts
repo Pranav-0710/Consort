@@ -445,17 +445,21 @@ describe('sending the outbox', () => {
     },
   );
 
-  it('a report from an earlier context is kept for #59, not sent again or dropped', async () => {
-    const coordinator = new FakeCoordinator();
-    coordinator.refuse.set('delivery.observe', {
-      code: 'identity_mismatch',
-      field: 'agent.context_generation',
-    });
-    const d = await start(coordinator);
-    await connected(d);
-    coordinator.commit();
-    await until(() => expect(queues(d)).toMatchObject({ outbox_reports: 0, outbox_held: 1 }));
-  });
+  it.each([
+    ['stale_context_generation', 'agent.context_generation'],
+    ['identity_mismatch', 'agent.context_generation'],
+    ['stale_version', 'payload.bundle_digest'],
+  ] as const)(
+    'a report from an earlier context or bundle (%s) is kept for #59, not sent again or dropped',
+    async (code, field) => {
+      const coordinator = new FakeCoordinator();
+      coordinator.refuse.set('delivery.observe', { code, field });
+      const d = await start(coordinator);
+      await connected(d);
+      coordinator.commit();
+      await until(() => expect(queues(d)).toMatchObject({ outbox_reports: 0, outbox_held: 1 }));
+    },
+  );
 
   it('one command refused as not_authorized is dropped, and the connection stays', async () => {
     const coordinator = new FakeCoordinator();

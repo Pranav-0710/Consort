@@ -15,6 +15,8 @@ import {
   type PollPairingResponse,
   type ProtocolError,
   type RoomView,
+  type RunContext,
+  type RunStatus,
   type StartPairingResponse,
 } from '@consort/protocol';
 
@@ -43,6 +45,7 @@ import { postInvitationAccept, postInvitationPreview } from './routes/invitation
 import { postPairingPoll, postPairingReview, postPairingStart } from './routes/pairings.js';
 import { getMyProjects, postProject, type ProjectDirectory } from './routes/projects.js';
 import { getOverview, getRoom } from './routes/rooms.js';
+import { getRunContext, getRunStatus } from './routes/runs.js';
 import { getSnapshot } from './routes/snapshot.js';
 import { isUpgrade, openSocket, type SocketEndpoint } from './routes/ws.js';
 
@@ -57,6 +60,8 @@ export interface CoordinatorStub {
   room(principal: Principal, featureId: string): Promise<ReadResult<RoomView>>;
   overview(principal: Principal): Promise<ReadResult<Overview>>;
   connections(principal: Principal): Promise<ReadResult<Connections>>;
+  runStatus(principal: Principal, runId: string): Promise<ReadResult<RunStatus>>;
+  runContext(principal: Principal, runId: string): Promise<ReadResult<RunContext>>;
   startPairing(input: unknown, clientHash: string): Promise<ReadResult<StartPairingResponse>>;
   reviewPairing(principal: Principal, userCodeHash: string): Promise<ReadResult<PairingReview>>;
   pollPairing(deviceCodeHash: string): Promise<ReadResult<PollPairingResponse>>;
@@ -116,7 +121,7 @@ export interface RouterDeps {
 }
 
 const PROJECT_ROUTE =
-  /^\/v1\/projects\/([^/]+)\/(commands|command-windows|events|snapshot|ws|invitations|rooms|overview|connections|pairings)(?:\/([^/]+))?$/;
+  /^\/v1\/projects\/([^/]+)\/(commands|command-windows|events|snapshot|ws|invitations|rooms|overview|connections|pairings|runs)(?:\/([^/]+))?(?:\/([^/]+))?$/;
 
 /** Routes outside any one project, and the one method each accepts. */
 const TOP_ROUTES: Readonly<Record<string, { kind: 'create' | 'list'; method: string }>> = {
@@ -135,13 +140,27 @@ type Route =
   | { readonly kind: 'room'; readonly featureId: string }
   | { readonly kind: 'overview' }
   | { readonly kind: 'connections' }
+  | { readonly kind: 'run'; readonly runId: string; readonly part: 'status' | 'context' }
   | { readonly kind: 'pairing'; readonly action: 'start' | 'poll' | 'review' };
 
 /** Routes a device without a credential calls: rate-limited instead of authenticated (#21). */
 const UNAUTHENTICATED: ReadonlySet<string> = new Set(['start', 'poll']);
 
 /** The route and the one method it accepts, or undefined for anything else. */
-function route(name: string, rest: string | undefined): { route: Route; method: string } | undefined {
+function route(
+  name: string,
+  rest: string | undefined,
+  part: string | undefined,
+): { route: Route; method: string } | undefined {
+  if (
+    name === 'runs' &&
+    rest !== undefined &&
+    isId('run', rest) &&
+    (part === 'status' || part === 'context')
+  ) {
+    return { route: { kind: 'run', runId: rest, part }, method: 'GET' };
+  }
+  if (part !== undefined) return undefined;
   if (name === 'commands' && rest === undefined) return { route: { kind: 'command' }, method: 'POST' };
   if (name === 'command-windows' && rest === undefined) return { route: { kind: 'window' }, method: 'POST' };
   if (name === 'commands' && rest !== undefined && isId('request', rest)) {
@@ -172,7 +191,7 @@ export async function handleRequest(request: Request, deps: RouterDeps): Promise
   if (top !== undefined) return handleTopRoute(request, deps, top);
   const match = PROJECT_ROUTE.exec(pathname);
   const projectId = match?.[1] ?? '';
-  const found = match === null ? undefined : route(match[2] ?? '', match[3]);
+  const found = match === null ? undefined : route(match[2] ?? '', match[3], match[4]);
   if (found === undefined || !isId('project', projectId)) return new Response(null, { status: 404 });
   if (request.method !== found.method) {
     return new Response(null, { status: 405, headers: { allow: found.method } });
@@ -226,6 +245,10 @@ export async function handleRequest(request: Request, deps: RouterDeps): Promise
       return getOverview(stub, principal);
     case 'connections':
       return getConnections(stub, principal);
+    case 'run':
+      return found.route.part === 'status'
+        ? getRunStatus(stub, principal, found.route.runId)
+        : getRunContext(stub, principal, found.route.runId);
     case 'pairing':
       return postPairingReview(request, stub, principal);
     case 'invitation':

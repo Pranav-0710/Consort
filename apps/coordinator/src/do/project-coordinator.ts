@@ -18,6 +18,8 @@ import type {
   PairingReview,
   PollPairingResponse,
   RoomView,
+  RunContext,
+  RunStatus,
   StartPairingResponse,
 } from '@consort/protocol';
 
@@ -147,6 +149,16 @@ export class ProjectCoordinator extends DurableObject<ProjectEnv> {
   /** Paired credentials, their adapters and active runs (#24). */
   connections(principal: Principal): ReadResult<Connections> {
     return this.#core.connections(principal);
+  }
+
+  /** One run's separate status facts (#25). */
+  runStatus(principal: Principal, runId: string): ReadResult<RunStatus> {
+    return this.#core.runStatus(principal, runId);
+  }
+
+  /** The context a run is given, for that run (#25). */
+  runContext(principal: Principal, runId: string): ReadResult<RunContext> {
+    return this.#core.runContext(principal, runId);
   }
 
   /** What an invitation offers. The Worker passes the token's hash, never the token. */

@@ -176,6 +176,12 @@ export const CATALOGUE: { readonly [T in CommandType]: CatalogueEntry } = {
   },
 
   // A run's own reports
+  'context.begin': {
+    principals: AGENT,
+    minRole: 'contributor',
+    ownership: 'own_run',
+    requiredVersions: [],
+  },
   'plan.publish': {
     principals: AGENT,
     minRole: 'contributor',
@@ -193,7 +199,6 @@ export const CATALOGUE: { readonly [T in CommandType]: CatalogueEntry } = {
     minRole: 'contributor',
     ownership: 'own_run',
     requiredVersions: [],
-    placeholderFor: '#9',
   },
   'run.update_checkout': {
     principals: AGENT,

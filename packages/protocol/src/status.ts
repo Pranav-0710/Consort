@@ -46,13 +46,21 @@ export const ConnectionStatusSchema = z.discriminatedUnion('state', [
 const acknowledgedVersions = {
   agreement_version: versionNumber,
   contract_versions: contractVersions,
+  /** What the agent raised with it. */
+  concerns: reasonText.optional(),
 };
 
 const acknowledgement = z.discriminatedUnion('state', [
+  /** No context was ever established, so there is nothing to acknowledge. */
   z.strictObject({ state: z.literal('none') }),
-  z.strictObject({ state: z.literal('pending') }),
+  /** The current context generation is not acknowledged, whatever the agent did in earlier ones. */
+  z.strictObject({
+    state: z.literal('pending'),
+    /** The last acknowledgement, from an earlier generation. It says nothing about this one. */
+    earlier: z.strictObject({ ...acknowledgedVersions, context_generation: versionNumber }).optional(),
+  }),
   z.strictObject({ state: z.literal('acknowledged'), ...acknowledgedVersions }),
-  /** Acknowledged an older bundle than the current one. */
+  /** In this generation, acknowledged an older bundle than the current one. */
   z.strictObject({ state: z.literal('outdated'), ...acknowledgedVersions }),
 ]);
 
@@ -84,9 +92,15 @@ export const RunStatusSchema = z.strictObject({
     generation: versionNumber,
     /** Unconfirmed when restoration after resume or compaction could not be observed (H07). */
     continuity: z.enum(['confirmed', 'unconfirmed']),
+    /**
+     * When the adapter reported putting the current bundle in the agent's context. Absent until it
+     * does, and again once the bundle changes. Says nothing about the agent having read it.
+     */
+    supplied_at: when.optional(),
   }),
   acknowledgement,
   checkout,
+  /** Inbox items that reached each step. The context bundle is not one: see `context`. */
   delivery: z.strictObject({
     queued: count,
     adapter_received: count,

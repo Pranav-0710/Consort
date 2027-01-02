@@ -36,3 +36,4 @@ export function isCommandType(value: string): value is CommandType {
 
 export * from './common.js';
 export { SESSION_ORIGINS, type SessionOrigin } from './connection.js';
+export { CONTEXT_REASONS, type ContextReason } from './run.js';

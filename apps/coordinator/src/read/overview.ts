@@ -1,7 +1,7 @@
 // The project overview (#23): every feature room with its goal, owners, participating runs,
 // last meaningful report and unresolved work, built from stored records at read time. Fields
-// whose records later issues add (reports #25 and #33, questions #34, change requests
-// #43, reconciliation #44) are empty or zero until then, because nothing of theirs is stored.
+// whose records later issues add (plans #33, questions #34, change requests #43,
+// reconciliation #44) are empty or zero until then, because nothing of theirs is stored.
 import type { Overview, RoomSummary } from '@consort/protocol';
 
 import type { SqlPort } from '../db/sql.js';
@@ -32,7 +32,13 @@ export function overview(sql: SqlPort, projectId: string): Overview {
       )
       .toArray()
       .map((run) => run.run_id),
-    last_report_at: null,
+    last_report_at: sql
+      .exec<{ at: string | null }>(
+        `SELECT max(a.acknowledged_at) AS at FROM acknowledgements a JOIN runs r ON r.run_id = a.run_id
+         JOIN packages p ON p.package_id = r.package_id WHERE p.feature_id = ?`,
+        feature.feature_id,
+      )
+      .one().at,
     unresolved: { questions: 0, change_requests: 0, reconciliations: 0 },
   }));
   return { project_id: projectId, rooms };

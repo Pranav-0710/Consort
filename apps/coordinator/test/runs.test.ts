@@ -448,8 +448,7 @@ describe('checkouts', () => {
     expect((await adapter.register(connection, payments)).body.error?.code).toBe('checkout_mismatch');
   });
 
-  // Earlier acknowledgements themselves arrive with #25. What this issue owes them is that the
-  // checkout they name is kept as it was, and that the run is marked.
+  // That an acknowledgement keeps the checkout it was made in is tested in context.test.ts (#25).
   it('a branch or worktree change sets changed_since_ack and keeps earlier acknowledgements as history', async () => {
     const { w, p, adapter, connection, run } = await running();
     expect((await connectionsOf(w))[0]?.runs[0]?.changed_since_ack).toBe(false);

@@ -39,6 +39,8 @@ const stubMatches: StubMatches = {
   room: true,
   overview: true,
   connections: true,
+  runStatus: true,
+  runContext: true,
   startPairing: true,
   reviewPairing: true,
   pollPairing: true,

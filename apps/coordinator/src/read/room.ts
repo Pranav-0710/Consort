@@ -6,6 +6,8 @@ import type { AgreementRevision, PackageView, RoomView } from '@consort/protocol
 
 import { first, type SqlPort } from '../db/sql.js';
 
+import { runStatus } from './runStatus.js';
+
 interface KeyedText {
   readonly id: string;
   readonly text: string;
@@ -95,7 +97,12 @@ export function packagesOf(sql: SqlPort, featureId: string): PackageRow[] {
  * The room, or undefined when this project has no such feature. `membershipVersion` is the one the
  * reader's standing was resolved under, in the same transaction.
  */
-export function roomView(sql: SqlPort, featureId: string, membershipVersion: number): RoomView | undefined {
+export function roomView(
+  sql: SqlPort,
+  featureId: string,
+  membershipVersion: number,
+  now: Date,
+): RoomView | undefined {
   const feature = first(
     sql.exec<{
       feature_id: string;
@@ -116,9 +123,13 @@ export function roomView(sql: SqlPort, featureId: string, membershipVersion: num
     owner_id: row.owner_user_id,
     owner_version: row.owner_version,
     agreement: currentAgreement(sql, row.agreement_id),
-    // #25 assembles a run's status from its separate facts. The package's active run is in the
-    // overview and the connections list until then.
-    runs: [],
+    runs: sql
+      .exec<{ run_id: string }>(
+        "SELECT run_id FROM runs WHERE package_id = ? AND state = 'active'",
+        row.package_id,
+      )
+      .toArray()
+      .flatMap(({ run_id }) => runStatus(sql, run_id, now) ?? []),
   }));
   return {
     feature_id: feature.feature_id,
